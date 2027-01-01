@@ -555,16 +555,22 @@ function bentoSlackThreadUrl(thread) {
 }
 
 // What a conversation says of the actions its site hasn't taken yet (``held``, from /api/actions/failures): one line
-// each, naming the service by ``label``. "" for its reason means nobody has come for it, so no tab is open. Pure.
+// each, naming the service by ``label``. "" for its reason means nobody has come for it, so no tab is open. The same
+// change waiting twice, one being tried and a newer one behind it, is one line, with the reason if either has one
+// (a3023). Pure.
 const BENTO_HELD_WORDS = { archive: "archiving this", unarchive: "moving this back to the inbox", trash: "deleting this",
   delete: "deleting this", spam: "reporting this", read: "marking this read", unread: "marking this unread",
   mute: "muting this", unmute: "unmuting this", star: "starring this", unstar: "unstarring this",
   relabel: "changing its labels", delabel: "changing its labels", snooze: "snoozing this", unsnooze: "waking this" };
 function bentoHeldLines(held, threadId, label) {
-  return (held || []).filter(function (a) { return a && a.thread_id === threadId; }).map(function (a) {
+  const reasons = new Map(); // what waits -> why, in the order they were asked for
+  (held || []).filter(function (a) { return a && a.thread_id === threadId; }).forEach(function (a) {
     const what = a.action === "react" ? "your " + a.emoji + " reaction" : BENTO_HELD_WORDS[a.action] || "a change";
-    const why = String(a.reason || "").replace(/^waiting: /, "").replace(/\.$/, "") || "Open " + label + " in Chrome and it goes out";
-    return "Waiting for " + label + ": " + what + ". " + why.charAt(0).toUpperCase() + why.slice(1) + ".";
+    reasons.set(what, reasons.get(what) || String(a.reason || "").replace(/^waiting: /, "").replace(/\.$/, ""));
+  });
+  return Array.from(reasons, function (entry) {
+    const why = entry[1] || "Open " + label + " in Chrome and it goes out";
+    return "Waiting for " + label + ": " + entry[0] + ". " + why.charAt(0).toUpperCase() + why.slice(1) + ".";
   });
 }
 
@@ -755,22 +761,23 @@ function bentoIsNewChat(threadId) {
 }
 
 // The conversation a typed phone number goes to (``source`` takes them: picker_new_from_number): the one Bento knows
-// under that number, else a new one, as {thread_id, isNew}. An {error} when more than one carries it. Null when
-// ``typed`` isn't a whole number.
-function bentoNumberTarget(typed, recipients, source) {
+// under that number, else the one the service opens for it, as {thread_id, isNew}. An {error} when more than one
+// carries it. Null when ``typed`` isn't a whole number. ``isNew`` is false for one of ``texted``, the numbers Bento has
+// texted before: that conversation exists, though the service may list it under a name (a3023).
+function bentoNumberTarget(typed, recipients, source, texted) {
   const number = bentoPhoneE164(typed);
   if (!number) return null;
   const known = (recipients || []).filter(function (r) { return bentoPhoneE164(r && r.name) === number; });
-  if (!known.length) return { thread_id: source + ":new:" + number.slice(1), isNew: true };
+  if (!known.length) return { thread_id: source + ":new:" + number.slice(1), isNew: (texted || []).indexOf(number) === -1 };
   if (known.length === 1 && known[0].thread_id) return { thread_id: known[0].thread_id };
   return { error: "More than one conversation has that number. Open the right one and write there." };
 }
 
-// What the Send button says: who a picked message goes to, when ``target`` names them, and whether that starts a new
-// conversation. A draft that may already have gone out (``maybeSent``) warns that pressing sends it again (a2828).
+// What the Send button says: who a picked message goes to, when ``target`` names them, and whether that may start a new
+// conversation: Bento can't tell a number whose conversation the service lists under a name (a3023). A draft that may already have gone out (``maybeSent``) warns that pressing sends it again (a2828).
 function bentoSendLabel(target, maybeSent) {
   const notes = [];
-  if (target && target.isNew) notes.push("new conversation");
+  if (target && target.isNew) notes.push("new conversation if there isn't one");
   if (maybeSent) notes.push("may arrive twice");
   return (maybeSent ? "Send again" : "Send") + (target ? " to " + target.to : "") +
     (notes.length ? " (" + notes.join(", ") + ")" : "");
@@ -815,8 +822,8 @@ function bentoNewThreadId(people) {
 // thread_id and the extension runs the service's own New-message search; every other picker source (Google
 // Messages, or LinkedIn and Slack until a person is picked) is refused with a "why" and the editor stays open, since a name there is not an
 // identity (no match) or is shared across people (a collapsed entry with no thread_id). ``numbers`` names the source
-// when it also takes a typed phone number (picker_new_from_number, a2911). Pure, DOM-free.
-function bentoPickerTarget(name, recipients, allowNew, picked, numbers) {
+// when it also takes a typed phone number (picker_new_from_number, a2911), and ``texted`` is for bentoNumberTarget. Pure, DOM-free.
+function bentoPickerTarget(name, recipients, allowNew, picked, numbers, texted) {
   const want = String(name || "").trim().toLowerCase();
   // An empty To never enables Send, not even on a search picker: there is nobody to start a chat with yet.
   if (!want) return { error: "Type who you want to message." };
@@ -835,8 +842,14 @@ function bentoPickerTarget(name, recipients, allowNew, picked, numbers) {
     if (String(list[i] && list[i].name || "").toLowerCase() === want) { one = list[i]; count += 1; }
   }
   if (count !== 1) one = null;
+  // Nobody of that name: what else a conversation goes by, which is how he may type himself ("me", a3023).
+  if (!count) {
+    one = list.find(function (r) {
+      return ((r && r.aliases) || []).some(function (alias) { return String(alias).toLowerCase() === want; });
+    });
+  }
   if (one && one.thread_id) return { thread_id: one.thread_id };
-  const byNumber = numbers && !count ? bentoNumberTarget(name, recipients, numbers) : null;
+  const byNumber = numbers && !count ? bentoNumberTarget(name, recipients, numbers, texted) : null;
   if (byNumber) return byNumber;
   if (allowNew === "pick") {
     return { error: count ? "More than one conversation has that name. Find them below and pick one."

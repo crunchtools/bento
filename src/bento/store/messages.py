@@ -113,6 +113,24 @@ def _ts_seconds(value: str) -> float | None:
             return None
 
 
+#: A Google Messages list time that reads up to a minute late: "Now", or an age in minutes.
+_MINUTE_LABEL_RE = re.compile(r"(?P<now>(?:just )?now)|\d+\s*min(?:ute)?s?", re.IGNORECASE)
+
+
+def _steady_line_time(message: IngestMessage, line: tuple[str, str, str], existing: sqlite3.Row) -> str:
+    """The time to store for a Google Messages list line (its sender, words and time) read again. Its age is rounded,
+    so the same line can read a minute later than it did, never earlier than it was said: the earlier time stands
+    (a3023). "Now" on a line he has read may be the same words said again, and keeps its own time, which is what makes
+    it news."""
+    stored = str(existing["ts_utc"])
+    label = _MINUTE_LABEL_RE.fullmatch(message.date.strip())
+    may_be_news = label is None or (label["now"] is not None and not existing["unread"])
+    if may_be_news or line[:2] != (existing["from_address"], existing["snippet"]) or not (line[2] and stored):
+        return line[2]
+    drift = datetime.fromisoformat(line[2]) - datetime.fromisoformat(stored)
+    return stored if timedelta(0) < drift <= timedelta(minutes=1) else line[2]
+
+
 def _follows_line(newer: tuple[str, str, str, str], line: sqlite3.Row) -> bool:
     """Whether an incoming Google Messages list line (its sender, words, time and time label) is another text than the
     stored ``line``, said after it. The same words are the same text read again, unless their times are further apart
@@ -715,6 +733,8 @@ class MessagesMixin(_Base):
                 # A list line's rough time can read as either side of the chat's archive, so the line is dated by what
                 # it says: one that still says what was archived is no news to anything below, and a new one is.
                 archive = ""
+                if row_kind == "L" and message.source == "messages" and existing is not None:
+                    ts_utc = _steady_line_time(message, (from_address, snippet, ts_utc), existing)
                 if row_kind == "L" and (
                     existing is None or (str(existing["archived_at"]) and not int(existing["in_inbox"]))
                 ):

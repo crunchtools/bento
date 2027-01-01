@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from bento.emoji import reactions_to_list
 from bento.sources import SOURCES
-from bento.sources._contract import Placement
+from bento.sources._contract import Placement, new_phone_number
 
 from ._constants import (
     _ANY_AGE_IN_INBOX,
@@ -1473,7 +1473,10 @@ class InboxMixin(_Base):
         """Known Google Messages conversations for the compose picker, each {name, thread_id}. The name
         is the conversation's own name from its ``messages:L%`` summary row -- the other party's
         ``from_name`` when the latest line is incoming, else the ``to_line`` the own row carries --
-        never a message preview."""
+        never a message preview. Scott's conversation with himself, where a line of his own is addressed to him and
+        nobody else has said one, is his own name and "(you)", with what else he may type for it in ``aliases``
+        (a3023)."""
+        me = self.self_identity().get("name", "")
         with self._lock:
             rows = self._conn.execute(
                 "SELECT m.thread_id AS tid,"
@@ -1482,18 +1485,38 @@ class InboxMixin(_Base):
                 "    AND TRIM(l.from_name) <> '' ORDER BY l.rowid DESC LIMIT 1) AS lname,"
                 " (SELECT c.to_line FROM messages c WHERE c.thread_id = m.thread_id AND c.source = 'messages'"
                 "    AND TRIM(c.to_line) <> '' AND LOWER(TRIM(c.to_line)) <> 'me'"
-                "    ORDER BY c.rowid DESC LIMIT 1) AS conv_name"
+                "    ORDER BY c.rowid DESC LIMIT 1) AS conv_name,"
+                " MAX(m.from_address = 'self' AND LOWER(TRIM(m.to_line)) = 'me') AS to_himself,"
+                " MAX(m.from_address <> 'self' AND m.message_id LIKE 'messages:M%') AS has_other"
                 " FROM messages m WHERE m.source = 'messages' GROUP BY m.thread_id"
                 " ORDER BY MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at)) DESC LIMIT ?",
                 (max(1, min(limit, _MESSENGER_RECIPIENTS_HARD_CAP)),),
             ).fetchall()
         cands: list[tuple[str, str]] = []
+        himself = f"{me or 'Me'} (you)"
         for row in rows:
             name = str(row["lname"] or "").strip() or str(row["conv_name"] or "").strip()
+            if int(row["to_himself"]) and not int(row["has_other"]):
+                name = himself
             if not name or name.casefold() == "me":
                 continue
             cands.append((name, str(row["tid"])))
-        return self._dedup_recipients(cands)
+        out = self._dedup_recipients(cands)
+        for offered in out:
+            if offered["name"] == himself:
+                offered["aliases"] = ["me", *([me] if me else [])]
+        return out
+
+    def texted_numbers(self, source: str) -> list[str]:
+        """The phone numbers Bento has started a conversation with on ``source``, in E.164 form. Each has one there by
+        now, though it may be listed under a contact's name, which doesn't say the number (a3023)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT thread_id FROM drafts WHERE source = ? AND state = 'sent' AND thread_id LIKE ?",
+                (source, f"{source}:new:%"),
+            ).fetchall()
+        numbers = (new_phone_number(str(row["thread_id"]), source) for row in rows)
+        return sorted(number for number in numbers if number)
 
     def _rows_to_threadrows(self, rows: list[sqlite3.Row]) -> list[ThreadRow]:
         """Map rows from ``_THREAD_ROW_SELECT`` to ThreadRows, resolving participants in one query.

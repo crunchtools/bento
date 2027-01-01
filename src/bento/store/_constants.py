@@ -369,6 +369,18 @@ _LINE_COLLECTED = (
     " AND julianday(nb.ts_utc) < julianday(messages.ts_utc) - 1.0 / 1440))) LIMIT 1"
 ).replace("{same_words}", _LINE_REPEATS_BUBBLE)
 
+# When the message a Google Messages list line (``m``) previews was said, by the message itself. The list gives an age,
+# which the collector can only round: "1 min" reads up to a minute late, and "2 hr" up to an hour (a3023). NULL when the
+# line has a clock time, or no message with its words is stored from just before it.
+_LINE_SAID_AT = (
+    "(SELECT mb.ts_utc FROM messages mb WHERE m.message_id LIKE 'messages:L%' AND m.date_raw NOT LIKE '%:%'"
+    " AND mb.thread_id = m.thread_id AND mb.message_id LIKE 'messages:M%' AND instr(mb.message_id, '_~line_') = 0"
+    " AND {same_words} AND strftime('%s', m.ts_utc) - strftime('%s', mb.ts_utc) BETWEEN 1 AND"
+    " CASE WHEN m.date_raw GLOB '[0-9]*h*' THEN 3600"
+    " WHEN m.date_raw GLOB '[0-9]*m*' OR LOWER(m.date_raw) IN ('now', 'just now') THEN 60 ELSE 0 END"
+    " ORDER BY mb.ts_utc DESC LIMIT 1)"
+).replace("{same_words}", _LINE_REPEATS_BUBBLE.replace("messages.", "m."))
+
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the
 # two can never drift in row shape. ``{clauses}`` takes extra AND-conditions on the latest-message
@@ -388,7 +400,8 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
        -- row (messenger:L…), so its own ts is the thread's newest time -- a fresh incoming preview on a chat
        -- not yet opened (a newer L row, no bubble for it) bumps the thread, which earlier preferring the
        -- newest bubble suppressed (a2795 QE A05). Once the chat is backfilled its bubble becomes newest. #11.
-       MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at),
+       -- A Google Messages list line has only a rough time, so the message it previews says when (a3023).
+       MAX(COALESCE({line_said_at}, NULLIF(m.ts_utc, ''), m.received_at),
            COALESCE((SELECT s.until FROM snoozes s WHERE s.thread_id = m.thread_id
                      AND s.until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')), '')) AS timestamp,
        -- Row title. Gmail AND Slack CHANNELS: the thread's EARLIEST (root) message -- Scott's
@@ -444,6 +457,7 @@ WHERE m.rowid IN (SELECT (
 ORDER BY timestamp DESC, m.rowid DESC
 {tail}
 """.replace("{preview_hidden}", _CHAT_PREVIEW_HIDDEN)
+    .replace("{line_said_at}", _LINE_SAID_AT)
     .replace("{in_inbox}", _IN_INBOX)
     .replace("{unsourced_gmail}", _GMAIL_UNSOURCED.format(p="c."))
 )

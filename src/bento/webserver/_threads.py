@@ -592,13 +592,17 @@ class ThreadsMixin(_Base):
     def _recipients(self, query: dict[str, list[str]]) -> Response:
         """Known conversations for a compose recipient picker, for any chat source (plan §3.4). The
         one generic endpoint the picker reads: ``?source=&account=&q=``. A source the registry does
-        not know, or one without a picker, returns an empty list -- no source names here."""
+        not know, or one without a picker, returns an empty list -- no source names here. A source that takes a typed
+        phone number also gets ``numbers``, those that have a conversation already (see ``texted_numbers``)."""
         source = _str_param(query, "source", "")
         if source not in KNOWN_SOURCES:
             return _json(200, {"recipients": []})
         account = _str_param(query, "account", "")
         q = _str_param(query, "q", "")
-        return _json(200, {"recipients": self._store.recipients(source=source, account=account, q=q)})
+        offered: dict[str, object] = {"recipients": self._store.recipients(source=source, account=account, q=q)}
+        if SOURCES[source].picker_new_from_number:
+            offered["numbers"] = self._store.texted_numbers(source)
+        return _json(200, offered)
 
     def _draft_prefill(self, kind: str, thread_id: str) -> dict[str, str]:
         """Build To/Cc/Subject/account and the Gmail thread id for a reply/forward off a thread.

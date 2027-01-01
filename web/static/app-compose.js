@@ -20,6 +20,7 @@
   // switches the editor's mode and send path (a2795 M03). Known conversations for the To-picker.
   let accountKindByAddress = {};
   let pickerRecipients = [];
+  let textedNumbers = []; // the phone numbers that have a conversation already, whatever it is listed under
 
   const EDITOR_TITLES = {
     reply: "Reply", reply_all: "Reply all", forward: "Forward", compose: "New message",
@@ -69,23 +70,30 @@
   async function loadRecipients(source, account) {
     recipientsSource = source;
     pickerRecipients = [];
+    textedNumbers = [];
     let found = [];
+    let numbers = [];
     try {
       const q = "?source=" + encodeURIComponent(source) + (account ? "&account=" + encodeURIComponent(account) : "");
       const res = await getJSON("/api/recipients" + q);
       found = (res && res.recipients) || [];
+      numbers = (res && res.numbers) || [];
     } catch (err) {
       console.warn("Bento: couldn't load chat recipients", err);
       showToast("Couldn't load who you can message. Reopen the message to try again.", "danger");
     }
     if (recipientsSource !== source) return;
     pickerRecipients = found;
+    textedNumbers = numbers;
     const list = document.getElementById("editor-to-list");
     if (!list) return;
     list.textContent = "";
     pickerRecipients.forEach(function (r) {
       const opt = document.createElement("option");
       opt.value = r.name;
+      // The browser offers a conversation for its label too: "me" finds "Scott McCarty (you)" (a3023).
+      const others = (r.aliases || []).filter(function (alias) { return r.name.indexOf(alias) === -1; });
+      if (others.length) opt.label = [r.name].concat(others).join(", ");
       list.appendChild(opt);
     });
   }
@@ -205,7 +213,7 @@
   function pickerTargetNow(descriptor) {
     const allowNew = descriptor.picker_people_search ? "pick" : !!descriptor.picker_new_from_search;
     const target = bentoPickerTarget(editorTo.value, pickerRecipients, allowNew, pickedPeople,
-      descriptor.picker_new_from_number ? descriptor.id : "");
+      descriptor.picker_new_from_number ? descriptor.id : "", textedNumbers);
     // Where the service takes one new person at a time (Slack), several are refused, picked or not. A group he already
     // has is a conversation, found by its name above (a2941).
     const startsNew = !!target.error || bentoIsNewChat(target.thread_id);

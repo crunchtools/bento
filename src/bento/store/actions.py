@@ -184,12 +184,14 @@ class ActionsMixin(_Base):
         self, action: str, thread_id: str, undo: dict[str, Any], now: str
     ) -> list[dict[str, Any]]:
         """Drop the opposite actions on the chat that are still waiting to go out, now that ``action`` is to go
-        instead. ``undo`` takes over the oldest one's snapshot: the site never saw any of them, so should the new
-        action fail, that is the state to go back to. Returns those dropped (see ``_as_it_waits``). The caller holds
-        the lock."""
+        instead, and a Google Messages read mark the same as this one: both showed as waiting (a3023). The other chat
+        sources drop theirs in ``_drop_read_marks_locked``. ``undo`` takes over the oldest one's snapshot: the site
+        never saw any of them, so should the new action fail, that is the state to go back to. Returns those dropped
+        (see ``_as_it_waits``). The caller holds the lock."""
         dropped = []
+        repeats = action in ("read", "unread") and thread_id.startswith("messages:")
         for row in reversed(self._same_matter_locked(action, thread_id)):
-            if str(row["state"]) == "queued" and str(row["action"]) != action:
+            if str(row["state"]) == "queued" and (repeats or str(row["action"]) != action):
                 undo.update(json.loads(row["undo"] or "{}"))
                 dropped.append(self._as_it_waits(row))
                 self._supersede_locked(int(row["id"]), now)

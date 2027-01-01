@@ -632,7 +632,7 @@ test("flow 9d: at phone width Compose says why Send is off, and takes a typed ph
   await page.locator("#editor-to").fill("(330) 555-0123");
   await expect(why).toBeHidden();
   await expect(send).toBeEnabled();
-  await expect(send).toHaveText(/Send to \(330\) 555-0123 \(new conversation\)/);
+  await expect(send).toHaveText(/Send to \(330\) 555-0123 \(new conversation if there isn't one\)/);
   const box = await send.boundingBox();
   expect(box.x + box.width).toBeLessThanOrEqual(390);
   if (process.env.BENTO_SHOTS) await page.screenshot({ path: path.join(process.env.BENTO_SHOTS, "number.png") });

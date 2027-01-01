@@ -1297,6 +1297,16 @@ test("heldLines: the open conversation's own, each naming the service, what wait
   assert.deepEqual(heldLines(undefined, "slack:D1", "Slack"), []);
 });
 
+test("heldLines: the same change waiting twice is one line, with the reason if either has one (a3023)", () => {
+  const read = (id, reason) => ({ id, action: "read", thread_id: "messages:c", emoji: "", reason });
+  const tried = "Waiting for Google Messages: marking this read. The list wasn't ready.";
+  for (const held of [[read(1, "the list wasn't ready"), read(2, "")], [read(1, ""), read(2, "the list wasn't ready")]]) {
+    assert.deepEqual(heldLines(held, "messages:c", "Google Messages"), [tried]);
+  }
+  const reacts = ["\u{1F389}", "\u{1F44D}"].map((emoji) => ({ action: "react", thread_id: "messages:c", emoji, reason: "" }));
+  assert.equal(heldLines(reacts, "messages:c", "Google Messages").length, 2); // two reactions are two changes
+});
+
 test("addReaction: marks the emoji mine and replaces my previous reaction (one per person), never mutates (a2795 C02)", () => {
   // A brand-new emoji becomes mine at count 1; an existing OTHERS' pill is left as it is.
   const base = [{ emoji: "👍", count: 2 }];

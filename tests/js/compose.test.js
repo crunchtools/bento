@@ -28,7 +28,7 @@ const pageGlobals = { BENTO_SOURCES: FIXTURE, bentoCapability: capability, bento
 
 /** The editor with a new message open; `ask(url)` answers each GET, `pick(kind)` changes From. */
 function editor(ask) {
-  const list = { textContent: "", names: [], appendChild(opt) { this.names.push(opt.value); } };
+  const list = { textContent: "", names: [], appendChild(opt) { this.names.push(opt.value); this.labels = (this.labels || []).concat(opt.label || ''); } };
   Object.defineProperty(list, "textContent", { set() { this.names = []; } });
   const toasts = [];
   const page = vm.createContext(Object.assign({
@@ -298,8 +298,8 @@ test("compose (Slack): a strict picker keeps Send disabled until the To resolves
 });
 
 /** The real editor on a new text, with ``names`` as the known conversations; ``type(to)`` types in To. */
-async function texting(names) {
-  const page = editor(() => Promise.resolve({ recipients: names }));
+async function texting(names, numbers) {
+  const page = editor(() => Promise.resolve({ recipients: names, numbers }));
   const label = { textContent: "" };
   const send = { disabled: false, title: "", querySelector: () => label };
   const why = { textContent: "", hidden: true };
@@ -320,7 +320,7 @@ async function texting(names) {
 test("compose (Google Messages): a typed phone number can be sent to, and the button names who and says when it is new (a2911)", async () => {
   const text = await texting([{ name: "Kim Lee", thread_id: "messages:k" }, { name: "(330) 555-0199", thread_id: "messages:n" }]);
   const cases = [
-    ["+1 330 555 0123", "Send to +1 330 555 0123 (new conversation)", "messages:new:13305550123"],
+    ["+1 330 555 0123", "Send to +1 330 555 0123 (new conversation if there isn't one)", "messages:new:13305550123"],
     ["330.555.0199", "Send to 330.555.0199", "messages:n"], // the one Bento knows under that number, written another way
     ["Kim Lee", "Send to Kim Lee", "messages:k"],
   ];
@@ -524,4 +524,32 @@ test("compose (Slack): a member he never wrote to is found, picked and written t
   assert.equal(slack.patched.length, 1);
   for (const { name } of known) { slack.type(name); await slack.send(); } // what he already has works as before
   assert.deepEqual(slack.patched.slice(1), ["slack:D0NED", "slack:C0GRP"]);
+});
+
+test("compose (Google Messages): a number Bento has texted is not called new, and still goes by number (a3023)", async () => {
+  const text = await texting([{ name: "Kim Lee", thread_id: "messages:k" }], ["+13305550123"]);
+  text.type("(330) 555-0123");
+  assert.equal(text.label.textContent, "Send to (330) 555-0123");
+  await text.press();
+  // Google Messages finds the conversation by its number, which Bento can't check against a contact's name.
+  assert.equal(text.patched.pop(), "messages:new:13305550123");
+  text.type("330 555 0199"); // may be Kim's, for all Bento can tell
+  assert.equal(text.label.textContent, "Send to 330 555 0199 (new conversation if there isn't one)");
+});
+
+test("compose (Google Messages): his own name or \"me\" finds his conversation with himself (a3023)", async () => {
+  const himself = { name: "Scott McCarty (you)", thread_id: "messages:s", aliases: ["me", "Scott McCarty"] };
+  const text = await texting([himself, { name: "Kim Lee", thread_id: "messages:k" }]);
+  assert.deepEqual(text.page.list.labels, ["Scott McCarty (you), me", ""]);
+  for (const to of ["Scott McCarty (you)", "scott mccarty", "Me"]) {
+    text.type(to);
+    assert.deepEqual([text.send.disabled, text.label.textContent], [false, "Send to " + to]);
+    await text.press();
+    assert.equal(text.patched.pop(), "messages:s");
+  }
+  // A contact who really has that name is who it means.
+  const namesake = await texting([himself, { name: "Scott McCarty", thread_id: "messages:other" }]);
+  namesake.type("Scott McCarty");
+  await namesake.press();
+  assert.equal(namesake.patched.pop(), "messages:other");
 });

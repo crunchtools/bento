@@ -45,7 +45,8 @@ Routes:
                                  [] when none) -- declaration only, no account data
   GET  /api/recipients           ?source=&account=&q= -> {"recipients": [{name, thread_id}, ...]}:
                                  known conversations for a new-message picker on a chat source. An
-                                 unknown source, or one with no picker, returns an empty list
+                                 unknown source, or one with no picker, returns an empty list. One that
+                                 takes a typed phone number adds "numbers": those Bento has texted
   POST /api/people               {account, name}: look a name up in the service's own people search,
                                  for a source that declares picker_people_search
   GET  /api/people               ?account=&name= -> {done, people: [{name, headline, connected,
