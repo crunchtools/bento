@@ -1817,6 +1817,23 @@ def test_confirm_live_arms_one_chosen_chat_but_never_a_bulk_action(app: BentoApp
     assert armed["delete"]["dry_run"] is False  # the single chosen chat is armed live
 
 
+def test_an_action_settled_without_a_change_there_keeps_the_reason(app: BentoApp) -> None:
+    # A read mark on a chat archived in Messenger: done, never rolled back, and its result says nothing was cleared.
+    store = app._store
+    why = "not applied at source: the chat is archived or gone there"
+    rows = [webserver.IngestMessage(subject="x", source_message_id=f"m{i}", source_thread_id=f"t{i}") for i in (1, 2)]
+    store.upsert_messages("you@example.com", rows)
+    threads = [r["thread_id"] for r in store._conn.execute("SELECT thread_id FROM messages ORDER BY thread_id")]
+    for thread_id, not_applied, kept in zip(threads, (True, False), (why, ""), strict=True):
+        assert store.perform_action("archive", thread_id) is not None
+        [handed] = store.pending_actions("you@example.com")
+        item = {"id": handed["id"], "ok": True, "error": why, "not_applied": not_applied}
+        app.handle("POST", "/api/actions/report", None, json.dumps({"results": [item]}).encode())
+        row = store._conn.execute("SELECT state, result FROM actions WHERE id = ?", (handed["id"],)).fetchone()
+        assert (row["state"], row["result"]) == ("done", kept)
+    assert store.failed_actions_since("2000-01-01") == []
+
+
 def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:
     # The extension reports retry=true when the account's Gmail tab is not ready: the batch was never
     # attempted, so the action is held pending (not failed/rolled back) and applies once the tab is up.

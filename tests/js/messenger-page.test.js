@@ -103,12 +103,16 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
       dialog.add(button("Close", () => { page.cancelled++; dialog.remove(); }));
       left[0].forEach((label) => dialog.add(button(label, () => {
         page.pressed.push(label);
+        if (label === "Mute" && !page.deaf) page.muted = true;
         if (label === left[0].at(-1)) later(200, () => draw(left.slice(1)));
       })));
     };
     later(dialogMs, () => draw(screens));
   };
-  page.drop = (cid) => grid.kids.filter((row) => row.querySelector(`a[href="/t/${cid}"]`)).forEach((row) => row.remove());
+  page.drop = (cid) => grid.kids.filter((row) => {
+    const a = row.querySelector("a");
+    return a && (a.attrs.href === `/t/${cid}` || a.attrs.href === `/archived/t/${cid}/`);
+  }).forEach((row) => row.remove());
   page.archivedChats = new Set();
   // Archiving KEEPS the row in the Chats list (live: Messenger drops it only on a reload) and flips its menu item to
   // "Unarchive chat" -- that flip is the done signal, not the row leaving (a2884). With ``archives`` off the archive
@@ -125,9 +129,12 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
         const close = () => { more.attrs["aria-expanded"] = "false"; if (menu.parentElement) menu.remove(); };
         const item = (label, press) => new Node("div", { role: "menuitem" }, [label], () => { close(); press(); });
         const mark = page.unread.has(cid)
-          ? item("Mark as read", () => { page.marked.push("read " + cid); page.unread.delete(cid); })
-          : item("Mark as unread", () => { page.marked.push("unread " + cid); page.unread.add(cid); });
-        const walked = Object.keys(page.steps || {}).map((label) => item(label, () => page.walk(page.steps[label])));
+          ? item("Mark as read", () => { page.marked.push("read " + cid); if (!page.deaf) page.unread.delete(cid); })
+          : item("Mark as unread", () => { page.marked.push("unread " + cid); if (!page.deaf) page.unread.add(cid); });
+        // Muted, the chat's menu offers "Unmute notifications" in place of the other.
+        const walked = Object.keys(page.steps || {}).map((label) => (page.muted && label.startsWith("Mute")
+          ? item("Unmute notifications", () => { page.marked.push("unmute " + cid); page.muted = !!page.deaf; })
+          : item(label, () => page.walk(page.steps[label]))));
         // The archive item flips to "Unarchive chat" once the chat is archived, as it does live.
         const archiveItem = page.archivedChats.has(cid)
           ? item("Unarchive chat", () => { page.archivedChats.delete(cid); page.unarchived.push(cid); })
@@ -243,7 +250,8 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
   };
   // Messenger's own routes: the Archived list, whose rows are drawn a while after it, and back to the Chats list.
   // With ``reloads`` set, going there ends this page, as it does live. An unarchived row leaves the list at once but
-  // is saved 3 seconds later, and only if the page is still there.
+  // is saved 3 seconds later, and only if the page is still there. Deleting an archived chat opens the same confirm
+  // dialog the Chats list does, and its row leaves the archived list once confirmed.
   const archivedRow = (cid) => {
     const more = button("", () => {
       more.attrs["aria-expanded"] = "true";
@@ -258,13 +266,22 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
         })]
         : []; // ``archivedUnarchive`` off: the menu lacks "Unarchive chat", as a drifted Messenger menu might
       const menu = body.add(new Node("div", { role: "menu" }, [...items,
-        new Node("div", { role: "menuitem" }, ["Delete chat"], () => { close(); page.pressed.push(cid); }),
+        new Node("div", { role: "menuitem" }, ["Delete chat"], () => { close(); if (!page.noDialog) later(dialogMs, () => page.openDialog(cid)); }),
       ]));
       page.closeMenu = close;
     }, { "aria-label": "More options for Someone", "aria-expanded": "false" });
     const row = new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" },
       [new Node("a", { href: `/archived/t/${cid}/` }, ["Someone"]), more])]);
     return row;
+  };
+  page.addArchived = (cid) => grid.add(archivedRow(cid));
+  // A long archived list draws three rows, from ``page.archivedFrom``, and moves only as its first or last one is scrolled to.
+  page.drawArchived = (from) => {
+    if (from < 0 || from > archived.length - 3) return;
+    grid.kids = [];
+    archived.slice(from, from + 3).forEach((cid) => grid.add(archivedRow(cid)));
+    grid.kids.at(0).querySelector("a").scrollIntoView = () => later(300, () => page.drawArchived(from - 1));
+    grid.kids.at(-1).querySelector("a").scrollIntoView = () => later(300, () => page.drawArchived(from + 1));
   };
   page.unarchived = [];
   page.fetched = [];
@@ -285,7 +302,11 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     page.rows = page.rows || grid.kids;
     grid.kids = where.startsWith("/archived") ? [] : page.rows;
     if (where.startsWith("/requests")) page.requestTabs();
-    if (where.startsWith("/archived")) later(archivedMs, () => archived.forEach((cid) => grid.add(archivedRow(cid))));
+    if (where.startsWith("/archived")) later(archivedMs, () => {
+      if (page.archivedFrom !== undefined) { page.drawArchived(page.archivedFrom); return; }
+      archived.forEach((cid) => grid.add(archivedRow(cid)));
+      if (!archived.length && page.saysEmpty) grid.add(new Node("div", { role: "row" }, ["No archived chats"]));
+    });
     body.add(grid);
   };
   // The Requests page as it is live: a "Loading..." bar that is never seen and never goes, and tabs whose rows come two
@@ -539,6 +560,144 @@ test("delete: a dry run finds the item and presses nothing", async () => {
   assert.equal(page.body.querySelector('[role="menu"]'), null);
 });
 
+// An archived chat has no Chats-list row but its copy still lives on /archived/, so a delete is done only when it
+// is absent from BOTH lists; present on /archived/, it is really deleted there (a2916). A reported done (0) is
+// only ever a row seen to leave its list, so ok:true proves the archived copy was actually deleted.
+test("delete: an archived chat's copy is found on /archived/ and deleted there, across the page load (a2916)", async () => {
+  const session = {};
+  const before = openPage({ session });
+  before.reloads = true;
+  before.drop("42"); // archived: gone from Chats, so the delete must go look on /archived/
+  assert.equal(await before.apply(remove), null); // going to /archived/ reloaded the page, losing the reply
+  assert.deepEqual(before.visits, ["/archived/"]);
+  const after = openPage({ session, at: "/archived/", archived: ["90", "42"], archivedMs: 2000 });
+  assert.deepEqual(await after.apply(remove, 60000), { id: 484, ok: true, retry: false, error: "" });
+  assert.deepEqual(after.pressed, ["42"]); // its archived row's confirm was pressed, and the row was seen to go
+  assert.equal(after.visits.at(-1), "/"); // then the tab went back where it was
+});
+
+test("delete: a chat gone from both the Chats and archived lists is done, nothing pressed (a2916)", async () => {
+  const page = openPage({ archived: ["90"], archivedMs: 2000 }); // 42 is on neither list
+  page.drop("42");
+  const outcome = await page.apply(remove, 60000);
+  assert.deepEqual([outcome.ok, outcome.retry, page.pressed], [true, false, []]);
+  assert.deepEqual(page.visits, ["/archived/", "/"]); // it checked /archived/, found nothing, went home
+});
+
+test("delete: an archived list that hasn't loaded is held, never settled as done (a2916)", async () => {
+  const page = openPage({ archived: ["42"], archivedMs: 60000 }); // the list draws but its rows never arrive in time
+  page.drop("42");
+  const outcome = await page.apply(remove);
+  assert.deepEqual([outcome.ok, outcome.retry, page.pressed], [false, true, []]);
+});
+
+test("delete: a dry run finds the archived copy and presses nothing (a2916)", async () => {
+  const page = openPage({ archived: ["90", "42"], archivedMs: 2000 });
+  page.drop("42");
+  const outcome = await page.apply({ ...remove, dry_run: true }, 60000);
+  assert.deepEqual([outcome.ok, page.pressed], [true, []]); // found (handled), but never confirmed -> nothing deleted
+  assert.ok(page.visits.includes("/archived/")); // it did go look on /archived/
+});
+
+test("delete: an archived delete confirmed but not seen to land is never pressed again (a2916)", async () => {
+  const session = { bentoMsgrArchivedNav: "42|" + 1e12, bentoMsgrReturnPath: "/" }; // Bento drove this tab here for 42
+  const first = openPage({ session, at: "/archived/", archived: ["90", "42"], archivedMs: 1, stubborn: true });
+  await first.apply(remove, 1000); // confirmed, but the page goes before the row is seen to leave
+  assert.deepEqual(first.pressed, ["42"]);
+  const again = openPage({ session, kept: first.kept, at: "/archived/", archived: ["90", "42"], archivedMs: 1 });
+  const outcome = await again.apply(remove, 60000);
+  assert.deepEqual([outcome.ok, outcome.retry, again.pressed], [false, false, []]);
+  assert.match(outcome.error, /still in Messenger's list/);
+});
+
+test("delete: one confirmed before is settled by the loaded archived list, not by Chats or an empty one (a2916)", async () => {
+  // A real first try: confirmed on /archived/, and the page goes before the row is seen to leave.
+  const session = () => ({ bentoMsgrArchivedNav: "42|" + 1e12, bentoMsgrReturnPath: "/" });
+  const first = openPage({ session: session(), at: "/archived/", archived: ["90", "42"], archivedMs: 1, stubborn: true });
+  await first.apply(remove, 1000);
+  assert.deepEqual(first.pressed, ["42"]);
+  const again = async (options) => {
+    const page = openPage({ kept: { ...first.kept }, ...options });
+    page.drop("42");
+    const outcome = await page.apply(remove, 60000);
+    assert.deepEqual(page.pressed, []);
+    return outcome;
+  };
+  const listed = /still in Messenger's list/;
+  // The archived list's rows come long after its grid: that emptiness is not the chat being gone.
+  assert.match((await again({ session: session(), at: "/archived/", archived: ["90", "42"], archivedMs: 9000 })).error, listed);
+  // Back on Chats, where an archived chat never shows.
+  assert.match((await again({ archived: ["90", "42"], archivedMs: 2000 })).error, listed);
+  assert.equal((await again({ archived: ["90"], archivedMs: 2000 })).ok, true);
+});
+
+test("delete: the archived list waits while Scott is using the tab or has words typed there (a2916)", async () => {
+  const typing = openPage();
+  typing.body.querySelector('[role="main"]').add(Object.assign(typing.composer("41"), { words: "half a line" }));
+  for (const page of [openPage({ focused: true }), typing]) {
+    page.drop("42");
+    const outcome = await page.apply(remove, 60000);
+    assert.deepEqual([outcome.ok, outcome.retry, page.visits], [false, true, []]);
+    assert.match(outcome.error, /not using the Messenger tab/);
+  }
+});
+
+test("delete: the archived list is searched to its real end, and left only once Messenger has saved the delete (a2916)", async () => {
+  const session = () => ({ bentoMsgrArchivedNav: "42|" + 1e12, bentoMsgrReturnPath: "/" });
+  // The left rail's Archive link carries a chat's id before any row is drawn: it is no row.
+  const rail = openPage({ session: session(), at: "/archived/", archived: ["42"], archivedMs: 9000 });
+  rail.body.add(new Node("a", { href: "/archived/t/90/" }, ["Archive"]));
+  assert.deepEqual([(await rail.apply(remove, 60000)).ok, rail.pressed], [true, ["42"]]);
+  // Rows come as the last one is scrolled to, and only then.
+  const deep = openPage({ session: session(), at: "/archived/", archived: ["90", "91"], archivedMs: 500 });
+  deep.later(1000, () => {
+    const rows = deep.body.querySelectorAll('a[href*="/archived/t/"]');
+    rows.at(-1).scrollIntoView = () => { rows.at(-1).scrollIntoView = null; deep.later(1500, () => deep.addArchived("42")); };
+  });
+  assert.deepEqual([(await deep.apply(remove, 60000)).ok, deep.pressed], [true, ["42"]]);
+  // Messenger drops the row, then saves: leaving the page within about 5 seconds can undo it.
+  const left = openPage({ session: session(), at: "/archived/", archived: ["90", "42"], archivedMs: 1 });
+  await left.apply(remove, 5000);
+  assert.deepEqual([left.pressed, left.visits], [["42"], []]);
+  await left.run(5000);
+  assert.deepEqual(left.visits, ["/"]);
+});
+
+test("delete and unarchive: an archived list standing part-way down is searched from its top (a2916)", async () => {
+  const session = () => ({ bentoMsgrArchivedNav: "42|" + 1e12, bentoMsgrReturnPath: "/" });
+  const archived = ["42", "91", "92", "93", "94", "95"];
+  for (const [action, done] of [["delete", "pressed"], ["unarchive", "unarchived"]]) {
+    const page = Object.assign(openPage({ session: session(), at: "/archived/", archived, archivedMs: 500 }), { archivedFrom: 3 });
+    await page.apply({ ...remove, action }, 60000);
+    assert.deepEqual(page[done], ["42"], action);
+  }
+  // One that is on neither list is still settled, after a look at all of it.
+  const gone = Object.assign(openPage({ session: session(), at: "/archived/", archived: archived.slice(1), archivedMs: 500 }), { archivedFrom: 2 });
+  assert.deepEqual([(await gone.apply(remove, 60000)).ok, gone.pressed], [true, []]);
+});
+
+test("delete: an archived row that is slow to go still gets its whole wait before the page is left (a2916)", async () => {
+  const session = { bentoMsgrArchivedNav: "42|" + 1e12, bentoMsgrReturnPath: "/" };
+  const page = openPage({ session, at: "/archived/", archived: ["90", "42"], archivedMs: 1, goneMs: 8000 });
+  let went = 0;
+  const drop = page.drop;
+  page.drop = (cid) => { went = page.now; drop(cid); };
+  const go = page.visits.push.bind(page.visits);
+  let left = 0;
+  page.visits.push = (where) => { left = page.now; return go(where); };
+  assert.equal((await page.apply(remove, 60000)).ok, true);
+  assert.ok(went && left - went >= 5000, `left ${left - went}ms after the row went`);
+});
+
+test("delete: an archive with nothing in it says so, and that settles a chat in neither list (a2916)", async () => {
+  for (const saysEmpty of [true, false]) { // one that is merely empty may still be loading: held
+    const page = Object.assign(openPage({ archived: [], archivedMs: 2000 }), { saysEmpty });
+    page.drop("42");
+    const outcome = await page.apply(remove, 60000);
+    assert.deepEqual([outcome.ok, outcome.retry, page.pressed], [saysEmpty, !saysEmpty, []]);
+  }
+});
+
 test("archive: done when the row's menu flips to Unarchive, and the row stays in the list (a2884)", async () => {
   const page = openPage();
   assert.equal((await page.apply({ action: "archive" })).ok, true);
@@ -622,12 +781,17 @@ test("archive: a chat already archived is done and nothing is pressed, on its ow
   assert.deepEqual(stale.saved, []);
 });
 
-test("read and unread: a chat archived in Messenger has no read mark to press, which is no failure (a2899)", async () => {
-  for (const action of ["read", "unread"]) {
+test("read: a chat archived in Messenger is settled, saying nothing was cleared; a mark-unread there fails (a2899, a2916)", async () => {
+  // Still listed until a reload, and gone from the list after one.
+  for (const listed of [true, false]) {
     const page = openPage();
-    page.archivedChats.add("42");
-    assert.equal((await page.apply({ action })).ok, true);
-    assert.deepEqual([page.marked, page.unarchived], [[], []]);
+    if (listed) page.archivedChats.add("42");
+    else page.drop("42");
+    const read = await page.apply({ action: "read" }, 60000);
+    assert.deepEqual([read.ok, read.retry, read.not_applied], [true, false, true]);
+    assert.match(read.error, /^not applied at source: /);
+    const unread = await page.apply({ id: 999, action: "unread" }, 60000);
+    assert.deepEqual([unread.ok, page.marked, page.unarchived], [false, [], []]);
   }
 });
 
@@ -713,6 +877,22 @@ test("read and unread: press Messenger's own item, and leave a chat already in t
     assert.deepEqual([...page.unread], unread);
     assert.deepEqual(page.marked, marked);
     assert.equal(page.body.querySelector('[role="menu"]'), null, "the menu is closed again");
+  }
+});
+
+test("read, unread, mute and unmute: a press Messenger ignored is never reported done (a2916)", async () => {
+  for (const deaf of [false, true]) {
+    for (const [action, before] of [["read", { unread: new Set(["42"]) }], ["unread", {}], ["mute", {}], ["unmute", { muted: true }]]) {
+      const page = Object.assign(openPage(), { steps: STEPS, deaf }, before);
+      const outcome = await page.apply({ action }, 30000);
+      assert.deepEqual([outcome.ok, outcome.retry], [!deaf, false], action);
+      if (deaf) assert.match(outcome.error, /didn't make the change/);
+      assert.equal(page.body.querySelector('[role="menu"]'), null, "the menu is closed again");
+      if (deaf) continue;
+      const pressed = [page.marked.length, page.pressed.length];
+      assert.equal((await page.apply({ id: 999, action }, 30000)).ok, true);
+      assert.deepEqual([page.marked.length, page.pressed.length], pressed, "already so: nothing pressed");
+    }
   }
 });
 

@@ -955,11 +955,11 @@ function bentoMsgrActionControl(action) {
   // item toggled to "Unmute notifications" and takes no dialog.
   if (action === "mute") {
     return {
-      label: /^\s*mute\b/i, exclude: /unmute/i, code: 2,
+      label: /^\s*mute\b/i, exclude: /unmute/i, code: 2, already: /^\s*unmute\b/i,
       steps: [/^\s*next\s*$/i, /^\s*until i turn it back on\s*$/i, /^\s*mute\s*$/i],
     };
   }
-  if (action === "unmute") return { label: /^\s*unmute\b/i, exclude: null, code: 3 };
+  if (action === "unmute") return { label: /^\s*unmute\b/i, exclude: null, code: 3, already: /^\s*mute\b/i };
   if (action === "delete") return { label: /^\s*delete chat\s*$/i, exclude: null, code: 4, confirm: /^\s*delete( chat)?\s*$/i };
   // Spam is a REPORT, offered only on an end-to-end-encrypted chat (the server refuses it on any other
   // thread, so this control is only ever handed an e2ee conversation). Its live flow walks three dialogs:
@@ -1974,8 +1974,9 @@ function bentoMsgrReactionItem(menu, emoji) {
   var OPEN_BY_URL_TICKS = 25;     // ~5s cap waiting for the PANE to prove the chat after opening it by URL
   var HUNT_END_STALE = 6;         // this many scrolls with no new conversation: the hunt for a row is at the list's end
   var HUNT_MAX_MS = 20 * 1000;    // the hunt's share of the worker's 35s for one action; past it, hold and retry
-  var ARCHIVED_FIND_TICKS = 75;   // look for a row on /archived/ for up to ~15s (x BACKFILL_SETTLE_MS)
-  var ARCHIVED_STILL_TICKS = 10;  // a list unchanged for ~2s has finished loading
+  var ARCHIVED_FIND_TICKS = 100;  // look for a row on /archived/ for up to ~20s (x BACKFILL_SETTLE_MS)
+  var ARCHIVED_TOP_TICKS = 5;     // the same for ~1s, scrolled up, is its top
+  var ARCHIVED_STILL_TICKS = 20;  // a list that draws nothing new for ~4s, scrolled to its last row, has ended
   var MOVED_GONE_TRIES = 125;     // ~10s (x APPLY_MENU_SETTLE_MS) for an archived or unarchived row to leave its list for good
   var MOVED_SAVED_TRIES = 63;     // Messenger drops the row before saving: leaving the page within ~5s undoes it
   var ARCHIVE_CONFIRM_TRIES = 15; // re-read a row's menu this many times for its "Archive chat" -> "Unarchive chat" flip (a2884)
@@ -1989,8 +1990,8 @@ function bentoMsgrReactionItem(menu, emoji) {
   var REQUESTS_WALK_TS_KEY = "bentoMsgrRequestsWalkAt";
   var MSGR_RETURN_PATH_KEY = "bentoMsgrReturnPath"; // where a walk started, so a reload mid-walk can return there
   var MSGR_WALK_PENDING_KEY = "bentoMsgrWalkPending"; // a requests walk is in flight across the /requests/ navigation
-  var MSGR_UNARCHIVE_KEY = "bentoMsgrUnarchiveAt"; // when an unarchive took this tab to /archived/
-  var MSGR_UNARCHIVE_MS = 90 * 1000; // how long that page is left there for the unarchive to finish
+  var MSGR_ARCHIVED_NAV_KEY = "bentoMsgrArchivedNav"; // "<cid>|<ms>": a Bento action took this tab to /archived/ for <cid>
+  var MSGR_ARCHIVED_NAV_MS = 90 * 1000; // how long that page is left there for the action (unarchive, or an archived delete) to finish
   // Scott's Messenger tab is ALWAYS a background tab, where Chrome's intensive timer throttling clamps a chained
   // setTimeout (depth >= 5) to ~once a MINUTE after 5 minutes hidden. Every poll below is such a chain, so one
   // walk-back pass stretched to tens of minutes -- past the watchdog, which freed ``backfilling`` mid-pass so the
@@ -2455,59 +2456,82 @@ function bentoMsgrReactionItem(menu, emoji) {
   function requestsWalkPending() {
     try { return sessionStorage.getItem(MSGR_WALK_PENDING_KEY) === "1"; } catch (e) { void e; return false; }
   }
-  // An unarchive took this tab to /archived/ and hasn't finished. The page load ended the script that asked, so
-  // the same action comes round again to this page.
-  function unarchivePending() {
-    try { return Date.now() - Number(sessionStorage.getItem(MSGR_UNARCHIVE_KEY) || 0) < MSGR_UNARCHIVE_MS; } catch (e) { void e; return false; }
+  // A Bento action (unarchive, or a delete checking the archived copy) took this tab to /archived/ and hasn't
+  // finished. The page load ended the script that asked, so the same action comes round again to this page. The
+  // marker carries the conversation id so the apply listener and the worker can tell the continuation of THIS
+  // check from a fresh action that merely happens to land on /archived/.
+  function setArchivedNav(cid) {
+    try { sessionStorage.setItem(MSGR_ARCHIVED_NAV_KEY, (cid || "") + "|" + Date.now()); } catch (e) { void e; }
+  }
+  function archivedNavPending() {
+    try { return Date.now() - Number((sessionStorage.getItem(MSGR_ARCHIVED_NAV_KEY) || "").split("|")[1] || 0) < MSGR_ARCHIVED_NAV_MS; } catch (e) { void e; return false; }
+  }
+  function archivedNavCid() {
+    try { return archivedNavPending() ? (sessionStorage.getItem(MSGR_ARCHIVED_NAV_KEY) || "").split("|")[0] : ""; } catch (e) { void e; return ""; }
   }
   // Return a tab stranded on /requests/ or /archived/ to the chat list -- the persisted start, else "/" -- but
-  // only when it is safe: no Bento action is mid-flight, no requests walk or unarchive is mid-resume (they return on their own),
+  // only when it is safe: no Bento action is mid-flight, no requests walk or archived-nav is mid-resume (they return on their own),
   // and Scott isn't looking. Returns true if it navigated.
   function rescueStrandedView() {
     var stranded = location.pathname.indexOf("/requests") === 0 || location.pathname.indexOf("/archived") === 0;
-    if (!stranded || actionBusy || requestsWalkPending() || unarchivePending() || userViewing()) return false;
+    if (!stranded || actionBusy || requestsWalkPending() || archivedNavPending() || userViewing()) return false;
     var back = "";
     try { back = sessionStorage.getItem(MSGR_RETURN_PATH_KEY) || ""; } catch (e) { void e; }
     clearReturnPath();
     navTo(back && back.indexOf("/requests") !== 0 && back.indexOf("/archived") !== 0 ? back : "/");
     return true;
   }
-  function archivedRowAnchor(cid) {
-    var anchors = document.querySelectorAll('a[href*="/archived/t/"]');
-    for (var i = 0; i < anchors.length; i++) {
-      if ((attr(anchors[i], "href") || "").indexOf("/archived/t/" + cid) !== -1) return anchors[i];
-    }
-    return null;
+  // The archived chats drawn: real rows only, since the left rail's Archive link carries a chat's id too. A row is
+  // known by its list as well as its address, in case an end-to-end-encrypted one has another (a2916).
+  function archivedRows() {
+    return Array.prototype.filter.call(document.querySelectorAll('a[href*="/t/"]'), function (a) {
+      var grid = a.closest('[role="row"]') && a.closest('[role="grid"]');
+      return !!grid && (attr(a, "href").indexOf("/archived/") !== -1 || attr(grid, "aria-label") === "Archived chats");
+    });
   }
-  // The Archived list's own scroller ([role=grid][aria-label="Archived chats"]), never the stale Chats grid.
-  function archivedScroller() {
-    return nearestScroller(q(document, '[role="grid"][aria-label="Archived chats"]'));
+  function archivedRowAnchor(cid) {
+    return archivedRows().filter(function (a) { return bentoMsgrConvIdFromHref(attr(a, "href")) === cid; })[0] || null;
+  }
+  // The Archived list itself ([role=grid][aria-label="Archived chats"]), never the stale Chats grid.
+  function archivedGrid() {
+    return q(document, '[role="grid"][aria-label="Archived chats"]');
   }
   // The Archived view has actually ROUTED and rendered: the URL is /archived/ AND its grid (or a row link) is
   // present. navTo kicks an async SPA route, so we must wait for this before searching (a2795, Prime live-QE).
   function archivedViewReady() {
     return location.pathname.indexOf("/archived") === 0
-      && !!(q(document, '[role="grid"][aria-label="Archived chats"]') || archivedRowAnchor(""));
+      && !!(archivedGrid() || archivedRows().length);
   }
   // Go to /archived/ (if not already there) and scroll ITS list until this conversation's row appears. Resolves
   // {row}, or {missing: true} once the whole list has loaded without it, or {} when that can't be told yet: the
-  // grid is drawn seconds before its rows, so an empty list is still a loading one.
+  // grid is drawn seconds before its rows, so an empty list is still a loading one unless it says it has none.
+  // Messenger's lists move only when a real row is scrolled into view (a2795 B05). The list may stand anywhere, so it
+  // is taken to its top first: only a look from there to the end says a chat is missing (a2916).
   function waitArchivedRow(cid) {
     if (location.pathname.indexOf("/archived") !== 0) navTo("/archived/");
     return new Promise(function (resolve) {
-      var ticks = 0, still = 0, last = "";
+      var ticks = 0, still = 0, seen = Object.create(null), climbing = true;
       (function reach() {
         if (archivedViewReady()) {
           var a = archivedRowAnchor(cid);
           if (a) { resolve({ row: a }); return; }
-          var el = archivedScroller();
-          var rows = document.querySelectorAll('a[href*="/archived/t/"]').length;
-          var now = [rows, el ? el.scrollTop : 0, el ? el.scrollHeight : 0].join();
-          still = now === last ? still + 1 : 0;
-          last = now;
-          var bottom = !el || el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
-          if (rows && bottom && still >= ARCHIVED_STILL_TICKS) { resolve({ missing: true }); return; }
-          if (el && !bottom) el.scrollTop = el.scrollTop + (el.clientHeight || 400);
+          var grid = archivedGrid();
+          var rows = archivedRows();
+          var fresh = rows.filter(function (row) { return !seen[attr(row, "href")]; });
+          fresh.forEach(function (row) { seen[attr(row, "href")] = true; });
+          var loading = grid && q(grid, '[data-visualcompletion="loading-state"]');
+          still = fresh.length || loading ? 0 : still + 1;
+          var none = grid && /^\s*no archived chats/i.test(text(grid));
+          if (climbing && (rows.length || none) && still >= ARCHIVED_TOP_TICKS) {
+            climbing = false;
+            still = 0;
+            seen = Object.create(null);
+          }
+          if (!climbing && still >= ARCHIVED_STILL_TICKS) { resolve({ missing: true }); return; }
+          var scroller = climbing && nearestScroller(grid);
+          if (scroller) scroller.scrollTop = 0;
+          var next = rows[climbing ? 0 : rows.length - 1];
+          if (next && next.scrollIntoView) next.scrollIntoView({ block: climbing ? "start" : "end" });
         }
         if (++ticks >= ARCHIVED_FIND_TICKS) { resolve({}); return; }
         bgTick(BACKFILL_SETTLE_MS).then(reach);
@@ -2523,14 +2547,14 @@ function bentoMsgrReactionItem(menu, emoji) {
       return gone >= MOVED_SAVED_TRIES;
     }, MOVED_GONE_TRIES);
   }
-  // Take the tab back from /archived/ to where the unarchive found it, once its answer has had time to reach the
+  // Take the tab back from /archived/ to where the action found it, once its answer has had time to reach the
   // worker: this is a page load too. A tab Scott had put on /archived/ himself stays there.
   function leaveArchived() {
-    if (!unarchivePending()) return;
+    if (!archivedNavPending()) return;
     var back = "";
     try {
       back = sessionStorage.getItem(MSGR_RETURN_PATH_KEY) || "";
-      sessionStorage.removeItem(MSGR_UNARCHIVE_KEY);
+      sessionStorage.removeItem(MSGR_ARCHIVED_NAV_KEY);
     } catch (e) { void e; }
     bgTick(APPLY_MENU_SETTLE_MS * 3).then(function () {
       if (location.pathname.indexOf("/archived") !== 0 || actionBusy) return; // rescueStrandedView returns it later
@@ -2548,7 +2572,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   function driveUnarchive(cid, control, dryRun) {
     if (location.pathname.indexOf("/archived") !== 0) {
       persistReturnPath(location.pathname + location.search);
-      try { sessionStorage.setItem(MSGR_UNARCHIVE_KEY, String(Date.now())); } catch (e) { void e; }
+      setArchivedNav(cid);
     }
     return waitArchivedRow(cid).then(function (found) {
       if (found.missing) return dryRun ? 1 : 0;
@@ -2709,7 +2733,7 @@ function bentoMsgrReactionItem(menu, emoji) {
           var complete = !!(ok1 && ok2);
           postMessengerRequestsReconcile(map, complete);
           finishWalk({ posted: 1, complete: complete ? 1 : 0, count: Object.keys(map).length },
-            !userViewing() && !unarchivePending()); // an unarchive is taking the tab somewhere itself
+            !userViewing() && !archivedNavPending()); // an archived-list action is taking the tab somewhere itself
         });
       });
     })();
@@ -3009,13 +3033,21 @@ function bentoMsgrReactionItem(menu, emoji) {
     return markDelete(id, "gone").catch(function (e) { void e; }).then(function () { return 0; });
   }
 
-  // Wait for a chat whose delete was confirmed to leave the list: 0 once it has, else 9.
+  // Wait for a chat whose delete was confirmed to leave its list: 0 once it has, else 9. On /archived/ that is the
+  // archived list, and it has to stay away until Messenger has saved it: leaving that page sooner can undo it. A list
+  // drawn with no rows at all says nothing, unless this chat was its only one.
   function awaitDeleted(cid, id) {
-    var absent = 0;
+    var onArchived = location.pathname.indexOf("/archived") === 0;
+    var alone = onArchived && archivedRows().length <= 1;
+    var absent = 0, looks = 0;
     return pollFor(function () {
-      absent = !q(document, '[role="dialog"]') && listLinks().length && !convAnchor(cid) ? absent + 1 : 0;
-      return absent >= 3; // held, not a list caught between redraws
-    }, DELETE_VERIFY_TRIES).then(function (gone) { return gone ? deleteDone(id) : 9; });
+      var loaded = onArchived ? archivedViewReady() && (alone || archivedRows().length) : listLinks().length;
+      var listed = onArchived ? archivedRowAnchor(cid) : convAnchor(cid);
+      absent = !q(document, '[role="dialog"]') && loaded && !listed ? absent + 1 : 0;
+      if (absent >= (onArchived ? MOVED_SAVED_TRIES : 3)) return "gone"; // held, not a list caught between redraws
+      // One that has just gone gets its whole wait, however late it went: an early answer would leave the page.
+      return ++looks >= (onArchived ? MOVED_GONE_TRIES : DELETE_VERIFY_TRIES) && !absent && "listed";
+    }, MOVED_GONE_TRIES + MOVED_SAVED_TRIES).then(function (end) { return end === "gone" ? deleteDone(id) : 9; });
   }
 
   // Press a delete's confirm button and wait for the chat to leave the list. Messenger closing the dialog is not
@@ -3040,17 +3072,50 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
+  // A delete whose chat has no Chats-list row: it may be archived, not gone. Settle it on /archived/ -- going there
+  // is a page load, so the first call dies and the worker hands the delete back to the fresh script here (the
+  // archived-nav marker, carrying this cid, lets the apply listener run it with no Chats list and routes it back).
+  // Absent from the loaded archived list too => gone from both => done; still on it => delete it from its archived
+  // row's menu ("Unarchive chat"/"Delete chat", realClick), keeping the "clicked"/"gone" mark so a confirm is never
+  // pressed twice. waitArchivedRow {} (can't tell yet, its rows come seconds after its grid) holds (3), never settles.
+  function driveArchivedDelete(act, control, mark) {
+    var cid = act.messenger_thread_id;
+    if (location.pathname.indexOf("/archived") !== 0) {
+      // A page load would take words he is typing with it, or the chat he is reading.
+      if (userViewing() || composerWords(messengerComposer())) return Promise.resolve(13);
+      persistReturnPath(location.pathname + location.search);
+      setArchivedNav(cid);
+    }
+    return waitArchivedRow(cid).then(function (found) {
+      if (found.missing) return act.dry_run ? 0 : deleteDone(act.id);
+      var row = found.row && found.row.closest ? found.row.closest('[role="row"]') : null;
+      if (!row) return 3;
+      if (mark) return awaitDeleted(cid, act.id); // confirmed before: slow to go, and never pressed again
+      return openRowMenu(found.row, cid, control, realClick).then(function (menu) {
+        if (menu.code) return menu.code;
+        if (act.dry_run) { closeMenu(); return 1; } // found + label-checked, never click on dry-run
+        if (q(document, '[role="dialog"]')) { closeMenu(); return 10; } // a dialog of Scott's is in the way
+        if (!realClick(menu.item)) { closeMenu(); return 8; }
+        return confirmDelete(cid, control, act.id);
+      });
+    }).then(function (code) {
+      if (code !== 3) leaveArchived();
+      return code;
+    });
+  }
+
   // A row that will not surface. For an ARCHIVE: a row absent from a FULLY-walked Chats list (``complete``) is
   // already archived -- archiving moves a chat out of Chats, so a complete-list absence is the done state, reported
   // idempotently with NO navigation (a2884, Prime live: re-sent archives of already-archived chats held forever). A
   // row absent from a PARTIAL walk (the hop cap hit before the bottom) is only one we failed to surface -> hold and
-  // retry. Never navigate to /archived/ to confirm mid-apply: that reloads the tab and kills this action's reply.
-  // For a DELETE the goal is a chat that is gone, so one missing from the whole list is done too, whether Bento pressed
-  // it or Scott deleted or left the chat in Messenger himself (a2907); with no row drawn at all the list says nothing.
-  function missingRow(act, mark, complete) {
+  // retry. For a DELETE the chat may be archived rather than gone -- absent from Chats but still on /archived/ -- so
+  // its done state is an absence from BOTH lists; driveArchivedDelete checks (and deletes) there (a2916).
+  function missingRow(act, mark, complete, control) {
     if (act.action === "archive") return Promise.resolve(complete ? 0 : 3);
-    if (act.action !== "delete" || !complete || !listLinks().length) return Promise.resolve(3);
-    return act.dry_run ? Promise.resolve(0) : deleteDone(act.id);
+    if (!complete || !listLinks().length) return Promise.resolve(3);
+    if (act.action === "read") return Promise.resolve(14); // archived or gone: no read mark to clear
+    if (act.action !== "delete") return Promise.resolve(3);
+    return driveArchivedDelete(act, control, mark);
   }
 
   // The row's own archive word: an archived chat's menu offers "Unarchive chat" where a live one offers "Archive
@@ -3066,14 +3131,14 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
   // The menu had no item for ``act``. Messenger keeps an archived chat in the Chats list until a reload, with only
-  // "Unarchive chat" and "Delete chat" in its menu: an archive of it is done already, and it has no read mark to
-  // press. One read could be another row's menu (a2884), so that is believed only from this row's menu opened anew,
-  // once every menu is closed. Else 2, the plain failure (a2899).
+  // "Unarchive chat" and "Delete chat" in its menu: an archive of it is done already, and a read has no mark to clear
+  // (14). One read could be another row's menu (a2884), so that is believed only from this row's menu opened anew,
+  // once every menu is closed. Else 2, the plain failure (a2899), as for a mark-unread: nothing was marked (a2916).
   function withoutItem(act) {
-    if (["archive", "read", "unread"].indexOf(act.action) === -1) return Promise.resolve(2);
+    if (["archive", "read"].indexOf(act.action) === -1) return Promise.resolve(2);
     return pollFor(function () { return !q(document, '[role="menu"]'); }, MENU_POLL_TRIES).then(function (closed) {
       return closed ? readArchivedWord(act.messenger_thread_id) : null;
-    }).then(function (archived) { return archived ? 0 : 2; });
+    }).then(function (archived) { return !archived ? 2 : act.action === "read" ? 14 : 0; });
   }
 
   // Archive was clicked: 0 once the row's OWN menu shows "Unarchive chat" -- Messenger's own word that the archive
@@ -3082,15 +3147,35 @@ function bentoMsgrReactionItem(menu, emoji) {
   // the menu, read, still offers "Archive chat"; a row whose menu can never be read is a hold (3), never a false
   // done. A chat that is back UNREAD was archived and then written in: also 0, since re-archiving would hide it.
   function awaitArchived(cid, wasUnread) {
+    return awaitWord(function () { return readArchivedWord(cid); }, 9, function () {
+      var back = convAnchor(cid);
+      return back && !wasUnread && rowUnread(rowOf(back), back);
+    });
+  }
+
+  // Read marks and mutes were clicked: 0 once the row's own menu offers the opposite item, 12 while it still offers the
+  // same one, so a click Messenger ignored is never called done (a2916).
+  function awaitFlipped(cid, control) {
+    return awaitWord(function () {
+      var a = convAnchor(cid);
+      if (!a || !a.closest('[role="row"]')) return Promise.resolve(null);
+      return openRowMenu(a, cid, control, clickControl).then(function (menu) {
+        closeMenu();
+        return menu.code === 0 ? !menu.item : null;
+      });
+    }, 12, function () { return false; });
+  }
+
+  // Ask ``read`` what the row's menu says until it says yes (0) or the tries run out: ``failure`` when it was read and
+  // said no, 3 when it never could be. ``settled`` is another way to know it is done.
+  function awaitWord(read, failure, settled) {
     return new Promise(function (resolve) {
       var tries = 0, readOnce = false;
       (function check() {
-        readArchivedWord(cid).then(function (archived) {
-          if (archived === true) { resolve(0); return; }
-          if (archived === false) readOnce = true;
-          var back = convAnchor(cid);
-          if (back && !wasUnread && rowUnread(rowOf(back), back)) { resolve(0); return; }
-          if (++tries >= ARCHIVE_CONFIRM_TRIES) { resolve(readOnce ? 9 : 3); return; }
+        read().then(function (word) {
+          if (word === true || settled()) { resolve(0); return; }
+          if (word === false) readOnce = true;
+          if (++tries >= ARCHIVE_CONFIRM_TRIES) { resolve(readOnce ? failure : 3); return; }
           bgTick(APPLY_MENU_SETTLE_MS).then(check);
         });
       })();
@@ -3103,7 +3188,13 @@ function bentoMsgrReactionItem(menu, emoji) {
   function driveRowAction(act, control) {
     if (!control.confirm) return driveRow(act, control, "");
     return deleteMarks().then(function (marks) {
-      return marks[act.id] === "gone" ? 0 : driveRow(act, control, marks[act.id]); // its reply was lost, not its work
+      if (marks[act.id] === "gone") return 0; // its reply was lost, not its work
+      // This tab is on /archived/ for THIS chat (the marker): carry on the archived-copy check/delete the fresh
+      // script here was handed. A fresh delete (no matching marker) still goes through the Chats list first.
+      if (location.pathname.indexOf("/archived") === 0 && archivedNavPending() && archivedNavCid() === act.messenger_thread_id) {
+        return driveArchivedDelete(act, control, marks[act.id]);
+      }
+      return driveRow(act, control, marks[act.id]);
     }, function () { return 11; });
   }
   function driveRow(act, control, mark) {
@@ -3114,7 +3205,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     var startTop = scroller ? scroller.scrollTop : 0;
     return scrollRowIntoView(cid).then(function (found) {
       var a = found.row;
-      if (!a || !a.closest('[role="row"]')) return missingRow(act, mark, found.complete);
+      if (!a || !a.closest('[role="row"]')) return missingRow(act, mark, found.complete, control);
       // Confirmed before and still listed: slow to go, or back with a new message. Pressing again could lose that.
       if (mark) return awaitDeleted(cid, act.id);
       var wasUnread = rowUnread(rowOf(a), a);
@@ -3124,9 +3215,13 @@ function bentoMsgrReactionItem(menu, emoji) {
         if (act.dry_run) { closeMenu(); return 1; } // found + label-checked, but DON'T click
         if (control.confirm && q(document, '[role="dialog"]')) { closeMenu(); return 10; } // not ours to confirm in
         if (!clickControl(menu.item)) { closeMenu(); return 8; }
-        if (control.steps) return new Promise(function (resolve) { walkDialogSteps(control.steps, 0, resolve); });
+        if (control.steps) {
+          return new Promise(function (resolve) { walkDialogSteps(control.steps, 0, resolve); }).then(function (code) {
+            return code || !control.already ? code : awaitFlipped(cid, control); // a report leaves nothing to read back
+          });
+        }
         if (act.action === "archive") return awaitArchived(cid, wasUnread);
-        return control.confirm ? confirmDelete(cid, control, act.id) : 0;
+        return control.confirm ? confirmDelete(cid, control, act.id) : awaitFlipped(cid, control);
       });
     }).then(function (code) {
       if (scroller) scroller.scrollTop = startTop;
@@ -3145,16 +3240,24 @@ function bentoMsgrReactionItem(menu, emoji) {
     9: "clicked, but the chat is still in Messenger's list",
     10: "another Messenger dialog is open",
     11: "not pressed: Bento's record of earlier deletes could not be reached",
+    12: "clicked, but Messenger didn't make the change",
+    14: "not applied at source: the chat is archived or gone there, with no read mark to clear",
+    13: "waiting until you're not using the Messenger tab, to check its archived chats",
   };
 
   // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
   // messenger_thread_id, a verb and a dry_run flag. Serialise them (each opens the one row menu, so parallel
-  // would fight over it); not ready (no list) -> hold everything (retry). Exception: unarchive navigates to the
-  // /archived/ list itself, so it does NOT need the Chats list present to run (a2795 bug 1).
+  // would fight over it); not ready (no list) -> hold everything (retry). Exceptions, which drive /archived/ and
+  // so need no Chats list: an unarchive, and a delete CONTINUING its archived-copy check here (the archived-nav
+  // marker names this chat). A fresh delete that merely lands on /archived/ has no matching marker -> held (a2916).
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || message.type !== "BENTO_APPLY_ACTIONS") return undefined;
     var list = Array.isArray(message.actions) ? message.actions : [];
-    var allNavigate = list.length && list.every(function (a) { return a.action === "unarchive"; });
+    var onArchived = location.pathname.indexOf("/archived") === 0;
+    var allNavigate = list.length && list.every(function (a) {
+      return a.action === "unarchive"
+        || (a.action === "delete" && onArchived && archivedNavPending() && archivedNavCid() === a.messenger_thread_id);
+    });
     if (!listLinks().length && !allNavigate) {
       try {
         sendResponse({ results: list.map(function (a) { return { id: a.id, ok: false, retry: true, error: "messenger tab not ready" }; }) });
@@ -3166,12 +3269,12 @@ function bentoMsgrReactionItem(menu, emoji) {
       return chain.then(function () {
         var control = bentoMsgrActionControl(act.action);
         var code = control ? control.code : -1;
-        function report(result, ok, retry, error) {
+        function report(result, ok, retry, error) { // an ``ok`` with an error is settled, and nothing changed there
           chrome.runtime.sendMessage(
             { type: "BENTO_DIAG", diag: { type: "messenger-action", action: code, result: result, dry: act.dry_run ? 1 : 0, host: location.host } },
             function () { void chrome.runtime.lastError; }
           );
-          out.push({ id: act.id, ok: ok, retry: retry, error: error });
+          out.push(Object.assign({ id: act.id, ok: ok, retry: retry, error: error }, ok && error ? { not_applied: true } : {}));
         }
         if (!act.messenger_thread_id || !control) { report(5, false, false, "unsupported messenger action"); return undefined; }
         // Unarchive drives the /archived/ list's row menu (archived chats have no Chats-list row); every other
@@ -3180,15 +3283,15 @@ function bentoMsgrReactionItem(menu, emoji) {
           ? driveUnarchive(act.messenger_thread_id, control, !!act.dry_run)
           : driveRowAction(act, control);
         return drive.then(function (result) {
-          var ok = result === 0 || result === 1; // a dry-run that FOUND the control counts as handled
+          var ok = result === 0 || result === 1 || result === 14; // a dry-run that FOUND the control counts as handled
           // Hold+retry ONLY for a target that is not there to act on yet (3: the virtualized row, or the archived
-          // list still loading; 10: a dialog of Scott's in the way). Anything else is a real actuation failure --
+          // list still loading; 10: a dialog of Scott's in the way; 13: he is using the tab). Anything else is a real actuation failure --
           // let it take the 3-strike complete path and fail fast with a clear reason, even on a dry-run, rather
           // than holding ~20x behind a false "tab wasn't ready" (a2795, Prime QA).
-          var retry = result === 3 || result === 10;
+          var retry = result === 3 || result === 10 || result === 13;
           var err = result === 3 && act.action === "unarchive" ? "couldn't reach the archived list"
             : (ACTION_ERRORS[result] || "messenger control not actuated") + ": " + act.action;
-          report(result, ok, retry, ok ? "" : err);
+          report(result, ok, retry, result === 14 ? ACTION_ERRORS[14] : ok ? "" : err);
         });
       });
     }, Promise.resolve()); }).then(function () {
@@ -3679,8 +3782,9 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // The worker asks each open messenger.com tab what it can see, so it can route a queued action to a tab
   // that holds the target conversation rather than the first tab found (which might be on /requests/). Reply
-  // with the open conversation id, the conversation ids in the Chats grid, and whether a grid is present at
-  // all -- ids and counts only, never a name or any message text (a2795 live-QE #12).
+  // with the open conversation id, the conversation ids in the Chats grid, whether a grid is present at all, and
+  // (navCid) which archived chat a Bento action drove this tab to /archived/ for -- ids and counts only, never a
+  // name or any message text (a2795 live-QE #12).
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || message.type !== "BENTO_MSGR_PROBE") return undefined;
     probedAt = Date.now();
@@ -3698,7 +3802,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     var signedIn = loggedOut ? false : (links.length > 0 ? true : null);
     try {
       sendResponse({ ok: true, openCid: openConvId(), rowCids: rowCids, hasGrid: links.length > 0,
-        archived: location.pathname.indexOf("/archived") === 0, signedIn: signedIn });
+        archived: location.pathname.indexOf("/archived") === 0, navCid: archivedNavCid(), signedIn: signedIn });
     } catch (e) { void e; }
     return true;
   });

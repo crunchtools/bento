@@ -1566,7 +1566,8 @@ class ActionsMixin(_Base):
         labels: dict[str, dict[str, list[str]]] | None = None,
         turn: int | None = None,
     ) -> dict[str, Any] | None:
-        """Record a mirrored action's outcome FROM Gmail. ``ok`` means it landed -> done. Otherwise
+        """Record a mirrored action's outcome FROM Gmail. ``ok`` means it landed -> done; with an ``error`` too, it
+        is settled though nothing changed there, and the result says so (a2916). Otherwise
         Gmail refused: put it back in the queue up to ACTION_MAX_ATTEMPTS tries, then roll Bento back
         from its undo snapshot and mark it failed, so Gmail's state wins. (For a tab that was never
         ready, so nothing was attempted, use ``hold_action_not_ready`` -- that is not a refusal.)
@@ -1587,15 +1588,16 @@ class ActionsMixin(_Base):
             did = int(row["turn"]) if turn is None else turn
             landed = str(row["state"]) not in ("done", "failed") and did > undo.get("merged_at_turn", -1)
             if not (landed if ok else failure_counts(row, turn, "sent")):
-                return self._late_report_locked(action_id, row, "it landed" if ok else error, labels)
-            outcome = "done" if ok else "no report" if error == _NO_REPORT else "refused"
+                return self._late_report_locked(action_id, row, error or "it landed" if ok else error, labels)
+            landed_as = "not applied" if error else "done"
+            outcome = landed_as if ok else "no report" if error == _NO_REPORT else "refused"
             gave_way = None if ok else self._gave_way_locked(action_id, row, now)
             if gave_way is not None:
                 self._record_attempt_locked(action_id, outcome, error, labels)
                 return gave_way
             attempts = int(row["attempts"]) + 1
             if ok:
-                state, result = "done", ""
+                state, result = "done", error[:500]
             elif attempts < ACTION_MAX_ATTEMPTS:
                 state, result = "queued", error[:500]
             else:

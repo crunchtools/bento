@@ -661,6 +661,8 @@ test("BENTO_DRAW_MESSAGES: a tab that goes quiet doesn't keep the debugger on (a
   vm.runInContext("Date.now = ((now) => () => now() + 60000)(Date.now)", worker); // its time is up
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.equal(worker.debuggerCalls.at(-1), "detach 1");
+  // The tab is told it wasn't drawn to the end, so it never takes what it didn't find for gone (a2916).
+  assert.equal(await new Promise((resolve) => worker.hear({ type: "BENTO_DRAW_MESSAGES", on: false }, { tab: { id: 1 } }, resolve)), false);
 });
 
 test("prepareMessagesDraft: when it can't click (attach refused), it brings the tab forward for Scott", async () => {
@@ -1208,6 +1210,47 @@ test("an unarchive goes to the tab already on the Archived list, and is asked ag
   assert.deepEqual(plain(reports), [[{ id: 5, ok: true, retry: false, error: "" }]]);
 });
 
+test("a delete checking the archived copy goes to the /archived/ tab for that chat, and is re-asked after the page load (a2916)", async () => {
+  const { worker, reports } = loadApplyWorker([{ id: 7, action: "delete", thread_id: "messenger:42" }]);
+  // Tab 1 holds the Chats grid; tab 2 is already on /archived/, driven there by Bento for chat 42 (navCid).
+  const probes = { 1: { ok: true, rowCids: ["41"], hasGrid: true }, 2: { ok: true, rowCids: [], hasGrid: false, archived: true, navCid: "42" } };
+  const asked = [];
+  const injected = [];
+  const query = worker.chrome.tabs.query;
+  worker.chrome.tabs.query = (filter, cb) => (String(filter.url).includes("messenger") ? cb([{ id: 1 }, { id: 2 }]) : query(filter, cb));
+  worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+    if (message.type === "BENTO_MSGR_PROBE") { cb(probes[tabId]); return; }
+    if (message.type !== "BENTO_APPLY_ACTIONS") { cb(); return; }
+    asked.push(tabId);
+    cb(asked.length === 1 ? undefined : { results: [{ id: 7, ok: true, retry: false, error: "" }] });
+  };
+  worker.chrome.runtime.getManifest = () => ({ version: "1", content_scripts: [{ matches: ["https://messages.google.com/*"], js: [] }] });
+  worker.chrome.scripting = { executeScript: (what, cb) => { if (probes[what.target.tabId]) injected.push(what.target.tabId); cb(); } };
+  await worker.drainMessengerActions("messenger");
+  assert.deepEqual([asked, injected], [[2, 2], [2]]); // routed to the /archived/ tab (2), re-asked there after the reload
+  assert.deepEqual(plain(reports), [[{ id: 7, ok: true, retry: false, error: "" }]]);
+});
+
+test("a fresh delete goes to a Chats-grid tab, not a tab merely parked on /archived/ for another chat (a2916)", async () => {
+  const { worker, reports } = loadApplyWorker([{ id: 8, action: "delete", thread_id: "messenger:42" }]);
+  // Tab 2 is on /archived/ but for chat 99, not 42: a fresh delete of 42 must go to the Chats-grid tab (1).
+  const probes = { 1: { ok: true, rowCids: ["42"], hasGrid: true }, 2: { ok: true, rowCids: [], hasGrid: false, archived: true, navCid: "99" } };
+  const asked = [];
+  const query = worker.chrome.tabs.query;
+  worker.chrome.tabs.query = (filter, cb) => (String(filter.url).includes("messenger") ? cb([{ id: 1 }, { id: 2 }]) : query(filter, cb));
+  worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+    if (message.type === "BENTO_MSGR_PROBE") { cb(probes[tabId]); return; }
+    if (message.type !== "BENTO_APPLY_ACTIONS") { cb(); return; }
+    asked.push(tabId);
+    cb({ results: [{ id: 8, ok: true, retry: false, error: "" }] });
+  };
+  worker.chrome.runtime.getManifest = () => ({ version: "1", content_scripts: [{ matches: ["https://messages.google.com/*"], js: [] }] });
+  worker.chrome.scripting = { executeScript: (what, cb) => cb() };
+  await worker.drainMessengerActions("messenger");
+  assert.deepEqual(asked, [1]); // the grid tab, which checks the Chats list first
+  assert.deepEqual(plain(reports), [[{ id: 8, ok: true, retry: false, error: "" }]]);
+});
+
 test("a reaction goes to the tab showing the chat, waits without one, and is never sent twice when the tab goes quiet", async () => {
   const react = { id: 6, action: "react", thread_id: "messenger:42", source_message_id: "M42_a", emoji: "\u{1F44D}", dry_run: false, remove: false };
   const outcome = async (probe, answer) => {
@@ -1379,6 +1422,25 @@ test("requestScrape maps each open tab to its driver and injects that driver's s
   };
   worker.requestScrape(true);
   tabs.forEach((tab) => assert.deepEqual(put[tab.id], BENTO_DRIVERS[tab.on].scripts, tab.on));
+});
+
+test("a search a busy tab hasn't run yet is asked for again, never reported as nothing found (a2916)", async () => {
+  const worker = loadWorker([{ id: 7 }], { 7: { account: "scott@example.com", session: true } });
+  const reports = [];
+  let asked = 0;
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type === "BENTO_WHOAMI") return cb({ account: "scott@example.com", session: true });
+    if (message.type === "BENTO_SEARCH") return cb(++asked < 3 ? { rows: [], error: "busy" } : { rows: [{ source_message_id: "m1" }] });
+    return cb && cb();
+  };
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: ["scott@example.com"] }) };
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "quarterly plan" }] }) };
+    if (path.startsWith("/api/search/report")) reports.push(JSON.parse(opts.body).found);
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  assert.deepEqual([asked, reports], [3, [1]]);
 });
 
 test("drainSearches runs a Gmail account's phrase search in its tab and ingests the hits (a2848 S19)", async () => {
@@ -2194,7 +2256,7 @@ test("Open in Google Messages: brings his own tab forward, or tells him why it c
   };
   const tab = (listed) => (message) => (message.type === "BENTO_SHOW_MESSAGES" ? listed : PING(message));
   assert.deepEqual(await press([{ id: 1 }], { 1: tab(true) }), ["tab 1", "window 9"]);
-  assert.match((await press([{ id: 1 }], { 1: tab(false) })).at(-1), /isn't in Google Messages' list/);
+  assert.match((await press([{ id: 1 }], { 1: tab("Google Messages no longer lists it") })).at(-1), /Couldn't open that conversation: Google Messages no longer lists it/);
   assert.deepEqual(await press([], {}), ["Google Messages isn't open in Chrome"]);
 });
 

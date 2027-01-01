@@ -457,8 +457,10 @@ class ActionsMixin(_Base):
                 said = error if isinstance(error, str) else ""
                 summary = self._store.hold_action_not_ready(raw_id, said[:500], gmail_labels, turn=turn)
             else:
-                err = error if isinstance(error, str) else ""
-                summary = self._store.complete_action(raw_id, bool(item.get("ok")), err, gmail_labels, turn=turn)
+                # Settled without the site changing (a read mark on a chat archived there): done, with the reason kept.
+                ok = bool(item.get("ok"))
+                err = error if isinstance(error, str) and (not ok or item.get("not_applied") is True) else ""
+                summary = self._store.complete_action(raw_id, ok, err, gmail_labels, turn=turn)
             if summary is not None:
                 done += 1
                 self._wake_for_slack(summary)

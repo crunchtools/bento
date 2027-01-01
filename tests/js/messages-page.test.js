@@ -51,14 +51,16 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   page.leave = () => { page.at = "new"; page.drawn = page.selected = ""; changed(); };
   // A list that draws three conversations at a time (page.windowed), from where it is scrolled to, and only while Chrome
   // draws the window: covered, scrolling it does nothing until the worker has it drawn.
-  const list = { top: 0, clientHeight: 300, get scrollHeight() { return convs.length * 100; }, dispatchEvent: () => undefined,
+  const list = { top: 0, clientHeight: 300, get scrollHeight() { return page.undrawn === undefined ? convs.length * 100 : 300; }, dispatchEvent: () => undefined,
     get scrollTop() { return list.top; },
     set scrollTop(top) { list.top = Math.max(0, Math.min(top, list.scrollHeight - list.clientHeight));
-      later(60, () => { if (!page.covered || page.helped) page.from = list.top / 100; }); } };
+      later(60, () => { if (!page.covered || page.helped) page.from = list.top / 100; }); if (page.onScroll) page.onScroll(); } };
   page.list = list;
   page.from = 0;
   page.draws = [];
-  const inList = () => convs.filter((c) => !c.unlisted).filter((_, i) => !page.windowed || (i >= Math.floor(page.from) && i < page.from + 3));
+  const inList = () => (page.noList ? [] : convs).filter((c) => !c.unlisted).filter((_, i) => !page.windowed || (i >= Math.floor(page.from) && i < page.from + 3))
+    // A tab Chrome has never drawn (page.undrawn): this many rows, too few to scroll, until the worker has it drawn.
+    .slice(0, page.undrawn);
   const rows = () => inList().map((c) => {
     const item = node({}, { "[data-e2e-conversation-name]": [node({}, null, c.name)], "mws-conversation-snippet": [node({}, null, c.last)],
       "mws-group-avatar": c.group ? [node({})] : [] });
@@ -66,7 +68,12 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     // Read live: the list can give a row it has already drawn to another conversation.
     const link = node({ get "data-e2e-conversation"() { return c.attrId || c.cid; }, get href() { return "/web/conversations/" + c.cid; },
       get "data-e2e-is-unread"() { return String(!!c.unread); } });
-    const act = (what) => () => { (page.acted ||= []).push(what + " " + c.cid); };
+    const act = (what) => () => {
+      (page.acted ||= []).push(what + " " + c.cid);
+      if (page.deaf) return; // pressed, and nothing came of it
+      const pressed = c.cid; // a row given to another conversation meanwhile keeps nothing of this
+      later(100, () => { const now = convs.find((one) => one.cid === pressed); now[what === "archive" ? "unlisted" : "unread"] = true; });
+    };
     if (page.rowControls === "hover") item.querySelectorAll = () => [Object.assign(node({ "aria-label": "Archive" }), { click: act("archive") })];
     const menu = Object.assign(node({ "aria-label": "Options", "aria-controls": page.menuNamed ? "menu-" + c.cid : null }), { click: () => {
       later(20, () => {
@@ -93,7 +100,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     return entry;
   };
   page.archive = []; // conversations in the Archived box, whose rows carry no id
-  const archived = () => page.archive.map((c) => node({}, { "*": [node({}, null, c.name)],
+  const archived = () => page.archive.map((c) => node({}, { "*": [node({}, null, c.name), node({}, null, c.last)],
     "[data-e2e-unarchive-button]": [{ click: () => { page.unarchived = c.cid; if (!page.stuck) convs.push(c); } }] }, c.name + c.last));
   const sent = []; // {cid, id, words} for each text the page sent
   const bubbles = () => (convs.find((c) => c.cid === page.drawn) || { ids: [] }).ids.map((id) => {
@@ -236,6 +243,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
       if (sel === "button,[role='button'],[role='option']") return choices();
       if (sel === "[data-e2e-branded-header-menu-button]") return [{ click: () => { if (!page.menuStuck) navs.push(navEntry()); } }];
       if (sel === "[data-e2e-nav-item='ARCHIVED']") return navs.slice();
+      if (sel.startsWith("mws-conversations-list mat-progress-spinner")) return page.fetching ? [node({})] : [];
       if (sel === "mat-dialog-container") return page.archiveOpen ? [node({})] : [];
       if (sel === "[data-e2e-archived-conversation]") return page.archiveOpen && !page.loading ? archived() : [];
       if (sel === "mat-dialog-container mat-progress-spinner") return page.archiveOpen && page.loading ? [node({})] : [];
@@ -300,7 +308,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
             return Promise.resolve(true);
           }
           if (m.type === "BENTO_ACCOUNT_STATE") return account === "hung" ? new Promise(() => undefined) : Promise.resolve(account);
-          if (m.type === "BENTO_DRAW_MESSAGES") { page.draws.push(m.on); page.helped = m.on && !page.undrawable; return Promise.resolve(page.helped || !m.on); }
+          if (m.type === "BENTO_DRAW_MESSAGES") { page.draws.push(m.on); page.helped = m.on && !page.undrawable; if (page.helped) page.undrawn = undefined; return Promise.resolve(page.helped || !m.on); }
           if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
           if (m.type === "BENTO_TEXT_OUTCOME") page.outcomes.push([m.id, m.ok, m.error, ...(m.maybe_sent ? ["maybe sent"] : [])]);
           if (m.type === "BENTO_TEXT_OUTCOME") page.textOutcomes.push({ id: m.id, ok: m.ok, error: m.error, hasTurn: "turn" in m, turn: m.turn });
@@ -335,15 +343,14 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     let reply;
     page.listeners.forEach((fn) => fn(message, null, (r) => { reply = r; }));
     await page.run(30000);
+    for (let i = 0; i < 15 && reply === undefined; i++) await page.run(10000); // a search through the list and the archive
     // Bring the reply out of the vm realm whole -- a nested value (e.g. the Send point) is a vm-realm object a
     // shallow spread would leave un-comparable across realms.
     return reply === undefined ? {} : JSON.parse(JSON.stringify(reply));
   };
   page.prepare = (draft) => ask({ type: "BENTO_PREPARE_MESSAGES", draft: { id: 7, ...draft } });
   page.apply = async (action) => ({ ...(await ask({ type: "BENTO_APPLY_ACTIONS", actions: [{ id: 1, ...action }] })).results[0] });
-  page.show = (conversation) => new Promise((resolve) => {
-    page.listeners.forEach((fn) => fn({ type: "BENTO_SHOW_MESSAGES", conversation }, null, resolve));
-  });
+  page.show = (conversation) => ask({ type: "BENTO_SHOW_MESSAGES", conversation });
   page.react = (react) => ask({ type: "BENTO_REACT_MESSAGES", react });
   page.searchFor = (query) => ask({ type: "BENTO_SEARCH", query });
   page.later = later;
@@ -748,15 +755,54 @@ test("in a covered window the worker has the list drawn while Bento looks, and s
   assert.deepEqual([page.at, page.draws], ["k10", [true, false]]);
   // When Chrome won't draw it, the text is not sent, and nothing else was opened.
   const dark = Object.assign(await openPage(MANY()), { windowed: true, covered: true, undrawable: true });
-  assert.match((await dark.prepare({ thread_id: "messages:k10", body: "hi" })).error, /couldn't find that conversation.*; not sent$/);
+  assert.match((await dark.prepare({ thread_id: "messages:k10", body: "hi" })).error, /couldn't look through all of Google Messages' list; not sent$/);
   assert.deepEqual([dark.clicked, dark.at, dark.list.top], [[], "k0", 0]);
 });
 
 test("a conversation that isn't in the list at all is looked for to its end, then refused, and the next text goes out (a2911)", async () => {
   const page = Object.assign(await openPage(MANY()), { windowed: true });
-  assert.match((await page.prepare({ thread_id: "messages:gone", body: "hi" })).error, /couldn't find that conversation.*; not sent$/);
+  assert.match((await page.prepare({ thread_id: "messages:gone", body: "hi" })).error, /no longer lists that conversation.*Type the number in Compose.*; not sent$/);
   assert.deepEqual([page.clicked, page.list.top, page.outcomes], [[], 0, []]);
   assert.deepEqual(await page.prepare({ thread_id: "messages:k1", body: "hi" }), READY);
+});
+
+test("a list too short to scroll until Chrome draws it is drawn and searched for a reply, not given up on (a2916)", async () => {
+  for (const undrawn of [0, 2]) { // no rows at all yet, or a few
+    const page = Object.assign(await openPage(MANY()), { windowed: true, covered: true, undrawn });
+    assert.deepEqual(await page.prepare({ kind: "reply", thread_id: "messages:k10", body: "on my way" }), READY);
+    assert.deepEqual([page.at, page.draws], ["k10", [true, false]]);
+  }
+});
+
+const GONE = { kind: "reply", thread_id: "messages:z", body: "on my way", conversation_name: "(330) 555-0123", conversation_snippet: "see you" };
+
+test("a reply to a conversation Google no longer lists starts it again by its number, read back exactly (a2916)", async () => {
+  const page = await withNumber({ name: "(330) 555-0123", unlisted: true });
+  assert.deepEqual(await page.prepare(GONE), READY);
+  assert.deepEqual([page.at, page.box.textContent, page.started], ["n", "on my way", 1]);
+  page.press();
+  await page.run(3000);
+  assert.deepEqual(page.outcomes, [[7, true, ""]]);
+  // Google gives that number to someone else, or to a group: nothing is typed.
+  for (const conv of [{ name: "Kim Lee" }, { name: "(330) 555-0199" }, { name: "(330) 555-0123", group: true }]) {
+    const wrong = await withNumber(conv);
+    assert.match((await wrong.prepare(GONE)).error, /; not sent$/);
+    assert.deepEqual([wrong.pastes, wrong.at], [undefined, "new"]);
+  }
+  // A name is no number, and a text that is gone can't be quoted: nothing is opened.
+  for (const [draft, why] of [[{ conversation_name: "Zoe" }, /doesn't know its phone number/], [{ reply_to_message_id: "messages:M1" }, /can't be quoted/]]) {
+    const left = await withNumber({ name: "(330) 555-0123", unlisted: true });
+    assert.match((await left.prepare({ ...GONE, ...draft })).error, why);
+    assert.deepEqual([left.started, left.at, left.pastes], [undefined, "a", undefined]);
+  }
+});
+
+test("a reply finds its conversation in Google's Archived list, however far down it comes back (a2916)", async () => {
+  const zoe = { cid: "z", name: "Zoe", last: "see you", ids: ["z1"] };
+  const page = Object.assign(await openPage(MANY()), { windowed: true, archive: [zoe] });
+  page.touch(); // he was just in the tab; his Send still counts
+  assert.deepEqual(await page.prepare({ ...GONE, conversation_name: "Zoe" }), READY);
+  assert.deepEqual([page.unarchived, page.at, page.started], ["z", "z", undefined]);
 });
 
 const NUMBER = { kind: "compose", to: "330-555-0123", thread_id: "messages:new:13305550123", body: "on my way" };
@@ -901,7 +947,7 @@ test("show: opens the conversation he asked for, even an unread one, and then ke
   page.walk();
   await page.run(20000);
   assert.deepEqual(page.clicked, ["c"]);
-  assert.equal(await page.show("gone"), false);
+  assert.match(await page.show("gone"), /no longer lists/);
 });
 
 test("read: a conversation already read as asked is done, not an error to roll back", async () => {
@@ -1155,6 +1201,101 @@ test("react: adds or takes back his own reaction once, proven by the picker, and
   assert.match((await page.react(heart)).error, /didn't show its reactions/);
 });
 
+test("a reaction, or Open in Google Messages, reaches a conversation the list hasn't drawn (a2916)", async () => {
+  const page = Object.assign(await openPage(MANY()), { windowed: true });
+  assert.equal((await page.react({ thread_id: "messages:k10", source_message_id: bubble("k10", "b10"), emoji: "👍" })).ok, true);
+  assert.deepEqual([page.his.b10, page.list.top], ["👍", 0]);
+  assert.match((await page.react({ thread_id: "messages:gone", source_message_id: "x", emoji: "👍" })).error, /no longer lists/);
+  const shown = Object.assign(await openPage(MANY()), { windowed: true });
+  assert.deepEqual([await shown.show("k10"), shown.at], [true, "k10"]);
+  assert.match(await shown.show("gone"), /no longer lists/);
+  assert.equal(shown.at, "k10");
+  const dark = Object.assign(await openPage(MANY()), { windowed: true, covered: true, undrawable: true });
+  const held = await dark.react({ thread_id: "messages:k10", source_message_id: bubble("k10", "b10"), emoji: "👍" });
+  assert.deepEqual([held.ok, held.retry, dark.clicked], [false, true, []]);
+});
+
+test("archive, unread and read reach a conversation far down the list and are done only once it shows (a2916)", async () => {
+  for (const action of ["archive", "trash", "unread", "read"]) {
+    const convs = MANY();
+    if (action === "read") convs[10].unread = true;
+    const page = Object.assign(await openPage(convs), { windowed: true, rowControls: "menu" });
+    assert.deepEqual(await page.apply({ action, messages_thread_id: "k10" }), { id: 1, ok: true, error: "" }, action);
+    assert.deepEqual([!!convs[10].unlisted, !!convs[10].unread, page.list.top], [action === "archive" || action === "trash", action === "unread", 0]);
+  }
+});
+
+test("an action Google Messages didn't make is never reported done (a2916)", async () => {
+  // Pressed, and nothing came of it.
+  for (const action of ["archive", "unread"]) {
+    const deaf = Object.assign(await openPage(CONVS()), { rowControls: "menu", deaf: true });
+    const result = await deaf.apply({ action, messages_thread_id: "a" });
+    assert.deepEqual([result.ok, !!result.retry, result.error], [false, false, "Google Messages didn't make the change"], action);
+    // Where Chrome won't draw the tab, its list can't say either way: held.
+    const dark = Object.assign(await openPage(CONVS()), { rowControls: "menu", deaf: true, covered: true, undrawable: true });
+    assert.deepEqual([(await dark.apply({ action, messages_thread_id: "a" })).retry, dark.acted.length], [true, 1], action);
+  }
+  for (const action of ["archive", "unread", "read"]) {
+    // Searched to the end without it: out of the inbox as an archive wants, but nothing was marked.
+    const gone = await (await openPage(MANY())).apply({ action, messages_thread_id: "gone" });
+    assert.deepEqual([gone.ok, !!gone.noop, !!gone.not_applied], [action !== "unread", action === "archive", action === "read"], action);
+    if (action === "unread") assert.match(gone.error, /no longer lists/);
+    if (action === "read") assert.match(gone.error, /^not applied at source: /); // settled, but never as if it were cleared
+    // The search couldn't finish: that says nothing about the conversation.
+    for (const state of [{ fetching: true }, { covered: true, undrawable: true }, { covered: true, undrawn: 2, undrawable: true }]) {
+      const unsure = await Object.assign(await openPage(MANY()), { windowed: true, ...state }).apply({ action, messages_thread_id: state.fetching ? "older" : "k10" });
+      assert.deepEqual([unsure.ok, unsure.retry], [false, true], action);
+      assert.match(unsure.error, /^waiting: Bento couldn't look through all/);
+    }
+  }
+});
+
+test("a list that leaves the page, or is drawn only at the last moment, is never taken as searched to its end (a2916)", async () => {
+  const gone = Object.assign(await openPage(MANY()), { windowed: true });
+  gone.later(1500, () => { gone.noList = true; });
+  const undrawn = Object.assign(await openPage(MANY()), { windowed: true, covered: true, undrawable: true });
+  undrawn.onScroll = () => { if (undrawn.list.top >= 700) undrawn.later(3500, () => { undrawn.covered = false; }); }; // he brings the tab forward
+  for (const page of [gone, undrawn]) {
+    const result = await page.apply({ action: "archive", messages_thread_id: "k10" });
+    assert.deepEqual([result.ok, result.retry, page.acted], [false, true, undefined]);
+  }
+});
+
+test("a phrase search and an action never share the list (a2916)", async () => {
+  const page = Object.assign(await openPage(MANY()), { windowed: true, rowControls: "menu" });
+  const archive = page.tell(ACTIONS("archive", "k10"));
+  const search = page.tell({ type: "BENTO_SEARCH", query: "hello" });
+  await page.run(1000);
+  assert.equal(page.search.typed, "", "the search waits");
+  await page.run(60000);
+  assert.deepEqual([archive.reply.results[0].ok, page.search.typed, !!search.reply], [true, '"hello"', true]);
+});
+
+test("archive: a row that only scrolled out of sight is no proof (a2916)", async () => {
+  const page = Object.assign(await openPage(MANY()), { windowed: true, rowControls: "menu", deaf: true });
+  page.later(1000, () => { page.list.scrollTop = 800; });
+  const result = await page.apply({ action: "archive", messages_thread_id: "k1" });
+  assert.deepEqual([result.ok, page.acted], [false, ["archive k1"]]);
+});
+
+test("unarchive: a short latest text is matched whole, and one already back in the list is done (a2916)", async () => {
+  const page = Object.assign(await openPage(MANY()), { windowed: true, archive: [{ cid: "y", name: "Zoe", last: "Looking forward to it", ids: [] }] });
+  const back = { action: "unarchive", messages_thread_id: "z", conversation_name: "Zoe", conversation_snippet: "ok" };
+  assert.deepEqual([(await page.apply(back)).ok, page.unarchived], [false, undefined]);
+  // Put back by an earlier try whose proof was missed: far down the list, and no longer in the archive.
+  assert.equal((await page.apply({ ...back, messages_thread_id: "k10" })).ok, true);
+  assert.equal(page.unarchived, undefined);
+});
+
+test("a reply never leaves the conversation he began typing in while Bento looked for the other (a2916)", async () => {
+  for (const draft of [{ thread_id: "messages:k10" }, GONE]) {
+    const page = Object.assign(await openPage(MANY()), { windowed: true });
+    page.later(1200, () => page.typesHimself("half a line"));
+    assert.match((await page.prepare({ body: "hi", ...draft })).error, /unsent text typed.*; not sent$/);
+    assert.deepEqual([page.at, page.outs, page.box.textContent], ["k0", undefined, "half a line"]);
+  }
+});
+
 // --- a2831: an action never lands on the wrong conversation ---
 
 const ACTIONS = (action, cid) => ({ type: "BENTO_APPLY_ACTIONS", actions: [{ id: 1, action, messages_thread_id: cid }] });
@@ -1184,9 +1325,9 @@ test("a menu another row left on the page is never pressed, whether or not the p
   for (const menuNamed of [false, true]) {
     const page = Object.assign(await openPage(CONVS()), { rowControls: "menu", covered: true, menuNamed });
     assert.equal((await page.apply({ action: "archive", messages_thread_id: "b" })).ok, true);
-    assert.equal((await page.apply({ action: "archive", messages_thread_id: "a" })).ok, true);
     assert.equal((await page.apply({ action: "unread", messages_thread_id: "a" })).ok, true);
-    assert.deepEqual(page.acted, ["archive b", "archive a", "unread a"]);
+    assert.equal((await page.apply({ action: "archive", messages_thread_id: "a" })).ok, true);
+    assert.deepEqual(page.acted, ["archive b", "unread a", "archive a"]);
   }
 });
 

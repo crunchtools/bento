@@ -267,17 +267,39 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
   expect(afterEsc && afterEsc.checked).toBe(wasChecked); // Esc discarded the toggle
 
   // Apply writes: toggle Acme on (if not already) and Apply closes the picker.
-  if (afterEsc && !afterEsc.checked) {
+  const willWrite = !!(afterEsc && !afterEsc.checked);
+  if (willWrite) {
     await page.click("#" + afterEsc.id);
   }
   await expect(page.locator(".bento-picker__apply")).toBeVisible();
+  // Apply is optimistic and fire-and-forget (app-picker.js applyPickerChanges, a2853): the picker
+  // closes at once and the label write lands on the server in the background. Wait for that write
+  // BEFORE reloading -- otherwise the reload's authoritative GET /api/threads can be served before
+  // the label is stored, and the reopened picker reads Acme unchecked (the ~1-in-15 flake, seen
+  // under a loaded host's write latency). flow 3 and flow 4b wait on their own writes the same way.
+  // Only a real toggle produces a write: an already-checked Acme makes Apply a no-op (no POST).
+  const written = willWrite
+    ? page.waitForResponse(
+        (r) => /\/api\/threads\/.*\/labels$/.test(new URL(r.url()).pathname)
+          && r.request().method() === "POST",
+      )
+    : null;
   await page.click(".bento-picker__apply");
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(true);
+  if (written) expect((await written).status()).toBe(200);
 
   // Apply must persist, not just close the UI. The write refreshes the list (dropping the
   // keyboard cursor), so reload, return to the same row via the same navigation, reopen the
   // picker, and confirm Acme now reads checked -- i.e. the write reached the server.
   await openList(page);
+  // The reload repaints from the device cache (stored BEFORE the apply, so Acme-off) and only then
+  // re-renders from the authoritative GET /api/threads. The picker snapshots a row's labels when it
+  // opens and never re-reads them (app-picker.js openLabelPickerForThreadRow), so a picker opened
+  // during the stale window stays unchecked and the poll below can never flip. Wait for the real
+  // render event -- the Acme chip on the top row, which is present only after the authoritative
+  // paint -- before reopening the picker. "Acme" appears in a row only as that chip (the seed gives
+  // no thread that text), so this cannot be satisfied by the stale paint.
+  await expect(page.locator("li.bento-thread").first()).toContainText("Acme");
   await page.locator(".bento-listbar__range").click();
   await page.keyboard.press("j");
   await expect.poll(() => page.locator("li.bento-thread.is-cursor").count()).toBeGreaterThan(0);

@@ -411,6 +411,20 @@ def test_unarchive_is_mirrored_with_the_name_google_messages_lists_it_under(stor
     assert (entry["conversation_name"], entry["conversation_snippet"]) == ("Alex", "see you")
 
 
+def test_a_reply_is_handed_out_with_how_google_messages_last_listed_its_conversation(store: Store) -> None:
+    # Archived or deleted there, the conversation is found again by its name and latest line, or its number (a2916).
+    preview = _text(f"L{_CID}_x", from_name="me", from_address="self", to="(330) 555-0123", subject="see you")
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(preview, snippet="see you")])
+    for thread_id in (f"messages:{_CID}", "messages:new:13305550123"):
+        draft = store.create_draft(MESSAGES_ACCOUNT, "messages", "compose", thread_id=thread_id, body="hi")
+        token = store.arm_draft(draft["id"])
+        assert token is not None
+        store.send_draft(draft["id"], token)
+    known, new = store.pending_sends(MESSAGES_ACCOUNT)
+    assert (known["conversation_name"], known["conversation_snippet"]) == ("(330) 555-0123", "see you")
+    assert "conversation_name" not in new
+
+
 def test_unarchiving_his_own_conversation_looks_for_it_under_his_name(store: Store) -> None:
     # Bento stores a text to himself as to "me"; Google Messages lists that conversation under his name.
     _enable_mirror(store)

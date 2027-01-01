@@ -304,7 +304,8 @@ class DraftsMixin(_Base):
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
         draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now.
         ``gmail_copy_held``: the copy as Bento last saved it, so the extension can tell it from anything else.
-        ``turn``: which hand-out this is, for the report to name."""
+        ``turn``: which hand-out this is, for the report to name. A Google Messages one also says how that
+        conversation was last listed, to find it by once it is archived or deleted there (a2916)."""
         with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT * FROM drafts WHERE state = 'queued' AND account = ? ORDER BY id ASC",
@@ -330,9 +331,10 @@ class DraftsMixin(_Base):
                 words = zip(("to", "cc", "subject", "body"), json.loads(copy["content"]), strict=True)
                 held = {"id": str(copy["gmail_id"]), "saved_ms": int(copy["saved_ms"]), **dict(words)}
             same = copy is not None and str(copy["content"]) == copied_words(row)
-            sends.append(
-                {**self._draft_dict(row), "turn": int(row["turn"]) + 1, "gmail_copy": same, "gmail_copy_held": held}
-            )
+            send = {**self._draft_dict(row), "turn": int(row["turn"]) + 1, "gmail_copy": same, "gmail_copy_held": held}
+            if self._messages_thread_id(send["thread_id"]) is not None:
+                send.update(self._messages_list_line(send["thread_id"]))
+            sends.append(send)
         return sends
 
     def complete_send(

@@ -129,6 +129,8 @@ const ACTIONS_REPORT_PATH = "/api/actions/report";
 // A batch of queued actions gets a base allowance plus time per action (one Gmail request each).
 const ACTIONS_APPLY_BASE_MS = 30000;
 const ACTIONS_APPLY_PER_ACTION_MS = 5000;
+// One Google Messages action or reaction: its tab may search the whole conversation list first (a2916).
+const MESSAGES_ACTION_MS = 2 * 60 * 1000;
 const NO_TAB_ANSWER = "no response from tab";
 // Platform phrase search: the user asks Bento to search a service's own history for an exact phrase; the
 // worker runs it in the account's tab through the driver's search message and ingests the hits like any batch.
@@ -923,7 +925,7 @@ async function applyForAccount(tabId, address, oneByOne = false) {
     await applyInGmail(tabId, rest);
     return;
   }
-  for (const action of rest) await reportActionResults(stampTurns(await sendApply(tabId, [action]), [action]));
+  for (const action of rest) await reportActionResults(stampTurns(await sendApply(tabId, [action], MESSAGES_ACTION_MS), [action]));
 }
 
 // The conversation id out of a Messenger thread_id ("messenger:<cid>" -> "<cid>").
@@ -962,6 +964,7 @@ async function probeMessengerTabs() {
         rowCids: new Set(Array.isArray(probe.rowCids) ? probe.rowCids : []),
         hasGrid: !!probe.hasGrid,
         archived: !!probe.archived,
+        navCid: probe.navCid || "",
       });
     }
   }
@@ -1018,6 +1021,12 @@ async function drainMessengerActions(address) {
         || tabs.find((t) => t.hasGrid)
         || tabs[0];
       tabId = pick && pick.tabId;
+    } else if (action.action === "delete") {
+      // A delete first needs a Chats grid to confirm the chat isn't there; absent, the content script takes this
+      // tab to /archived/ to check (and delete) the archived copy. Its continuation must go back to THAT tab --
+      // the one on /archived/ whose marker names this chat (navCid) -- else a fresh delete goes to a grid tab.
+      const cont = tabs.find((t) => t.archived && t.navCid === cid);
+      tabId = cont ? cont.tabId : pickMessengerTab(tabs, cid, isReact);
     } else {
       tabId = pickMessengerTab(tabs, cid, isReact);
     }
@@ -1042,8 +1051,9 @@ async function drainMessengerActions(address) {
       // Hold on a transport miss (like the Messages mirror): a dry-run or a reload race must not fail-and-
       // roll-back a Messenger write on a dropped reply.
       let results = await sendApply(tabId, [action]);
-      if (action.action === "unarchive" && results[0].error === NO_TAB_ANSWER) {
-        // Going to the Archived list reloaded the page and lost the request: ask the page that loaded.
+      if ((action.action === "unarchive" || action.action === "delete") && results.length && results[0].error === NO_TAB_ANSWER) {
+        // Going to the Archived list reloaded the page and lost the request (an unarchive, or a delete checking
+        // the archived copy): ask the page that loaded to carry on.
         await injectMessenger(tabId);
         results = await sendApply(tabId, [action]);
       }
@@ -1079,7 +1089,7 @@ function sendReact(tabId, action) {
       if (done) return;
       done = true;
       resolve([{ id: action.id, ok: false, retry: retry, error: "react timed out" }]);
-    }, ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS);
+    }, texts ? MESSAGES_ACTION_MS : ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS);
     const react = {
       thread_id: action.thread_id,
       source_message_id: action.source_message_id,
@@ -1104,7 +1114,7 @@ function sendReact(tabId, action) {
 // -- no content script answered (``chrome.runtime.lastError``), a malformed reply, or a timeout -- comes back
 // retry:true, so the server HOLDS those actions with a backoff instead of spending a terminal try: a stale tab,
 // a reload-timing race, or a dry-run never burns an action toward failed-and-rolled-back on a transport error.
-function sendApply(tabId, actions) {
+function sendApply(tabId, actions, timeoutMs = ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS * actions.length) {
   return new Promise((resolve) => {
     let done = false;
     const missAll = (reason) => heldResults(actions, reason);
@@ -1112,7 +1122,7 @@ function sendApply(tabId, actions) {
       if (done) return;
       done = true;
       resolve(missAll("apply timed out"));
-    }, ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS * actions.length);
+    }, timeoutMs);
     // A throw from the send itself (a dead tab, a probe that blows up) is just another transport miss:
     // resolve it as one so the caller still gets a result and keeps draining -- it never rejects and
     // aborts the per-action loop or stops the poll.
@@ -1310,7 +1320,11 @@ async function runSearch(account, query) {
   if (tabId !== undefined) {
     // ``account`` rides along for a driver whose search is per-account (Slack scopes its own search to it); a
     // fixed-account source (Gmail reads the one mailbox, the chat sources their one account) simply ignores it.
-    const { resp } = await messageTab(tabId, { type: driver.search.message, query: query, account: account }, SEARCH_TIMEOUT_MS);
+    const ask = () => messageTab(tabId, { type: driver.search.message, query: query, account: account }, SEARCH_TIMEOUT_MS);
+    // A tab busy with one of Bento's own jobs hasn't searched: ask again, for as long as such a job may take (a2916).
+    const until = Date.now() + MESSAGES_ACTION_MS;
+    let { resp } = await ask();
+    while (resp && resp.error === "busy" && Date.now() < until) ({ resp } = await ask());
     rows = resp && Array.isArray(resp.rows) ? resp.rows : [];
     if (rows.length) await postRows(account, rows, false, false, driverId, "search");
   }
@@ -2095,8 +2109,9 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     return true;
   }
   const run = messagesDrawing.get(id);
+  const lasted = !!run && !run.off; // false when it stopped by itself: what the tab didn't find may be there after all
   if (run) run.off = true;
-  Promise.resolve(run && run.over).then(() => sendResponse(true)); // answered once the debugger is off the tab
+  Promise.resolve(run && run.over).then(() => sendResponse(lasted)); // answered once the debugger is off the tab
   return true;
 });
 
@@ -2106,7 +2121,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 // can't click it (DevTools open, attach refused), the tab is brought forward so Scott can press it himself, and the
 // same awaitPress reports the outcome -- so there is never a double report. A non-null return is a prepare failure,
 // before awaitPress ever started. Longer than the tab's own worst case, so a timeout means the tab died on the way.
-const MESSAGES_PREPARE_TIMEOUT_MS = 2 * 60 * 1000;
+const MESSAGES_PREPARE_TIMEOUT_MS = 4 * 60 * 1000;
 async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab();
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };
@@ -2148,7 +2163,9 @@ chrome.runtime.onMessage.addListener(function (message) {
     }
     bringForward(id);
     chrome.tabs.sendMessage(id, { type: "BENTO_SHOW_MESSAGES", conversation: message.conversation }, (shown) => {
-      if (chrome.runtime.lastError || !shown) notify("Bento", "That conversation isn't in Google Messages' list");
+      if (chrome.runtime.lastError || shown !== true) {
+        notify("Bento", "Couldn't open that conversation: " + (shown || "no answer from Google Messages"));
+      }
     });
   });
   return undefined;
