@@ -2424,28 +2424,33 @@ test.describe("search while the list loads", () => {
   });
 });
 
-// a3041: a reaction redrew the whole conversation without putting the scroll back. In the live runs that threw the
-// reader to the oldest message. The scroll is lost when the browser lays the pane out while it is half empty. This one
-// doesn't by itself, so the flow makes it, by reading the pane's height as each message is taken out.
+// A long conversation, read partway up. Redrawing one without putting the scroll back threw the reader to the oldest
+// message in the live runs (a3041). The scroll is lost when the browser lays the pane out while it is half empty. This
+// one doesn't by itself, so this makes it, by reading the pane's height as each message is taken out.
+async function openLongChat(page, source) {
+  await openList(page);
+  await page.fill("#search-input", `${source}longchat`);
+  await page.press("#search-input", "Enter");
+  await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  const content = page.locator("#detail-content");
+  const card = content.locator(".bento-msg").nth(20);
+  await expect(card).toBeVisible();
+  await content.evaluate((el) => {
+    const remove = Element.prototype.remove;
+    Element.prototype.remove = function () { remove.call(this); void el.scrollHeight; };
+  });
+  const readPartway = () => card.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  // Where the message sits on the screen is what he sees move, whatever the scroll offset says.
+  const top = () => card.evaluate((el) => Math.round(el.getBoundingClientRect().top));
+  await readPartway();
+  expect(await content.evaluate((el) => el.scrollTop)).toBeGreaterThan(500);
+  return { card, top, before: await top(), readPartway };
+}
+
 for (const source of ["slack", "linkedin"]) {
   test(`flow 40: reacting partway up a long ${source} conversation leaves it where it was, refused or not (a3041)`, async ({ page }) => {
-    await openList(page);
-    await page.fill("#search-input", `${source}longchat`);
-    await page.press("#search-input", "Enter");
-    await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
-    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
-    const content = page.locator("#detail-content");
-    const card = content.locator(".bento-msg").nth(20);
-    await expect(card).toBeVisible();
-    await content.evaluate((el) => {
-      const remove = Element.prototype.remove;
-      Element.prototype.remove = function () { remove.call(this); void el.scrollHeight; };
-    });
-    await card.evaluate((el) => el.scrollIntoView({ block: "center" }));
-    // Where the message sits on the screen is what he sees move, whatever the scroll offset says.
-    const top = () => card.evaluate((el) => Math.round(el.getBoundingClientRect().top));
-    const before = await top();
-    expect(await content.evaluate((el) => el.scrollTop)).toBeGreaterThan(500);
+    const { card, top, before } = await openLongChat(page, source);
     const react = async (emoji) => {
       const answer = page.waitForResponse((r) => r.url().includes("/api/messenger/react"));
       await card.locator('.bento-msg__react button[aria-label="React"]').click();
@@ -2469,3 +2474,104 @@ for (const source of ["slack", "linkedin"]) {
     expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
   });
 }
+
+// a3051: so did a send that failed, and Retry, Edit and Dismiss on it.
+test.describe("a failed send in a long conversation", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+
+  // The conversation, with the server's answers about sending in the test's hands.
+  async function openWithFailures(page, source) {
+    const chat = await openLongChat(page, source);
+    const bubble = page.locator("#detail-content .bento-msg--pending");
+    const drafts = async () => (await (await page.request.get("/api/drafts")).json()).drafts;
+    return {
+      ...chat, bubble, drafts,
+      async send(words) {
+        if (source === "slack") {
+          await page.locator('#detail-view [aria-label="Reply"]').last().click();
+          await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+          await page.fill("#editor-body", words);
+          await page.click("#editor-send");
+        } else {
+          await page.getByRole("textbox", { name: "Message", exact: true }).fill(words);
+          await page.keyboard.press("Enter");
+        }
+        await expect(bubble).toContainText("Sending…");
+        await chat.readPartway(); // sending took him to the end; he reads on up
+      },
+      // The button is at the end and he is partway up, so it is pressed without bringing it into view.
+      press: (name) => bubble.getByRole("button", { name }).evaluate((el) => el.click()),
+      async inPlace(what) { expect(Math.abs((await chat.top()) - chat.before), what).toBeLessThanOrEqual(2); },
+      /** Hold every try at sending until the returned function is called, then refuse it. */
+      async refuseSends() {
+        let refuse;
+        const told = new Promise((resolve) => { refuse = resolve; });
+        await page.unroute("**/api/drafts/*/arm");
+        await page.route("**/api/drafts/*/arm", async (route) => {
+          await told;
+          await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "no" }) });
+        });
+        return refuse;
+      },
+    };
+  }
+
+  for (const source of ["slack", "linkedin"]) {
+    test(`flow 41: a ${source} send that fails later, and Retry, Dismiss and Edit on it, leave the conversation where it was (a3051)`, async ({ page }) => {
+      let failed = [];
+      await page.route("**/api/sends/failures**", (route) => route.fulfill({
+        status: 200, contentType: "application/json", body: JSON.stringify({ cursor: "c", failures: failed }) }));
+      const chat = await openWithFailures(page, source);
+      const sendAndFail = async (words) => {
+        failed = [];
+        await chat.send(words);
+        let draft;
+        await expect.poll(async () => { draft = (await chat.drafts()).find((d) => d.body === words); return draft && draft.state; }).toBe("queued");
+        failed = [{ id: draft.id, source, thread_id: draft.thread_id, result: "the tab was closed", maybe_sent: false }];
+        await expect(chat.bubble).toContainText("Not sent: the tab was closed");
+        await chat.inPlace("the failure arrives");
+        failed = [];
+        return draft;
+      };
+
+      await sendAndFail("fails once");
+      const refuse = await chat.refuseSends();
+      await chat.press("Retry");
+      await expect(chat.bubble).toContainText("Sending…");
+      await chat.inPlace("Retry");
+      refuse();
+      await expect(chat.bubble).toContainText("Not sent");
+      await chat.inPlace("the retry is refused");
+      await chat.press("Dismiss");
+      await expect(chat.bubble).toHaveCount(0);
+      await chat.inPlace("Dismiss");
+      await expect.poll(async () => (await chat.drafts()).filter((d) => d.body === "fails once").length).toBe(0);
+
+      await page.unroute("**/api/drafts/*/arm");
+      const draft = await sendAndFail("fails twice");
+      await chat.press("Edit");
+      await expect(chat.bubble).toHaveCount(0);
+      await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+      await expect(page.locator("#editor-body")).toHaveValue("fails twice");
+      await chat.inPlace("Edit");
+      await page.request.delete(`/api/drafts/${draft.id}`);
+    });
+  }
+
+  test("flow 42: a send refused at once, and one that failed on another device, leave the conversation where it was (a3051)", async ({ page }) => {
+    const chat = await openWithFailures(page, "linkedin");
+    const refuse = await chat.refuseSends();
+    await chat.send("refused at once");
+    refuse();
+    await expect(chat.bubble).toContainText("Not sent");
+    await chat.inPlace("the send is refused");
+    const mine = (await chat.drafts()).find((d) => d.body === "refused at once");
+
+    const elsewhere = { ...mine, id: mine.id + 1000, body: "failed on the phone", result: "the tab was closed" };
+    await page.route("**/api/drafts", (route) => route.fulfill({
+      status: 200, contentType: "application/json", body: JSON.stringify({ drafts: [elsewhere] }) }));
+    await expect(chat.bubble.filter({ hasText: "failed on the phone" })).toContainText("Not sent: the tab was closed", { timeout: 45_000 });
+    await chat.inPlace("the other device's failure arrives");
+    await page.request.delete(`/api/drafts/${mine.id}`);
+  });
+});

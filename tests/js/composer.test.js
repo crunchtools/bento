@@ -23,7 +23,7 @@ const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise(s
 function dom() {
   const doc = { activeElement: null, listeners: {}, visibilityState: "visible" };
   class Node {
-    constructor(tag) { Object.assign(this, { tag, childNodes: [], parentNode: null, className: "", value: "", on: {}, attrs: {}, text: "" }); }
+    constructor(tag) { Object.assign(this, { tag, childNodes: [], parentNode: null, className: "", value: "", on: {}, attrs: {}, text: "", scrollTop: 0, classList: { toggle() {}, contains: () => false } }); }
     get firstChild() { return this.childNodes[0] || null; }
     get textContent() { return this.text + this.childNodes.map((n) => n.textContent).join(""); }
     set textContent(text) { [...this.childNodes].forEach((n) => n.remove()); this.text = text; }
@@ -49,6 +49,7 @@ function dom() {
     removeAttribute(key) { delete this.attrs[key]; }
     addEventListener(type, fn) { this.on[type] = fn; }
     focus() { doc.activeElement = this; }
+    querySelectorAll() { return []; } // the open cards: app.test.js and the browser flows cover those
     querySelector() { return this.label || (this.label = new Node("span")); }
     closest() { return this.row || (this.row = new Node("div")); }
     all(test, out = []) { if (test(this)) out.push(this); this.childNodes.forEach((n) => n.all(test, out)); return out; }
@@ -103,7 +104,7 @@ function page(srv = server()) {
     el: (tag, className, text) => Object.assign(new Node(tag), { className: className || "", text: text || "" }),
     setTimeout: (fn, ms, ...args) => { timers.set(ticket += 1, () => fn(...args)); return ticket; },
     clearTimeout: (id) => timers.delete(id), setInterval: () => 0, clearInterval() {},
-    currentThread: null, viewMode: "original", draftsNeeding: [], heldActions: [], draftsView: { hidden: true },
+    currentThread: null, renderedThreadId: "", viewMode: "original", toggleSummary: new Node("button"), toggleOriginal: new Node("button"), draftsNeeding: [], heldActions: [], draftsView: { hidden: true },
     overlays: [], openOverlay(view) { sandbox.overlays.push(view); }, closeOverlay() { sandbox.overlays.pop(); },
     editorView: new Node("div"), editorPanel: new Node("div"), editorFrom: field(), editorTo: field(), editorCc: field(),
     editorSubject: field(), editorBody: field(), editorStatus: field(), editorSend: field(), editorAi: field(),
@@ -126,6 +127,7 @@ function page(srv = server()) {
     /** The conversation as the server has it now, drawn as a sync, an action or a new message draws it. */
     show(tid, ...extra) {
       sandbox.currentThread = { thread_id: tid, source: tid.split(":")[0], messages: [line(tid, "m1", "Lunch on Friday?"), ...extra.map((t, i) => line(tid, "x" + i, t))] };
+      sandbox.renderedThreadId = tid;
       run("renderDetailBody()");
     },
     box: () => detail.all((n) => n.tag === "textarea")[0],
@@ -287,6 +289,21 @@ test("a send refused after its words were saved stays on the conversation with R
   assert.deepEqual(p.saved(), [["messenger:9", "hello", ""]]);
   await p.run("loadDrafts()");
   assert.equal(p.box().value, "", "not in the box as well, or it could go twice");
+});
+
+test("a send refused after he closed the conversation leaves it closed, so it opens next on the account's own tab (a3051)", async () => {
+  const p = page();
+  p.show("messenger:9");
+  p.type("hello");
+  const ask = p.srv.ask;
+  p.srv.ask = async (method, url, body) => { if (/arm$/.test(url)) throw new Error("HTTP 500"); return ask(method, url, body); };
+  p.press("Send");
+  p.sandbox.renderedThreadId = ""; // closeThreadPane
+  await settle();
+  assert.deepEqual(p.toasts, ["Couldn't send that message."]);
+  assert.equal(p.sandbox.renderedThreadId, "");
+  p.show("messenger:9");
+  assert.match(p.words(), /Not sent.*hello.*Retry/);
 });
 
 test("Drafts opens a half-typed chat in its own box, and Discard empties it", async () => {

@@ -130,6 +130,7 @@ test("a chat reply that fails while its bubble is showing: the button says what 
     });
     vm.runInContext(code + `
       function renderDetailBody() { detailContent.children = []; drawPending("messenger", currentThread.messages, detailContent); }
+      function redrawInPlace() { renderDetailBody(); }
       showSendingReply({ id: 5, thread_id: "messenger:9", body: "on my way" });`, page, { filename: "app-thread.js" });
     assert.ok(words(detailContent).includes("Sending…"));
     await vm.runInContext("pollSendFailures()", page);

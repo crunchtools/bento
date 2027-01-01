@@ -38,6 +38,12 @@
     }
   }
 
+  // Draw the conversation on screen again where the reader left it: renderDetailBody alone loses the scroll position
+  // and the open cards (a3051). One he has closed is drawn when he opens it again, on the account's own tab.
+  function redrawInPlace() {
+    if (currentThread && renderedThreadId === currentThread.thread_id) setViewMode(viewMode);
+  }
+
   // Which message cards are currently expanded, by order, so a re-render (tab toggle, summary
   // landing) can put them back exactly as the reader left them.
   function captureCardOpenState() {
@@ -1406,12 +1412,12 @@
       actions.appendChild(pendingSendAction("Edit", function () {
         openDraftById(p.draftId);
         removePending(p); // the editor owns the draft now
-        renderDetailBody();
+        redrawInPlace();
       }));
       actions.appendChild(pendingSendAction("Dismiss", function () {
         discardChatDraft(p.draftId).then(loadDrafts).catch(function (e) { console.warn("Bento: draft discard failed", e); });
         removePending(p);
-        renderDetailBody();
+        redrawInPlace();
       }));
       body.appendChild(actions);
     }
@@ -1438,7 +1444,7 @@
         if (e.draftId === draftId) { e.failed = true; e.why = why || ""; e.maybeSent = !!maybeSent; hit = true; }
       });
     });
-    if (hit && currentThread) renderDetailBody();
+    if (hit) redrawInPlace();
   }
 
   // Put a thread's failed replies back on it after a reload, so the failure stays on the conversation and not only
@@ -1462,13 +1468,13 @@
   function retryPendingSend(p) {
     p.failed = false;
     p.ts = Date.now() / 1000;
-    renderDetailBody();
+    redrawInPlace();
     // maybeSent means the labelled Retry he pressed confirms the resend, so the re-arm carries confirm_resend (a2828).
     retryChatDraft(p.draftId, p.maybeSent).catch(function (err) {
       console.warn("Bento: chat resend failed", err);
       p.failed = true;
       showToast("Still couldn't send that message.", "danger");
-      renderDetailBody();
+      redrawInPlace();
     });
   }
 

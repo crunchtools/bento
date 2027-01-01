@@ -299,5 +299,5 @@
   }
 
   function redrawOpenThread(tid) {
-    if (currentThread && currentThread.thread_id === tid) renderDetailBody();
+    if (currentThread && currentThread.thread_id === tid) redrawInPlace();
   }

@@ -349,7 +349,7 @@
     }
     if (!currentThread) return;
     restoreUnsent(currentThread.thread_id);
-    if (restoreFailedSends(currentThread.thread_id)) renderDetailBody();
+    if (restoreFailedSends(currentThread.thread_id)) redrawInPlace();
   }
 
   // Why a draft is listed, in Scott's words.
