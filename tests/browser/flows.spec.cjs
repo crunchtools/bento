@@ -708,17 +708,20 @@ test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page
 
 // A change Slack hasn't taken yet is said on the conversation's row: opening one that waits to be marked unread would
 // read it, so the row is the only place that can say so (a2908). Once Slack has it, the row stops saying it.
-test("flow 11b: a row says what its service hasn't taken yet, and why, until it has (a2908)", async ({ page }) => {
-  let held = [{ id: 1, action: "unread", thread_id: "slack:D0ABC456", reason: "no answer from the Slack tab", emoji: "" }];
-  await page.route("**/api/actions/failures*", (route) => route.fulfill({ json: { failures: [], cursor: "", held } }));
-  await openList(page);
-  const row = page.locator("li.bento-thread").filter({ hasText: /Jparrish|ping on the thing|on it, sending/i }).first();
-  const waiting = row.getByText("Waiting for Slack", { exact: true });
-  await expect(waiting).toHaveAttribute("title", "Waiting for Slack: marking this unread. No answer from the Slack tab.");
-  await expect(page.getByText(/^Waiting for /)).toHaveCount(1); // no other row says it
-  held = [];
-  await page.evaluate(() => pollActionFailures());
-  await expect(waiting).toHaveCount(0);
+test.describe("held actions", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 11b: a row says what its service hasn't taken yet, and why, until it has (a2908)", async ({ page }) => {
+    let held = [{ id: 1, action: "unread", thread_id: "slack:D0ABC456", reason: "no answer from the Slack tab", emoji: "" }];
+    await page.route("**/api/actions/failures*", (route) => route.fulfill({ json: { failures: [], cursor: "", held } }));
+    await openList(page);
+    const row = page.locator("li.bento-thread").filter({ hasText: /Jparrish|ping on the thing|on it, sending/i }).first();
+    const waiting = row.getByText("Waiting for Slack", { exact: true });
+    await expect(waiting).toHaveAttribute("title", "Waiting for Slack: marking this unread. No answer from the Slack tab.");
+    await expect(page.getByText(/^Waiting for /)).toHaveCount(1); // no other row says it
+    held = [];
+    await page.evaluate(() => pollActionFailures());
+    await expect(waiting).toHaveCount(0);
+  });
 });
 
 // The point of a2769: the three sources read as one presentation. Open a Gmail, a Slack and a
