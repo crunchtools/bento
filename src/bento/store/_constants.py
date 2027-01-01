@@ -263,6 +263,17 @@ _REACTION_LINE_SHOWN_ON_BUBBLE = (
     f" '\"' || substr({_REACTED_BY_WITH}, instr({_REACTED_BY_WITH}, ':') + 1) || '\"') > 0)"
 )
 
+# The words of a Google Messages list line (``messages``) are those of a bubble (``mb``). A "_~line_" bubble is an
+# incoming text kept from the list when his reply took its line (a2946): never that reply, even in the same words.
+_LINE_REPEATS_BUBBLE = (
+    "(REPLACE(mb.snippet, ' ', '') = REPLACE(messages.snippet, ' ', '')"
+    " OR (messages.chip = 'Group DM' AND instr(messages.snippet, ': ') > 1"
+    " AND instr(' ' || mb.from_name, ' ' || substr(messages.snippet, 1, instr(messages.snippet, ': ') - 1)) > 0"
+    " AND REPLACE(substr(messages.snippet, instr(messages.snippet, ': ') + 2), ' ', '')"
+    " = substr(REPLACE(mb.snippet, ' ', ''), 1, MAX(40,"
+    " length(REPLACE(substr(messages.snippet, instr(messages.snippet, ': ') + 2), ' ', ''))))))"
+)
+
 # A chat's list-preview row ('<source>:L…') copies its latest line, so it is hidden (never deleted: it holds the chat's
 # inbox place) once the thread holds that line as a real message ('<source>:M…'). Inert for other rows.
 # Messages (a2819): only the NEWEST message counts, or a new text not yet collected would be lost. A repeat within an
@@ -275,12 +286,7 @@ _CHAT_PREVIEW_HIDDEN = (
     " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%' OR message_id LIKE 'linkedin:L%')"
     " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
     " AND ((mb.message_id LIKE 'messages:M%'"
-    " AND (REPLACE(mb.snippet, ' ', '') = REPLACE(messages.snippet, ' ', '')"
-    " OR (messages.chip = 'Group DM' AND instr(messages.snippet, ': ') > 1"
-    " AND instr(' ' || mb.from_name, ' ' || substr(messages.snippet, 1, instr(messages.snippet, ': ') - 1)) > 0"
-    " AND REPLACE(substr(messages.snippet, instr(messages.snippet, ': ') + 2), ' ', '')"
-    " = substr(REPLACE(mb.snippet, ' ', ''), 1, MAX(40,"
-    " length(REPLACE(substr(messages.snippet, instr(messages.snippet, ': ') + 2), ' ', ''))))))"
+    " AND {same_words} AND NOT (messages.from_address = 'self' AND instr(mb.message_id, '_~line_') > 0)"
     " AND (COALESCE(julianday(messages.ts_utc) - julianday(mb.ts_utc), 0) <= 1.0 / 24"
     " OR mb.reactions NOT IN ('', '[]') OR length(REPLACE(mb.snippet, ' ', '')) >= 40)"
     " AND NOT EXISTS (SELECT 1 FROM messages nb WHERE nb.thread_id = mb.thread_id"
@@ -294,6 +300,21 @@ _CHAT_PREVIEW_HIDDEN = (
     " AND NOT (source = 'gmail' AND ts_utc = '' AND from_address = '' AND subject = '' AND body_text = ''"
     " AND EXISTS (SELECT 1 FROM messages fb WHERE fb.thread_id = messages.thread_id AND fb.ts_utc <> '')) "
 ).replace("{reaction_line}", _REACTION_LINE_SHOWN_ON_BUBBLE)
+_CHAT_PREVIEW_HIDDEN = _CHAT_PREVIEW_HIDDEN.replace("{same_words}", _LINE_REPEATS_BUBBLE)
+
+# Whether the text of a Google Messages list line, or one kept from it (``messages``), is also stored as a real message:
+# someone else's bubble with its words, at a time its rough one may stand for (``:window``, in days), or at any time
+# when a reaction or 40 characters vouch for it, as above. A short text said again after another message is a new one.
+_LINE_COLLECTED = (
+    "SELECT 1 FROM messages JOIN messages mb ON mb.thread_id = messages.thread_id"
+    " WHERE messages.message_id = :line AND mb.message_id LIKE 'messages:M%' AND instr(mb.message_id, '_~line_') = 0"
+    " AND mb.from_address <> 'self' AND {same_words} AND (length(REPLACE(mb.snippet, ' ', '')) >= 40"
+    " OR ((mb.reactions NOT IN ('', '[]')"
+    " OR COALESCE(ABS(julianday(messages.ts_utc) - julianday(mb.ts_utc)), 0) <= :window)"
+    " AND NOT EXISTS (SELECT 1 FROM messages nb WHERE nb.thread_id = mb.thread_id"
+    " AND nb.message_id LIKE 'messages:M%' AND instr(nb.message_id, '_~line_') = 0 AND nb.ts_utc > mb.ts_utc"
+    " AND julianday(nb.ts_utc) < julianday(messages.ts_utc) - 1.0 / 1440))) LIMIT 1"
+).replace("{same_words}", _LINE_REPEATS_BUBBLE)
 
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the

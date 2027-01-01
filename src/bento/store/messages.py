@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -22,6 +23,7 @@ from ._constants import (
     _BODY_MISS_LIMIT,
     _ENUM_PENDING_SQL_ACCOUNT,
     _ENUM_PENDING_SQL_ALL,
+    _LINE_COLLECTED,
     _SLACK_TO_HANDLE_RE,
     _UNSUMMARISED_SQL,
     GMAIL_FOLDER_CHECK_MAX,
@@ -63,6 +65,9 @@ _AGE_UNIT_SECONDS = {"m": 60, "h": 3600, "w": 7 * 86400, "y": 366 * 86400}
 _MESSENGER_OWN_NOTICE_RE = re.compile(
     r"You sent (?:an?|\d+) (?:photo|video|GIF|sticker|(?:voice|audio) message|attachment|file|link|location)s?\.?"
 )
+
+#: Google Messages' list line for a reaction, "\u200b❤️\u200b to “see you”", behind "Alex: " in a group.
+_REACTION_LINE_RE = re.compile("\u200b.*to\\s*“")
 
 
 def _list_time_error(label: str) -> int:
@@ -720,6 +725,8 @@ class MessagesMixin(_Base):
                     if files:
                         filed.add(thread_id)
                     files = files or str(existing["files"])
+                if message.source == "messages" and row_kind == "L" and from_address == "self":
+                    self._keep_replaced_text_locked(thread_id, ts_utc, received_at)
                 self._conn.execute(
                     """
                     INSERT INTO messages (
@@ -837,6 +844,7 @@ class MessagesMixin(_Base):
             for touched in threads:
                 if touched.startswith("messenger:"):
                     self._clear_messenger_thread_read_locked(touched, touched in spoke)
+            filed |= {tid for tid in threads if self._drop_collected_texts_locked(tid)}
             # Re-send each thread a message was re-homed OUT of (excluding any it merely moved WITHIN -- those
             # are in `threads` and already re-sent with a fresh row), so a client drops the departed row from
             # that thread's cached detail rather than keeping the contaminated copy; a thread emptied by the move
@@ -852,6 +860,62 @@ class MessagesMixin(_Base):
             self._wake_snoozes_locked(threads)
             self._untrash_returned_chats_locked()
         return stored, threads, new_count
+
+    def _keep_replaced_text_locked(self, thread_id: str, replied_at: str, now: str) -> None:
+        """Keep the incoming text a Google Messages list line stands for, now that Scott's own line is about to take its
+        place. The list shows only a chat's latest line, so a text not collected from the open chat yet has no other
+        copy, and replying lost it (a2946). It is stored like a bubble: read, as he has answered it, and out of the
+        inbox, where the list line stands for the chat. A reaction is no text. The caller holds the lock."""
+        cid = thread_id.removeprefix("messages:")
+        for line in self._conn.execute(
+            "SELECT message_id, snippet, date_raw, ts_utc FROM messages WHERE message_id >= ? AND message_id < ?"
+            " AND +thread_id = ? AND from_address <> 'self' AND snippet <> ''",
+            (f"messages:L{cid}_", f"messages:L{cid}`", thread_id),
+        ).fetchall():
+            if _REACTION_LINE_RE.search(str(line["snippet"])) or self._line_collected_locked(line):
+                continue
+            # Its time was rounded, perhaps to that of the reply or later.
+            before_reply = datetime.fromisoformat(replied_at or now) - timedelta(milliseconds=1)
+            said_at = min(str(line["ts_utc"]) or now, before_reply.isoformat())
+            mark = hashlib.sha256(f"{said_at}\x1f{line['snippet']}".encode()).hexdigest()[:12]
+            kept_id = f"messages:M{cid}_~line_{mark}"
+            self._conn.execute(
+                "INSERT OR IGNORE INTO messages (message_id, received_at, ts_utc, in_inbox, unread, inbox_reason,"
+                " inbox_changed_at, thread_id, source, account, from_name, from_address, to_line, subject, date_raw,"
+                " snippet, body_text, body_html, eml, chip, permalink, avatar_url, archived_at, sms)"
+                " SELECT ?1, ?2, ?3, 0, 0, 'list-line', ?2, thread_id, source, account, from_name, from_address,"
+                " to_line, subject, date_raw, snippet, body_text, body_html, eml, chip, permalink, avatar_url,"
+                " archived_at, sms FROM messages WHERE message_id = ?4",
+                (kept_id, now, said_at, str(line["message_id"])),
+            )
+            if self._fts:
+                index_message(self._conn, kept_id)
+
+    def _drop_collected_texts_locked(self, thread_id: str) -> bool:
+        """Take out each text kept by ``_keep_replaced_text_locked`` that the thread now also holds as the real message.
+        Returns whether any went. The caller holds the lock."""
+        if not thread_id.startswith("messages:"):
+            return False
+        prefix = f"messages:M{thread_id.removeprefix('messages:')}_~line"
+        collected = [
+            str(kept["message_id"])
+            for kept in self._conn.execute(
+                "SELECT message_id, date_raw FROM messages WHERE message_id >= ? AND message_id < ?",
+                (f"{prefix}_", f"{prefix}`"),
+            ).fetchall()
+            if self._line_collected_locked(kept)
+        ]
+        for message_id in collected:
+            self._delete_message_rows_locked(message_id)
+        return bool(collected)
+
+    def _line_collected_locked(self, line: sqlite3.Row) -> bool:
+        """Whether the text of a list line, or one kept from it, is stored as a real message too. The caller holds the
+        lock."""
+        window = max(3600, _list_time_error(str(line["date_raw"]))) / 86400
+        return (
+            self._conn.execute(_LINE_COLLECTED, {"line": line["message_id"], "window": window}).fetchone() is not None
+        )
 
     def _carry_over_list_line_locked(self, message_id: str, thread_id: str, replaced: list[str]) -> None:
         """Give a list line stored under a new id what was put on the chat's old line, about to be deleted: its labels,

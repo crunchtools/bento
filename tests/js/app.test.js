@@ -1357,6 +1357,8 @@ test("thread card (text): Reply and React work on a real text and are greyed wit
   assert.equal(controlReason("slack", "reply"), "");
   assert.equal(controlReason("slack", "react"), "");
   for (const control of ["reply", "react"]) assert.match(controlReason("messages", control, "messages:Mc1_~get_x"), /isn't downloaded yet/);
+  // A text kept from the chat list after his reply is no bubble either (a2946).
+  for (const control of ["reply", "react"]) assert.match(controlReason("messages", control, "messages:Mc1_~line_x"), /only a preview/);
 });
 
 const { accountSourceView, accountUrlPayload, accountUrlError } = require("../../web/static/app-settings-detail.js");
