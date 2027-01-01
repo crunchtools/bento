@@ -1743,7 +1743,8 @@ async function sendSlackDraft(draft) {
   try {
     const at = Date.now();
     await chrome.storage.local.set({ ["bentoSlackSent:" + draft.id + ":" + at]: { account: draft.account,
-      cid: draft.slack_conv_id, root: isThread ? draft.slack_channel : "", at: at } });
+      cid: draft.slack_conv_id, root: isThread ? draft.slack_channel : "",
+      dm: draft.thread_id === "slack:" + draft.slack_conv_id, at: at } }); // a thread in a DM belongs to that DM (a2910)
   } catch (err) {
     workerDiag("slack-readback", { ok: false, error: String(err) }); // the next light read may still find it
   }

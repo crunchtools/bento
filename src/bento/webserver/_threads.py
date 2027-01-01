@@ -710,27 +710,62 @@ class ThreadsMixin(_Base):
         chosen = SOURCES.get(explicit) if isinstance(explicit, str) else None
         if kind == "compose" and not thread_id and chosen is not None and chosen.requires_picker:
             return _json(400, {"error": "pick a conversation Bento already knows", "requires_picker": True}, origin)
+        # Reply on one Slack message goes in that message's thread. A channel thread's draft names its thread already;
+        # one in a DM or group DM would go to the conversation itself, so it is refused rather than sent there (a2910).
+        slack_channel, reply_to = pick("slack_channel"), pick("reply_to_message_id")
+        message_id = pick("message_id")
+        if source == "slack" and kind == "reply" and message_id:
+            in_thread = "." in slack_channel
+            slack_channel = self._store.slack_reply_root(thread_id, message_id) or (slack_channel if in_thread else "")
+            if not slack_channel:
+                return _json(400, {"error": "Bento can't tell which Slack thread that message is in"}, origin)
+            reply_to = message_id.removeprefix("slack:")
         draft = self._store.create_draft(
             account=account,
             source=source,
             kind=kind,
             thread_id=thread_id,
             gmail_thread_id=pre.get("gmail_thread_id", ""),
-            slack_channel=pick("slack_channel"),
+            slack_channel=slack_channel,
             slack_conv_id=pre.get("slack_conv_id", ""),
             to_addr=pick("to"),
             cc_addr=pick("cc"),
             subject=pick("subject"),
             body=pick("body"),
-            reply_to_message_id=pick("reply_to_message_id"),
+            reply_to_message_id=reply_to,
         )
         # Reply all on a message Bento has only the summary of: the editor says the list may be short.
-        return _json(200, {**self._with_forwarded(draft), "recipients_unread": "recipients_unread" in pre}, origin)
+        return _json(200, {**self._with_original(draft), "recipients_unread": "recipients_unread" in pre}, origin)
 
     def _draft_get(self, raw_id: str) -> Response:
         draft_id = self._as_int(raw_id)
         draft = self._store.get_draft(draft_id) if draft_id is not None else None
-        return _json(200, self._with_forwarded(draft)) if draft else _json(404, {"error": "no such draft"})
+        return _json(200, self._with_original(draft)) if draft else _json(404, {"error": "no such draft"})
+
+    def _with_original(self, draft: dict[str, object]) -> dict[str, object]:
+        """The draft with what the editor shows of the message it is about: ``forwarded`` for a mail forward, and
+        ``replying_to`` for a Slack reply."""
+        return self._with_replying_to(self._with_forwarded(draft))
+
+    def _with_replying_to(self, draft: dict[str, object]) -> dict[str, object]:
+        """The draft, and for a Slack reply where it goes as ``replying_to``: the conversation and, when it answers
+        one message, who wrote that and its words (a2910)."""
+        if draft["kind"] != "reply" or draft["source"] != "slack":
+            return draft
+        detail = self._store.get_thread(str(draft["thread_id"]))
+        if detail is None:
+            return draft
+        answered = f"slack:{draft['reply_to_message_id']}"
+        found = next((m for m in detail.messages if m.message_id == answered), None)
+        mine = found is not None and found.from_address == "self"
+        return {
+            **draft,
+            "replying_to": {
+                "conversation": detail.chat_name,
+                "from": "" if found is None else "yourself" if mine else found.from_name,
+                "text": "" if found is None else found.body_text.strip() or found.snippet,
+            },
+        }
 
     def _with_forwarded(self, draft: dict[str, object]) -> dict[str, object]:
         """The draft, and for a mail forward the message it carries as ``forwarded``, for the editor to show (a2914).

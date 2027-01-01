@@ -1509,12 +1509,17 @@ test("flow 18: a Slack reply shows in its thread as it is sent, then as itself (
   await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   await page.locator('#detail-view [aria-label="Reply"]').last().click();
   await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  // It names the message it answers, and goes in that message's thread, not the conversation (a2910).
+  await expect(page.locator("#editor-replying")).toContainText("Replying in a thread to Test");
+  await expect(page.locator("#editor-replying")).toContainText("on it, sending");
   await page.fill("#editor-body", "sent from the editor & back");
   await page.click("#editor-send");
   await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
   const sending = page.locator("#detail-content .bento-msg--pending");
   await expect(sending).toHaveCount(1);
   await expect(sending).toContainText("sent from the editor & back");
+  const queued = (await (await page.request.get("/api/drafts")).json()).drafts.find((d) => d.body.startsWith("sent from the editor"));
+  expect([queued.slack_channel, queued.slack_conv_id]).toEqual(["1797000000.000001", "D0ABC456"]);
   await expect(sending).toContainText("Sending…");
 
   // The extension reads it back from Slack: the message itself takes the bubble's place.

@@ -55,7 +55,7 @@ function dom() {
   }
   Object.assign(doc, {
     createElement: (tag) => new Node(tag), createDocumentFragment: () => new Node("#fragment"),
-    ids: { "editor-forwarded": new Node("section") },
+    ids: { "editor-forwarded": new Node("section"), "editor-replying": new Node("section") },
     getElementById(id) { return id === "editor-title" ? new Node("h2") : this.ids[id] || null; }, addEventListener(type, fn) { this.listeners[type] = fn; }, removeEventListener() {},
   });
   return { doc, Node };
@@ -351,6 +351,35 @@ test("a mail Forward shows the message that goes with it, and never puts it in h
   assert.match(shown.textContent, /doesn't have this message's text yet/);
   await open({ kind: "reply" });
   assert.deepEqual([shown.hidden, shown.textContent], [true, ""]);
+});
+
+test("a Slack reply's editor names the message it answers, or the conversation it goes to (a2910)", async () => {
+  const p = page();
+  const shown = p.doc.ids["editor-replying"];
+  const open = async (draft) => {
+    p.sandbox.postJSON = async (url, body) => { p.asked = { ...body }; return { id: 1, kind: "reply", source: "slack", account: "me", thread_id: "slack:D1", body: "", ...draft }; };
+    await p.run('openEditor("reply", "slack:D1", "slack:1735241234.001200")');
+    return shown.childNodes.map((n) => n.textContent);
+  };
+  const ts = "1735241234.001200";
+  assert.deepEqual(await open({ slack_channel: ts, reply_to_message_id: ts, replying_to: { conversation: "Ann Lee", from: "Ann Lee", text: "Fish &amp; chips?" } }),
+    ["Replying in a thread to Ann Lee", "Fish & chips?"]);
+  assert.deepEqual(await open({ slack_channel: ts, reply_to_message_id: ts, replying_to: { conversation: "#general", from: "Ann Lee", text: "" } }), ["Replying in a thread to Ann Lee in #general"]);
+  assert.equal(p.asked.message_id, "slack:" + ts);
+  assert.deepEqual(await open({ slack_channel: "D1", reply_to_message_id: "", replying_to: { conversation: "Ann Lee", from: "", text: "" } }), ["New message in Ann Lee"]);
+  assert.deepEqual(await open({ slack_channel: ts, reply_to_message_id: "", replying_to: { conversation: "#general", from: "", text: "" } }), ["Replying in this thread in #general"]);
+  assert.equal(shown.hidden, false);
+  await open({ source: "gmail" });
+  assert.deepEqual([shown.hidden, shown.childNodes.length], [true, 0]);
+});
+
+test("a reply Bento can't place says why, and no editor opens (a2910)", async () => {
+  const p = page();
+  const toasts = [];
+  p.sandbox.showError = (text) => toasts.push(text);
+  p.sandbox.postJSON = async () => { throw Object.assign(new Error("HTTP 400"), { reason: "Bento can't tell which Slack thread that message is in" }); };
+  await p.run('openEditor("reply", "slack:D1", "slack:odd")');
+  assert.deepEqual([toasts, p.sandbox.overlays.length], [["Couldn't open the editor: Bento can't tell which Slack thread that message is in."], 0]);
 });
 
 test("a key pressed on the page while a chat reply is under way is for its box, not a shortcut (a2914)", () => {

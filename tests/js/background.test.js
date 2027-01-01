@@ -2541,8 +2541,8 @@ function slackSendWorker(o) {
   worker.chrome.storage.local = { get: async (key) => ({ [key]: log.stored[key] }), set: async (items) => Object.assign(log.stored, plain(items)) };
   return { worker, log, updated };
 }
-const SLACK_THREAD = { id: 3, account: "E0GRID01", slack_conv_id: "C0CHAN99", slack_channel: "1735241234.001200" };
-const SLACK_DM = { id: 4, account: "E0GRID01", slack_conv_id: "D0ABC123", slack_channel: "D0ABC123" };
+const SLACK_THREAD = { id: 3, account: "E0GRID01", thread_id: "slack:1735241234.001200", slack_conv_id: "C0CHAN99", slack_channel: "1735241234.001200" };
+const SLACK_DM = { id: 4, account: "E0GRID01", thread_id: "slack:D0ABC123", slack_conv_id: "D0ABC123", slack_channel: "D0ABC123" };
 const sendOk = (m, reply) => { if (m.type === "BENTO_SEND_SLACK") reply({ ok: true, diag: { composerCleared: 1 } }); };
 const settle = () => new Promise((r) => setTimeout(r, 30));
 const notedSends = (log) => Object.entries(log.stored).filter(([key]) => key.startsWith("bentoSlackSent:")).map(([, sent]) => sent);
@@ -2572,7 +2572,7 @@ test("a sent Slack message is read back once the tab is back where it was; one t
   await worker.sendSlackDraft(SLACK_DM);
   await settle();
   assert.deepEqual(notedSends(log).map(({ at, ...sent }) => sent), [
-    { account: "E0GRID01", cid: "C0CHAN99", root: "1735241234.001200" }, { account: "E0GRID01", cid: "D0ABC123", root: "" }]);
+    { account: "E0GRID01", cid: "C0CHAN99", root: "1735241234.001200", dm: false }, { account: "E0GRID01", cid: "D0ABC123", root: "", dm: true }]);
   assert.ok(asked.length >= 1 && asked.every(([navs]) => navs % 2 === 0), "asked while the tab was away: " + JSON.stringify(asked));
   assert.equal(asked.at(-1)[1], 2);
   worker.chrome.storage.local.set = async () => { throw new Error("storage is full"); };
@@ -2584,6 +2584,15 @@ test("a sent Slack message is read back once the tab is back where it was; one t
   await failed.worker.sendSlackDraft(SLACK_DM);
   await settle();
   assert.deepEqual(notedSends(failed.log), []);
+});
+
+test("sendSlackDraft: a reply on one message of a group DM opens that thread, and is read back as the group DM's (a2910)", async () => {
+  const { worker, log } = slackSendWorker({ answer: sendOk });
+  const sent = await worker.sendSlackDraft({ id: 5, account: "E0GRID01", thread_id: "slack:C0GROUP1", slack_conv_id: "C0GROUP1", slack_channel: "1735241234.001200" });
+  await settle();
+  assert.equal(sent.ok, true);
+  assert.equal(log.navs[0], "https://app.slack.com/client/E0GRID01/C0GROUP1/thread/C0GROUP1-1735241234.001200");
+  assert.deepEqual(notedSends(log).map(({ cid, root, dm }) => [cid, root, dm]), [["C0GROUP1", "1735241234.001200", true]]);
 });
 
 test("every alarm asks Slack for the light read, and for the full one when it is due (a2805)", async () => {

@@ -316,6 +316,70 @@ def test_slack_channel_reply_draft_carries_the_channel_id_from_the_permalink(app
     assert draft["slack_conv_id"] == "C0CHAN99"  # the channel to open, from the permalink
 
 
+def _slack_reply(app: BentoApp, thread_id: str, **more: str) -> tuple[int, dict]:
+    body = json.dumps({"kind": "reply", "thread_id": thread_id, **more}).encode()
+    made = app.handle("POST", "/api/drafts", None, body)
+    return made.status, json.loads(made.body)
+
+
+def _ingest_slack_lines(app: BentoApp, thread: str, chip: str, lines: list[dict]) -> None:
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+    messages = [{"source_thread_id": thread, "chip": chip, "to": "Alex", "subject": "x", **line} for line in lines]
+    body = json.dumps({"account": "workspace", "source": "slack", "messages": messages}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+
+@pytest.mark.parametrize(("conv", "chip"), [("D0ABC123", "DM"), ("C0GROUP1", "Group DM")])
+def test_slack_reply_on_a_message_in_a_dm_goes_in_that_messages_thread(app: BentoApp, conv: str, chip: str) -> None:
+    # A DM is one Bento conversation, so the conversation alone can't say which message is answered: the reply went
+    # out as an ordinary message (a2910). A message that is itself a reply is answered in the thread it is in.
+    first, reply = "1735241234.001200", "1735241300.000300"
+    link = f"https://acme.slack.com/archives/{conv}/p1735241300000300?thread_ts={first}&cid={conv}"
+    _ingest_slack_lines(app, conv, chip, [
+        {"source_message_id": first, "from_name": "Alex", "body_text": "Lunch on Friday?", "ts": 1_735_241_234},
+        {"source_message_id": reply, "from_name": "me", "from_address": "self", "body_text": "Yes", "ts": 1_735_241_300,
+         "permalink": link},
+    ])  # fmt: skip
+    thread = f"slack:{conv}"
+    for clicked, who, words in ((first, "Alex", "Lunch on Friday?"), (reply, "yourself", "Yes")):
+        status, draft = _slack_reply(app, thread, message_id=f"slack:{clicked}")
+        assert status == 200
+        assert (draft["slack_channel"], draft["slack_conv_id"], draft["reply_to_message_id"]) == (first, conv, clicked)
+        reopened = json.loads(app.handle("GET", f"/api/drafts/{draft['id']}", None, b"").body)
+        for shown in (draft["replying_to"], reopened["replying_to"]):
+            assert (shown["from"], shown["text"]) == (who, words)
+            assert shown["conversation"]
+    # The button under the conversation answers no one message: an ordinary message, and the editor can say so.
+    _, plain = _slack_reply(app, thread)
+    assert (plain["slack_channel"], plain["reply_to_message_id"]) == (conv, "")
+    assert (plain["replying_to"]["from"], plain["replying_to"]["text"]) == ("", "")
+
+
+def test_slack_reply_on_a_message_in_a_channel_thread_stays_in_that_thread(app: BentoApp) -> None:
+    root, later = "1735241234.001200", "1735241300.000300"
+    link = f"https://acme.slack.com/archives/C0CHAN99/p1735241300000300?thread_ts={root}&cid=C0CHAN99"
+    _ingest_slack_lines(app, root, "#general", [
+        {"source_message_id": root, "from_name": "Alex", "body_text": "Deploy?", "ts": 1_735_241_234},
+        {"source_message_id": later, "from_name": "Sam", "body_text": "Done", "ts": 1_735_241_300, "permalink": link},
+    ])  # fmt: skip
+    for clicked in (root, later):
+        _, draft = _slack_reply(app, f"slack:{root}", message_id=f"slack:{clicked}")
+        assert (draft["slack_channel"], draft["slack_conv_id"]) == (root, "C0CHAN99")
+
+
+def test_slack_reply_on_a_message_bento_cannot_place_is_refused_not_sent_to_the_conversation(app: BentoApp) -> None:
+    _ingest_slack_lines(app, "D0ABC123", "DM", [
+        {"source_message_id": "1735241234.001200", "from_name": "Alex", "body_text": "hi", "ts": 1_735_241_234},
+        {"source_message_id": "odd", "from_name": "Alex", "body_text": "no Slack id", "ts": 1_735_241_235},
+    ])  # fmt: skip
+    for unplaced in ("slack:odd", "slack:1735249999.000100"):  # one Slack never named so, one from elsewhere
+        status, said = _slack_reply(app, "slack:D0ABC123", message_id=unplaced)
+        assert status == 400
+        assert "which Slack thread" in said["error"]
+    assert json.loads(app.handle("GET", "/api/drafts", None, b"").body)["drafts"] == []
+
+
 def test_slack_reply_draft_on_a_derived_thread_has_no_conversation(app: BentoApp) -> None:
     # A derived/placeholder thread ("slack:derived:…") is Bento-synthesised, not a real Slack channel
     # or ts, so there is nothing to post a reply into: slack_channel must stay empty (the guard then

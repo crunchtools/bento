@@ -831,6 +831,18 @@ class ActionsMixin(_Base):
         root = in_thread.group(1) if in_thread else ("" if dm else thread_id.removeprefix("slack:"))
         return {"slack_conv_id": conv, "slack_root_ts": root}
 
+    def slack_reply_root(self, thread_id: str, message_id: str) -> str:
+        """The first message of the Slack thread that a reply to ``message_id`` belongs in: the one it is itself a
+        reply in, or its own, which the reply starts. '' when Bento doesn't hold that message in ``thread_id`` or
+        can't place it, so the reply isn't posted somewhere else (a2910)."""
+        ts = message_id.removeprefix("slack:")
+        with self._lock:
+            held = self._conn.execute(
+                "SELECT 1 FROM messages WHERE thread_id = ? AND message_id = ?", (thread_id, f"slack:{ts}")
+            ).fetchone()
+            place = self._slack_message_place_locked(thread_id, ts) if held else None
+        return (place["slack_root_ts"] or ts) if place else ""
+
     def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> int:
         """Queue (or merge into) a thread-level 'delabel' action that strips ``paths`` from the
         Gmail thread -- item 6's customer-label mirror. Deduped per thread so the picker's per-message

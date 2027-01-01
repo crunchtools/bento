@@ -1140,8 +1140,9 @@
 
   // The messages of one history or replies answer as Bento messages, names and mentions resolved (one at a
   // time: the cache makes repeats free). ``members`` is null for a channel, which has no "to" line.
-  async function toRows(messages, meta, cid, rootTs, members, nameOf, uid, run) {
+  async function toRows(messages, meta, cid, rootTs, members, nameOf, uid, run, token) {
     var rows = [];
+    var team = members && allTeams().find(function (t) { return t.token === token; });
     for (var i = 0; i < messages.length; i++) {
       var m = messages[i];
       if (!m.ts) continue;
@@ -1150,7 +1151,14 @@
       var avatar = m.user ? await nameOf.avatar(m.user) : "";
       var to = await toLineFor(members, m.user, uid, nameOf);
       giveUpIfStalled(run);
-      rows.push(await replyToMsg(m, meta, cid, rootTs, name, text, uid, avatar, to, nameOf));
+      var row = await replyToMsg(m, meta, cid, rootTs, name, text, uid, avatar, to, nameOf);
+      // A thread in a DM or group DM is filed under the whole conversation, so only its link says which thread a
+      // reply is in, and a reply to it has to go there (a2910). Slack leaves that link out here.
+      if (!row.permalink && team && team.domain && m.thread_ts && m.thread_ts !== m.ts) {
+        row.permalink = "https://" + team.domain + ".slack.com/archives/" + cid + "/p" + m.ts.replace(".", "") +
+          "?thread_ts=" + m.thread_ts + "&cid=" + cid;
+      }
+      rows.push(row);
     }
     return rows;
   }
@@ -1237,7 +1245,7 @@
       // A message that started a thread carries reply_count; pull its replies too (also capped).
       var replyRoots = hmsgs.filter(function (hm) { return hm.ts && hm.reply_count > 0; })
         .map(function (hm) { return hm.ts; });
-      ingest(accountId, accountName, await toRows(hmsgs, dmeta, dcid, "", dmembers, nameOf, uid, run));
+      ingest(accountId, accountName, await toRows(hmsgs, dmeta, dcid, "", dmembers, nameOf, uid, run, token));
       for (var rk = 0; rk < replyRoots.length && threadCount < MAX_THREADS; rk++) {
         threadCount++;
         var dr;
@@ -1246,7 +1254,7 @@
             { channel: dcid, ts: replyRoots[rk], limit: 200 });
         } catch (e) { giveUpIfStalled(run); continue; }
         var drmsgs = (dr && dr.messages) || [];
-        ingest(accountId, accountName, await toRows(drmsgs, dmeta, dcid, replyRoots[rk], dmembers, nameOf, uid, run));
+        ingest(accountId, accountName, await toRows(drmsgs, dmeta, dcid, replyRoots[rk], dmembers, nameOf, uid, run, token));
       }
     }
 
@@ -1418,7 +1426,7 @@
       : await call("conversations.history", token, { channel: sent.cid, limit: LIGHT_PAGE });
     var members = inDm ? await kit.membersOf(sent.cid) : null;
     ingest(accountId, accountName,
-      await toRows(answer.messages || [], meta, sent.cid, sent.root || "", members, kit.nameOf, uid, run));
+      await toRows(answer.messages || [], meta, sent.cid, sent.root || "", members, kit.nameOf, uid, run, token));
     return true;
   }
 

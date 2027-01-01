@@ -198,7 +198,7 @@ def seed(db_path: str) -> None:
         _insert_message(
             st,
             {
-                "message_id": f"slack:d{j}",
+                "message_id": f"slack:1797000000.00000{j}",  # as in its permalink
                 "thread_id": "slack:D0ABC456",
                 "source": "slack",
                 "account": "slack",

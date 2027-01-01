@@ -274,6 +274,7 @@
     updatePickerSendState();
     setEditorSendLabel(d);
     paintForwarded(d);
+    paintReplyingTo(d);
   }
 
   // Where he types first: who it goes to while that is open and empty, else the message itself (a2914). Until then the
@@ -281,6 +282,22 @@
   function firstEditorField(d) {
     const asksWho = d.kind !== "reply" && d.kind !== "reply_all" && !editorTo.closest(".bento-editor__row").hidden;
     return asksWho && !editorTo.value.trim() ? editorTo : editorBody;
+  }
+
+  // Where a Slack reply goes: the message it answers, in that message's thread, or else the conversation (a2910).
+  function paintReplyingTo(d) {
+    const box = document.getElementById("editor-replying");
+    if (!box) return;
+    const about = d.replying_to;
+    box.hidden = !about;
+    box.textContent = "";
+    if (!about) return;
+    const where = about.conversation || "this conversation";
+    const inThread = /^\d+\.\d+$/.test(d.slack_channel || "");
+    box.appendChild(el("p", "bento-editor__replying-to", d.reply_to_message_id
+      ? "Replying in a thread to " + (about.from || "a message") + (about.from === where ? "" : " in " + where)
+      : (inThread ? "Replying in this thread in " : "New message in ") + where));
+    if (about.text) box.appendChild(el("p", "bento-editor__replying-text", slackUnescape(about.text)));
   }
 
   // The message a mail Forward carries. Gmail puts it under his words as it sends, so it is shown here to read, never
@@ -317,13 +334,14 @@
       openOverlay(editorView, editorPanel);
       firstEditorField(d).focus();
     } catch (err) {
-      showError(errorMessage);
+      showError(err && err.reason ? errorMessage.replace(/\.$/, ": ") + err.reason + "." : errorMessage);
     } finally {
       editorOpening = false;
     }
   }
 
-  // ``messageId``: the message a chat's Forward is on. That opens as a new message with its text in it.
+  // ``messageId``: the message a chat's Forward or Slack's Reply is on. A Forward opens as a new message with its text
+  // in it, a Reply goes in that message's thread.
   function openEditor(kind, threadId, messageId) {
     return openEditorWith(
       function () { return postJSON("/api/drafts", { kind: kind, thread_id: threadId || "", message_id: messageId || "" }); },

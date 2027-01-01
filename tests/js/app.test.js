@@ -520,6 +520,18 @@ test("thread card: every chat message offers Forward, greyed when it has no text
   Object.assign(global, saved);
 });
 
+test("thread card: Reply on a Slack message says which message, so it goes in that one's thread (a2910)", () => {
+  const saved = { openEditor: global.openEditor, currentThread: global.currentThread };
+  const opened = [];
+  global.openEditor = (...args) => opened.push(args);
+  for (const source of ["slack", "gmail"]) {
+    global.currentThread = { thread_id: source + ":c1", source, messages: [] };
+    buttonNamed(renderMessageCard({ source, from_name: "Ann", message_id: source + ":m1", body_text: "Lunch?" }, true, false), "Reply").click();
+  }
+  assert.deepEqual(opened, [["reply", "slack:c1", "slack:m1"], ["reply", "gmail:c1", ""]]);
+  Object.assign(global, saved);
+});
+
 test("thread card (Gmail): typing an emoji POSTs an add, a non-emoji is refused inline (a2850/B7)", () => {
   const saved = { post: global.postJSON, ct: global.currentThread, toast: global.showToast, dc: global.detailContent,
     vm: global.viewMode, add: global.bentoAddReaction, rm: global.bentoRemoveReaction, mine: global.bentoReactionIsMine };

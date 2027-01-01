@@ -777,7 +777,8 @@
         if (m.source === "messenger" || m.source === "messages" || m.source === "linkedin") {
           replyInBox(currentThread.thread_id, { smid: bareMessageId(m), snippet: messageSnippet(m) });
         } else {
-          openEditor("reply", currentThread.thread_id);
+          // Slack's Reply goes in this message's own thread (a2910); mail's answers the conversation's latest.
+          openEditor("reply", currentThread.thread_id, m.source === "slack" ? m.message_id : "");
         }
       }));
     }

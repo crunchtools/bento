@@ -52,7 +52,7 @@ function loadApi(answers, lookback = 14, o = {}) {
   const after = (ms, fn) => clock.after(ms, () => { if (!gone) fn(); });
   const window = {
     location: { search: o.onLoad ? "" : "?bentosweep=1", host: "app.slack.com" },
-    localStorage: { getItem: () => JSON.stringify({ teams: { T0TEAM01: { name: "Example", token: "xoxc-secret" } } }) },
+    localStorage: { getItem: () => JSON.stringify({ teams: { T0TEAM01: { name: "Example", domain: o.domain, token: "xoxc-secret" } } }) },
     Bento: { bgTick: (ms) => new Promise((resolve) => { if (o.noWorker) resolve(); else after(ms, resolve); }) },
   };
   let storage;
@@ -449,6 +449,17 @@ test("arrived: one in a thread is read from that thread, and a group DM's stays 
   await slack.api.arrived([{ cid: "C0CHAN", root: ts, dm: false, ts: Number(ts) }]);
   assert.deepEqual(slack.rows().map((r) => [r.source_thread_id, r.chip]), [["C0GROUP", "Group DM"], [ts, "#general"]]);
   assert.ok(!slack.calls.includes("conversations.history"));
+});
+
+test("arrived: a reply in a DM's thread keeps the thread it is in, and its first message has none to keep (a2910)", async () => {
+  const ts = (Date.now() / 1000 - 60).toFixed(6);
+  const root = (Date.now() / 1000 - 600).toFixed(6);
+  const slack = loadApi(Object.assign({}, healthy, {
+    "conversations.replies": () => ({ messages: [{ ts: root, thread_ts: root, user: "U0ALEX", text: "first" }, { ts, thread_ts: root, user: "U0ALEX", text: "hi" }] }),
+  }), 14, { domain: "example" });
+  await slack.api.arrived([{ cid: "D0ABC123", root, dm: true, ts: Number(ts) }]);
+  assert.deepEqual(slack.rows().map((r) => [r.source_message_id, r.source_thread_id, r.permalink]), [[root, "D0ABC123", ""],
+    [ts, "D0ABC123", `https://example.slack.com/archives/D0ABC123/p${ts.replace(".", "")}?thread_ts=${root}&cid=D0ABC123`]]);
 });
 
 test("arrived: when Slack won't answer, nothing is filed and the next one is still read (a2922)", async () => {
