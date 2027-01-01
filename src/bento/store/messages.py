@@ -390,7 +390,12 @@ class MessagesMixin(_Base):
         batch_nonself: set[str] = set()
         if self_name:
             for m in messages:
-                if m.source != "messenger" or m.from_address == "self" or (m.source_message_id or "").startswith("L"):
+                # Nor is a search hit ("S"), which names no sender (a2979).
+                if (
+                    m.source != "messenger"
+                    or m.from_address == "self"
+                    or (m.source_message_id or "").startswith(("L", "S"))
+                ):
                     continue
                 batch_nonself.add(
                     f"messenger:{m.source_thread_id}" if m.source_thread_id else derive_message_id(account, m)
@@ -475,6 +480,7 @@ class MessagesMixin(_Base):
                     for row in self._conn.execute(
                         "SELECT DISTINCT t.tid AS tid FROM _ingest_tids t JOIN messages m ON m.thread_id = t.tid"
                         " WHERE m.from_address != 'self' AND m.message_id NOT LIKE 'messenger:L%'"
+                        " AND m.message_id NOT LIKE 'messenger:S%'"
                     ):
                         stored_nonself_threads.add(str(row["tid"]))
                 for row in self._conn.execute(
@@ -635,13 +641,14 @@ class MessagesMixin(_Base):
                     )
                 # In Google Messages and Messenger only the list row ("L…") says a note-to-self is new: it is rewritten
                 # when a new line is said. A bubble ("M…") is that line's stored copy or collected history,
-                # so it never surfaces the thread, or old notes would flood the inbox (a2819). The list's rough
-                # time can't tell a note repeated word for word from the same one, so that surfaces once.
+                # so it never surfaces the thread, or old notes would flood the inbox (a2819). Nor does a search hit
+                # ("S…"), an old message by nature (a2979). The list's rough time can't tell a note repeated word for
+                # word from the same one, so that surfaces once.
                 surfaces = (
                     self_msg
                     and not archive
                     and (
-                        row_kind != "M"
+                        row_kind not in ("M", "S")
                         if existing is None
                         else (row_kind == "L" and snippet != str(existing["snippet"]))
                         or (message.source == "slack" and self._late_self_note_locked(message_id, existing, ts_utc))
@@ -686,7 +693,7 @@ class MessagesMixin(_Base):
                 # A self message re-surfaces unread like a received one: a brand-new self row ingests
                 # unread (the source shows Scott's own send as read), and a re-scrape keeps the stored
                 # read state so reading it in Bento sticks rather than being reset to the source's.
-                if existing is None and from_address == "self":
+                if existing is None and from_address == "self" and row_kind != "S":
                     spoke.add(thread_id)
                 if self_msg:
                     unread = 1 if surfaces else int(existing["unread"]) if existing is not None else 0
@@ -888,7 +895,35 @@ class MessagesMixin(_Base):
             self._untrash_returned_chats_locked()
             if search_query and search_hit_ids:
                 self._record_search_hits_locked(search_query, search_hit_ids)
+            self._fold_search_hits_locked(threads)
         return stored, threads, new_count
+
+    def _fold_search_hits_locked(self, threads: set[str]) -> None:
+        """Drop each Messenger search hit ("S…") of these threads that Bento also holds as the message itself ("M…"), in
+        favour of that message. A hit carries the words as the results drew them, which may be cut short, and no id of
+        the message's own, so the words and whether Scott said them are what tells (a2979). The caller holds the lock
+        and will commit."""
+        for hit in self._conn.execute(
+            "SELECT message_id, thread_id, from_address, body_text FROM messages"
+            " WHERE message_id >= 'messenger:S' AND message_id < 'messenger:T'"
+            " AND thread_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(t for t in threads if t.startswith("messenger:"))),),
+        ).fetchall():
+            words = " ".join(str(hit["body_text"]).split()).rstrip("….")
+            for real in self._conn.execute(
+                "SELECT message_id, body_text FROM messages WHERE thread_id = ? AND message_id LIKE 'messenger:M%'"
+                " AND (from_address = 'self') = (? = 'self') ORDER BY ts_utc",
+                (hit["thread_id"], hit["from_address"]),
+            ).fetchall():
+                if " ".join(str(real["body_text"]).split()).startswith(words):
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO search_hits (query, message_id, found_at)"
+                        " SELECT query, ?, found_at FROM search_hits WHERE message_id = ?",
+                        (real["message_id"], hit["message_id"]),
+                    )
+                    self._conn.execute("DELETE FROM search_hits WHERE message_id = ?", (hit["message_id"],))
+                    self._delete_message_rows_locked(str(hit["message_id"]))
+                    break
 
     def _record_search_hits_locked(self, query: str, message_ids: list[str]) -> None:
         """Record each message a platform's own search returned for ``query`` as a hit for that phrase,

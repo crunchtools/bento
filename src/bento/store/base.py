@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -21,6 +20,7 @@ from ._constants import _BODILESS_INDEX, _UNSUMMARISED_INDEX
 from ._lock import StoreLock
 from ._search import _slack_cid_from_permalink
 from ._search_index import ensure_rows, forget_deleted, index_message
+from ._search_reads import LINE_FIELDS, find_damage, is_search_count
 from .history import HistoryConnection
 
 log = logging.getLogger("bento.store")
@@ -32,11 +32,18 @@ _SET_USER_VERSION = {
     2: "PRAGMA user_version = 2",
     3: "PRAGMA user_version = 3",
     4: "PRAGMA user_version = 4",
+    5: "PRAGMA user_version = 5",
 }
 _GMAIL_REPAIRED = 3
 _SEARCH_COUNTS_DROPPED = 4
-#: The whole text of a Messenger search hit that was filed as a message (a2971).
-_SEARCH_COUNT_RE = re.compile(r"[0-9]+ matched messages?")
+_SEARCH_READS_UNDONE = 5
+#: Puts a Messenger list row's line back. A field the history says nothing of is as it was. Its snippet is its line.
+_PUT_LINE_BACK = """
+UPDATE messages SET body_text = :body_text, snippet = :body_text, subject = COALESCE(:subject, subject),
+    from_name = COALESCE(:from_name, from_name), from_address = COALESCE(:from_address, from_address),
+    ts_utc = COALESCE(:ts_utc, ts_utc), inbox_changed_at = :now
+WHERE message_id = :message_id
+"""
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -119,6 +126,7 @@ class StoreBase(_Base):
             self._conn.execute(_SET_USER_VERSION[_GMAIL_REPAIRED])
         # After that stamp, as its own version is higher.
         self.clean_search_count_rows()
+        self.undo_search_reads()
 
     @contextmanager
     def _tx(self) -> Iterator[str]:
@@ -513,7 +521,7 @@ class StoreBase(_Base):
         search that was filed as a chat's list line (a2971). A thread with nothing else goes with it; any other gets
         its inbox place and unread mark from its real messages. Gated on PRAGMA user_version (4) so it runs ONCE.
         Returns rows dropped."""
-        self._conn.create_function("is_search_count", 1, _is_search_count, deterministic=True)
+        self._conn.create_function("is_search_count", 1, is_search_count, deterministic=True)
         threads = {"real": 0, "inbox": 0, "unread": 0}
 
         def settle() -> None:
@@ -541,6 +549,56 @@ class StoreBase(_Base):
                 *(threads["real"], threads["inbox"], threads["unread"]),
             )
         return dropped
+
+    def undo_search_reads(self) -> int:
+        """One-shot: put back what Bento changed when it read Messenger's search results as the chat list (a2979, see
+        _search_reads): each chat's latest line, its place out of the inbox and its archive time. A chat row that holds
+        only a search hit goes. Also takes a search count out of the titles it was left in (a2980). Gated on PRAGMA
+        user_version (5) so it runs ONCE. Returns the chats put right."""
+        with self._tx() as now:
+            if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= _SEARCH_READS_UNDONE:
+                return 0
+            damage = find_damage(self._conn)
+            self._conn.because("migration")
+            for message_id, line in damage.lines.items():
+                was = {field: line.get(field) for field in LINE_FIELDS}
+                self._conn.execute(_PUT_LINE_BACK, {**was, "now": now, "message_id": message_id})
+            self._conn.executemany(
+                "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
+                [(reason, now, message_id) for message_id, reason in damage.inbox.items()],
+            )
+            self._conn.executemany(
+                "UPDATE messages SET archived_at = ? WHERE message_id = ? AND archived_at = ''",
+                [(at, message_id) for message_id, at in damage.archived.items()],
+            )
+            for message_id in damage.drop:
+                chat = self._conn.execute(
+                    "SELECT thread_id, account FROM messages WHERE message_id = ?", (message_id,)
+                ).fetchone()
+                self._delete_message_rows_locked(message_id)
+                self._mark_thread_departed_locked(str(chat["thread_id"]), str(chat["account"]))
+            # The title a later read gives such a row is its own line; its to-line is the chat's name.
+            titled = self._conn.execute(
+                "SELECT message_id FROM messages WHERE source = 'messenger' AND is_search_count(subject)"
+            ).fetchall()
+            self._conn.execute(
+                "UPDATE messages SET subject = snippet, inbox_changed_at = ?,"
+                " to_line = CASE WHEN NOT is_search_count(to_line) THEN to_line"
+                "  WHEN from_address = 'self' THEN '' ELSE from_name END"
+                " WHERE source = 'messenger' AND is_search_count(subject)",
+                (now,),
+            )
+            if self._fts:
+                for message_id in {*damage.lines, *(str(row["message_id"]) for row in titled)}:
+                    index_message(self._conn, message_id)
+            self._conn.execute(_SET_USER_VERSION[_SEARCH_READS_UNDONE])
+        if any(damage) or titled:
+            log.info(
+                "store: undid reads of Messenger's search results: %d latest line(s) put back, %d chat(s) out of the"
+                " inbox, %d archive mark(s) put back, %d chat(s) with only a search hit dropped, %d title(s) cleared",
+                *(len(damage.lines), len(damage.inbox), len(damage.archived), len(damage.drop), len(titled)),
+            )
+        return len(damage.lines) + len(damage.drop)
 
     def _settle_without_search_count_locked(self, junk: sqlite3.Row) -> tuple[int, int]:
         """Give a thread the inbox place its real messages earn, before its search-count row ``junk`` is deleted.
@@ -649,8 +707,3 @@ class StoreBase(_Base):
         """Close the underlying SQLite connection. The store is unusable afterwards."""
         with self._lock:
             self._conn.close()
-
-
-def _is_search_count(text: object) -> bool:
-    """Whether a message's whole text is the count under a Messenger search hit, "N matched messages"."""
-    return _SEARCH_COUNT_RE.fullmatch(str(text or "").strip()) is not None

@@ -334,6 +334,7 @@ every run that uses it. Nothing else is excused.
 | Messenger | B5 step 1 | No deletes (Scott, 2027-01-01). B5 step 1 uses Compose to the owner's existing self-conversation as the new-conversation target. | Scott, 2027-01-01 |
 | Slack | B2 | On a self-conversation Slack draws an unread mark only after a page reload. B2 passes when the change shows in Slack after a reload. | Scott (platform limits are exceptions), 2027-01-01 |
 | Slack | B3 | Archiving a Slack channel changes Bento only; Slack has no per-user archive for a channel. Passes when Bento archives and unarchives it. | Scott, 2027-01-01 |
+| Google Messages | B9 | Google Messages on the web has no message search (only Start chat, which matches contact and group names; probe 2027-01-01, Dolza 2). B9 passes when Bento finds the phrase in the Google Messages history it has stored, opens it and replies, and its search strip says Google Messages can't be searched on the web rather than reporting a failure. | Scott (platform limits are exceptions), 2027-01-01 |
 | Slack, Google Messages, Messenger, LinkedIn | B4 | Those platforms have no labels, so a label lives in Bento only. Passes when Bento adds and removes it and it survives a reload. | Scott, 2027-01-01 |
 | Google Messages, Messenger, LinkedIn | E3 | The platform doesn't show who reacted, so E3 is n/a there. | Scott, 2027-01-01 |
 

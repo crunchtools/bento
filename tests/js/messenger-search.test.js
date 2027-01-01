@@ -3,12 +3,8 @@
 // The real Messenger content script on a simulated page, for the platform phrase-search handler (a2865 S19, a2965).
 // BENTO_SEARCH drives Messenger's OWN search, READ-ONLY, and hands the matching conversations back as ingest rows.
 //
-// This harness models Messenger's LIVE search, which the first cut guessed wrong (a2965): typing into the field only
-// draws a typeahead (people and recent chats); the older-history matches B9 needs appear only once the phrase is
-// SUBMITTED -- Enter (which the page acts on at keyUP, the LinkedIn twin a2968) or the typeahead's "Search messages
-// for '<phrase>'" entry -- on a results page that does NOT carry an "aria-label=Search results" container. Each hit is
-// one conversation row reading "N matched messages" (a COUNT, not the matched text); a phrase with no match draws a
-// "No results" notice. The DOM engine mirrors tests/js/messenger-page.test.js.
+// The simulated page is the live one as measured on 2027-01-01 (a2979); see openSearchPage. The DOM engine mirrors
+// tests/js/messenger-page.test.js.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -69,73 +65,66 @@ class Node {
   }
 }
 
-// ``corpus`` is Messenger's own message history as search can reach it: [{cid, name, text, when, e2ee}]. A submitted
-// phrase search draws ONE results row per conversation holding a message whose text contains the phrase (case-
-// insensitively), its preview the COUNT "N matched messages" -- never the matched text (that is a2967's whole point).
-// Typing alone draws only a typeahead with a "Search messages for '<phrase>'" entry; the message hits appear only
-// after Enter (keyup) or a click on that entry. ``fieldMissing`` leaves the field out (the failure path). ``neverRuns``
-// makes a submit draw nothing at all -- no rows, no "No results" notice -- the live bug a2965 fixes: a search that never
-// actually ran. ``noSearchEntry`` drops the typeahead entry, so only Enter can submit. ``decoys`` adds a composer and a
-// Send button a read-only search must never touch.
-function openSearchPage({ corpus = [], fieldMissing = false, neverRuns = false, noSearchEntry = false, decoys = true } = {}) {
-  const page = { now: 1e12, timers: [], listeners: [], diags: [], typed: [], clickedResults: [], touched: [], submits: 0 };
+// ``corpus`` is Messenger's own message history as search can reach it: [{cid, name, text, when, e2ee}]. The page is the
+// live one as measured (a2979). Typing draws suggestions a second later, the last "Search messages for <phrase>"; Enter
+// and a click on that suggestion do nothing, only a click on the link inside it searches. The results then take the
+// place of the chat list AND the search box: a conversation with one match shows the message and its age, exactly as a
+// chat-list row does; one with more shows "N matched messages" (twice). "Back" brings the list and the box back.
+// ``fieldMissing`` leaves the box out. ``neverRuns`` makes the link do nothing. ``silent`` draws an empty results page
+// with no word on it. ``chats`` are the rows of the chat list. ``decoys`` adds a composer and a Send button.
+function openSearchPage({ corpus = [], chats = [], fieldMissing = false, neverRuns = false, silent = false, noSearchEntry = false, decoys = true, focused = false } = {}) {
+  const page = { now: 1e12, timers: [], listeners: [], diags: [], typed: [], keys: [], clickedResults: [], touched: [], posts: [], submits: 0 };
   const later = (ms, fn) => page.timers.push({ at: page.now + (ms || 0), fn });
   const body = new Node("body");
   page.body = body;
-  // An (empty) Chats list, as the live column holds before a search.
-  body.add(new Node("div", { role: "grid", "aria-label": "Chats" }));
+  const side = body.add(new Node("div"));
+  const span = (words) => new Node("span", { dir: "auto" }, [words]);
+  // A row as Messenger draws it in the chat list and for a single match: no label, the text and age also as one span.
+  const lineRow = (m) => new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" }, [
+    new Node("a", { href: (m.e2ee ? "/e2ee/t/" : "/t/") + m.cid + "/", role: "link" },
+      [span(m.name), new Node("span", { dir: "auto" }, [span(m.text), span("·"), new Node("abbr", {}, [m.when || "1w"])])],
+      () => page.clickedResults.push(m.cid))])]);
+  const countRow = (m, n) => new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" }, [
+    new Node("a", { href: "/t/" + m.cid + "/", role: "link" }, [span(m.name), new Node("span", { dir: "auto" }, [span(n + " matched messages")])],
+      () => page.clickedResults.push(m.cid))])]);
 
-  // The typeahead the field draws while typing: recent-chat suggestions, NO message hits. It carries the
-  // "Search messages for '<phrase>'" entry that opens the full message search.
-  const typeahead = body.add(new Node("div", { role: "listbox", "aria-label": "Search suggestions" }));
-  // The results page: drawn only on submit, in a plain grid with NO "Search results" aria-label (the live page draws
-  // none -- reading hits from that guessed container was the a2965 bug).
-  const results = body.add(new Node("div", { role: "grid" }));
-  page.results = results;
-
-  const clearResults = () => { results.kids = []; };
-  const renderTypeahead = (value) => {
-    typeahead.kids = [];
-    if (!value) return;
-    // A couple of people suggestions (conversation links), and the "Search messages for" entry. None is a message hit.
-    typeahead.add(new Node("div", { role: "option" }, [new Node("a", { href: "/t/sugg1", "aria-label": "Suggested Person" }, ["Suggested Person"])]));
-    if (!noSearchEntry) {
-      typeahead.add(new Node("div", { role: "option" }, ["Search messages for \"" + value + "\""], () => submit(value)));
-    }
+  const field = new Node("input", { role: "combobox", type: "search", "aria-label": "Search Messenger" });
+  field.focus = () => { page.touched.push("field-focus"); };
+  field.blur = () => { page.blurred = true; };
+  field.dispatchEvent = (e) => {
+    if (e.type !== "input") { page.keys.push(e.type); return; } // Enter does nothing here
+    page.typed.push(field.value);
+    const value = field.value;
+    page.suggestions.kids = [];
+    if (value) later(1000, () => { if (field.value === value && field.isConnected) suggest(value); });
   };
-  const submit = (value) => {
-    page.submits++;
-    const needle = (value || "").toLowerCase();
-    clearResults();
-    if (neverRuns || !needle) return; // the live failure a2965 fixes: the search never actually drew anything
-    const counts = new Map();
-    corpus.forEach((m) => { if (m.text.toLowerCase().includes(needle)) counts.set(m.cid, counts.get(m.cid) || m); });
-    if (!counts.size) { results.add(new Node("div", { role: "status" }, ["No results"])); return; }
-    for (const [cid, m] of counts) {
-      const n = corpus.filter((x) => x.cid === cid && x.text.toLowerCase().includes(needle)).length;
-      const href = (m.e2ee ? "/e2ee/t/" : "/t/") + cid;
-      const link = new Node("a", { href, "aria-label": m.name }, [m.name], () => page.clickedResults.push(cid));
-      const count = new Node("span", { dir: "auto" }, [n + " matched message" + (n === 1 ? "" : "s")]);
-      const when = new Node("abbr", {}, [m.when || "3:04 PM"]);
-      const cell = new Node("div", { role: "gridcell" }, [link, count, when]);
-      results.add(new Node("div", { role: "row" }, [cell]));
-    }
-  };
-
-  if (!fieldMissing) {
-    const field = new Node("input", { role: "combobox", type: "search", "aria-label": "Search Messenger" });
+  page.field = field;
+  const showList = () => {
+    side.kids = [];
     field.value = "";
-    field.focus = () => { page.touched.push("field-focus"); };
-    field.blur = () => { page.blurred = true; };
-    field.dispatchEvent = (e) => {
-      field.heard = (field.heard || []).concat(e.type);
-      if (e.type === "input") { page.typed.push(field.value); if (field.value === "") clearResults(); else renderTypeahead(field.value); return; }
-      // Messenger submits on the key coming back UP, ignoring a lone keydown/keypress (a2968's twin).
-      if (e.type === "keyup" && e.key === "Enter" && field.value) submit(field.value);
-    };
-    body.add(field);
-    page.field = field;
-  }
+    if (!fieldMissing) side.add(field);
+    side.add(new Node("div", { role: "grid", "aria-label": "Chats" }, chats.map(lineRow)));
+    page.suggestions = side.add(new Node("div", { role: "listbox" }));
+  };
+  const suggest = (value) => {
+    page.suggestions.add(new Node("div", { role: "option" }, [new Node("a", { href: "/t/900/" }, ["Suggested Person"], () => page.clickedResults.push("900"))]));
+    if (noSearchEntry) return;
+    page.suggestions.add(new Node("div", { role: "option" }, [
+      new Node("a", { href: "#", role: "none" }, ["Search messages for " + value], () => { if (!neverRuns) later(170, () => page.showResults(value)); })]));
+  };
+  page.showResults = (value) => {
+    page.submits++;
+    side.kids = [];
+    side.add(new Node("div", {}, [new Node("h2", {}, ["Search"]),
+      new Node("div", {}, [new Node("div", { role: "button", "aria-label": "Back" }, [], () => { page.backs = (page.backs || 0) + 1; showList(); })]),
+      new Node("div", {}, [new Node("div", { role: "button", "aria-label": "Clear search" }, [], () => page.touched.push("clear"))])]));
+    const hits = new Map();
+    corpus.forEach((m) => { if (m.text.toLowerCase().includes(value.toLowerCase())) hits.set(m.cid, (hits.get(m.cid) || []).concat(m)); });
+    const grid = side.add(new Node("div", { role: "grid" })); // no label
+    for (const found of hits.values()) grid.add(found.length === 1 ? lineRow(found[0]) : countRow(found[0], found.length));
+    if (!hits.size && !silent) side.add(new Node("div", { role: "status" }, ["No results"]));
+  };
+  showList();
 
   // Decoy write affordances: a read-only search must never type into the composer nor press Send.
   if (decoys) {
@@ -147,7 +136,7 @@ function openSearchPage({ corpus = [], fieldMissing = false, neverRuns = false, 
   }
 
   const document = Object.assign(new Node("html", {}, [body]), {
-    body, documentElement: body, visibilityState: "visible", hasFocus: () => true, addEventListener: () => undefined,
+    body, documentElement: body, visibilityState: "visible", hasFocus: () => focused, addEventListener: () => undefined,
     getElementById: () => null, dispatchEvent: () => undefined,
     createElement: (tag) => { const el = new Node(tag, {}, []); el.style = {}; return el; },
     createRange: () => ({ selectNodeContents: () => undefined }),
@@ -174,6 +163,7 @@ function openSearchPage({ corpus = [], fieldMissing = false, neverRuns = false, 
         if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
         if (m.type === "BENTO_MSGR_BACKFILL_CLAIM") { reply({ granted: false }); return; }
         if (m.diag) page.diags.push(m.diag);
+        page.posts.push(JSON.parse(JSON.stringify(m)));
         if (reply) reply({ ok: true, stored: (m.messages || []).length });
       } } },
   });
@@ -205,96 +195,115 @@ function openSearchPage({ corpus = [], fieldMissing = false, neverRuns = false, 
     await page.run(ms);
     return { reply: reply || null, answered };
   };
-  page.resultCids = () => results.querySelectorAll('a[href^="/t/"], a[href*="/e2ee/t/"]')
-    .map((a) => a.getAttribute("href").match(/\/t\/([^/?#]+)/)[1]);
+  page.onList = () => !!side.querySelector('[aria-label="Chats"]') && field.isConnected && field.value === "";
+  page.sync = () => context.Bento.syncNow({ reconcile: false });
   return page;
 }
 
 const CORPUS = [
-  { cid: "100", name: "Alice", text: "the old plan we discussed", when: "3:04 PM" },
+  { cid: "100", name: "Alice", text: "the old plan we discussed", when: "38w" },
   { cid: "200", name: "Bob Jones", text: "nothing relevant in here", when: "1w" },
-  { cid: "300", name: "Carol", text: "still the old plan after all", when: "Mon 9:00 AM" },
+  { cid: "300", name: "Carol", text: "You: still the old plan after all", when: "2y" },
+  { cid: "400", name: "Dana", text: "old plan one", when: "1y" },
+  { cid: "400", name: "Dana", text: "old plan two", when: "1y" },
 ];
 
 test("an empty phrase answers synchronously and never touches Messenger's search (a2865 S19)", async () => {
   const page = openSearchPage({ corpus: CORPUS });
-  // The handler strips the quotes, is left with nothing, and replies the empty shape before any async work --
-  // Messenger's own search field is never typed into.
   const { reply, answered } = await page.search('  ""  ');
   assert.deepEqual(reply, { rows: [], truncated: false });
   assert.equal(answered, 1);
-  assert.deepEqual(page.typed, []); // nothing was entered
-  assert.equal(page.submits, 0);
+  assert.deepEqual(page.typed, []);
 });
 
-test("a matching phrase is SUBMITTED and returns the matching conversations as ingest rows (a2865 S19, a2965)", async () => {
+test("the search runs from the link in the late suggestion, and a single match brings the old message back (a2979)", async () => {
   const page = openSearchPage({ corpus: CORPUS });
   const { reply } = await page.search("old plan");
-  assert.ok(page.submits >= 1, "the phrase was submitted, not just typed"); // fails on 7a643b8: only "input" was fired
-  // Only the two conversations whose message matched come back, each the content script's own list-row shape.
-  assert.deepEqual(reply.rows.map((r) => r.source_thread_id), ["100", "300"]);
-  assert.ok(reply.rows.every((r) => r.source === "messenger"));
-  assert.ok(reply.rows.every((r) => /^L/.test(r.source_message_id))); // the normal list-row id
+  assert.equal(page.submits, 1); // a6c7d68 looked for the suggestion before it was drawn, and never searched
+  assert.deepEqual(page.keys, []); // Enter does nothing there, and could one day open a person
   assert.equal(reply.error, "");
+  assert.deepEqual(reply.rows.map((r) => [r.source_thread_id, r.body_text, r.from_address, r.to]), [
+    ["100", "the old plan we discussed", "", "Alice"],
+    ["300", "still the old plan after all", "self", "Carol"],
+  ]);
+  const age = (r) => Math.round((page.now / 1000 - r.ts) / 86400);
+  assert.ok(age(reply.rows[0]) > 200 && age(reply.rows[1]) > 600, "each at its own old time");
 });
 
-test("the search-hit COUNT 'N matched messages' is never stored as a message's text (a2967)", async () => {
+test("a hit is a message of its own, never the chat's list row (a2979)", async () => {
   const page = openSearchPage({ corpus: CORPUS });
   const { reply } = await page.search("old plan");
-  // The conversations surface so Scott can open and reply, but the "N matched messages" count -- the only text the
-  // results row draws -- is never kept as the message body or snippet.
-  assert.deepEqual(reply.rows.map((r) => r.source_thread_id), ["100", "300"]);
-  assert.ok(reply.rows.every((r) => !/matched messages?/i.test(r.snippet || "")), "no count stored as snippet");
-  assert.ok(reply.rows.every((r) => !/matched messages?/i.test(r.body_text || "")), "no count stored as body");
+  assert.ok(reply.rows.every((r) => /^S/.test(r.source_message_id)));
+  assert.ok(reply.rows.every((r) => !("unread" in r))); // the results say nothing about what is read
 });
 
-test("a search that never actually runs is reported as a FAILURE, never a clean zero (a2965)", async () => {
-  const page = openSearchPage({ corpus: CORPUS, neverRuns: true });
-  const { reply, answered } = await page.search("old plan");
-  assert.equal(answered, 1); // it always answers
-  assert.equal(reply.rows.length, 0);
-  // The headline bug: reading nothing from a search that never drew its results must NOT look like "searched, 0 found".
-  assert.ok(reply.error && reply.error.length > 0, "an unran search carries an error so the worker reports it unsearched");
-  assert.ok(reply.error.indexOf("old plan") < 0); // never the phrase
+test("a chat with several matches is named as not checked, and its count is never text (a2967, a2979)", async () => {
+  const page = openSearchPage({ corpus: CORPUS });
+  const { reply } = await page.search("old plan");
+  assert.deepEqual(reply.unchecked, [{ name: "Dana", url: "https://www.messenger.com/t/400/", unread: false }]);
+  assert.doesNotMatch(JSON.stringify(reply), /matched message/);
+});
+
+test("the chat list is back after every search, by Back from the results (a2979)", async () => {
+  for (const options of [{}, { neverRuns: true }, { noSearchEntry: true }, { silent: true }]) {
+    const page = openSearchPage({ corpus: options.silent ? [] : CORPUS, ...options });
+    await page.search("old plan", 60000);
+    assert.ok(page.onList(), JSON.stringify(options));
+  }
+});
+
+test("search results on the page are never read as the chat list (a2979)", async () => {
+  const chats = [{ cid: "100", name: "Alice", text: "see you at 8", when: "5m" }];
+  const page = openSearchPage({ corpus: CORPUS, chats });
+  await page.run(5000);
+  const listed = () => page.posts.flatMap((m) => m.messages || []).map((r) => r.body_text);
+  assert.ok(listed().includes("see you at 8")); // the list itself is read
+  page.posts.length = 0;
+  page.showResults("old plan"); // Scott's own search, or one left open
+  page.sync();
+  await page.run(5000);
+  assert.deepEqual(listed(), []); // a6c7d68 filed each old match as the chat's latest line
+  assert.ok(!page.posts.some((m) => (m.ids || m.message_ids || []).length), "and put those chats in the inbox");
+});
+
+test("results someone is looking at are left alone, and left-over ones are not (a2979)", async () => {
+  const watched = openSearchPage({ corpus: CORPUS, focused: true });
+  watched.showResults("relevant");
+  assert.equal((await watched.search("old plan")).reply.error, "busy");
+  assert.equal(watched.backs, undefined);
+  const left = openSearchPage({ corpus: CORPUS });
+  left.showResults("relevant");
+  assert.equal((await left.search("old plan")).reply.rows.length, 2);
+});
+
+test("a search that never ran, or an empty page that doesn't say so, is a FAILURE, never a clean zero (a2965)", async () => {
+  for (const options of [{ neverRuns: true }, { noSearchEntry: true }, { corpus: [], silent: true }]) {
+    const { reply, answered } = await openSearchPage({ corpus: CORPUS, ...options }).search("old plan", 60000);
+    assert.equal(answered, 1);
+    assert.equal(reply.rows.length, 0);
+    assert.ok(reply.error && reply.error.indexOf("old plan") < 0, JSON.stringify(options)); // never the phrase
+  }
 });
 
 test("a search that runs but genuinely matches nothing is a clean zero, not a failure (a2965)", async () => {
   const page = openSearchPage({ corpus: CORPUS });
   const { reply } = await page.search("a phrase nobody ever wrote");
-  assert.ok(page.submits >= 1);
-  assert.equal(reply.rows.length, 0);
-  assert.equal(reply.error || "", ""); // the results page drew its "No results" notice: an honest 0
-});
-
-test("Enter alone submits even when the typeahead has no 'Search messages' entry (a2965)", async () => {
-  const page = openSearchPage({ corpus: CORPUS, noSearchEntry: true });
-  const { reply } = await page.search("old plan");
-  assert.ok(page.submits >= 1, "the Enter keyup submitted on its own");
-  assert.deepEqual(reply.rows.map((r) => r.source_thread_id), ["100", "300"]);
+  assert.equal(page.submits, 1);
+  assert.deepEqual([reply.rows.length, reply.unchecked.length, reply.error], [0, 0, ""]);
 });
 
 test("embedded quotes are stripped before the phrase reaches Messenger's search (a2865 S19)", async () => {
-  const page = openSearchPage({ corpus: [{ cid: "500", name: "Dave", text: "please say hi now ok", when: "2:00 PM" }] });
+  const page = openSearchPage({ corpus: [{ cid: "500", name: "Dave", text: "please say hi now ok", when: "1y" }] });
   const { reply } = await page.search('say "hi" now');
-  assert.deepEqual(page.typed.filter(Boolean), ["say hi now"]); // one clean phrase, no quotes, reached the field
-  assert.ok(page.typed.every((t) => t.indexOf('"') < 0));
+  assert.deepEqual(page.typed.filter(Boolean), ["say hi now"]);
   assert.deepEqual(reply.rows.map((r) => r.source_thread_id), ["500"]);
 });
 
 test("a search that fills to the cap flags its result as truncated (a2865 S19)", async () => {
-  const many = Array.from({ length: 51 }, (_, i) => ({ cid: String(1000 + i), name: "Chat " + i, text: "a common thing", when: "1d" }));
-  const page = openSearchPage({ corpus: many });
-  const { reply } = await page.search("common");
+  const many = Array.from({ length: 51 }, (_, i) => ({ cid: String(1000 + i), name: "Chat " + i, text: "a common thing", when: "1y" }));
+  const { reply } = await openSearchPage({ corpus: many }).search("common");
   assert.equal(reply.rows.length, 50);
   assert.equal(reply.truncated, true);
-});
-
-test("after the search the field is cleared and the results are gone -- the Chats list view is restored (a2865 S19)", async () => {
-  const page = openSearchPage({ corpus: CORPUS });
-  await page.search("old plan");
-  assert.equal(page.field.value, ""); // the box is emptied, so Messenger drops the results
-  assert.equal(page.typed.at(-1), ""); // the clear fired "input" on the empty value
-  assert.deepEqual(page.resultCids(), []); // no results left rendered
 });
 
 test("the search is READ-ONLY: it touches no send, react or conversation affordance (a2865 S19)", async () => {
@@ -304,10 +313,9 @@ test("the search is READ-ONLY: it touches no send, react or conversation afforda
   assert.ok(page.touched.indexOf("composer") < 0 && page.touched.indexOf("send") < 0); // nothing was typed or sent
 });
 
-test("a search with no field answers empty WITH an error, never the phrase, not a hang (a2865 S19)", async () => {
-  const page = openSearchPage({ corpus: CORPUS, fieldMissing: true });
-  const { reply, answered } = await page.search("old plan");
-  assert.equal(answered, 1); // it always answers, so the worker never waits out its timeout
+test("a search with no box answers empty WITH an error, never the phrase, not a hang (a2865 S19)", async () => {
+  const { reply, answered } = await openSearchPage({ corpus: CORPUS, fieldMissing: true }).search("old plan");
+  assert.equal(answered, 1);
   assert.deepEqual([reply.rows.length, reply.truncated], [0, false]);
-  assert.ok(reply.error && reply.error.indexOf("old plan") < 0); // a diagnostic, never the phrase
+  assert.ok(reply.error && reply.error.indexOf("old plan") < 0);
 });

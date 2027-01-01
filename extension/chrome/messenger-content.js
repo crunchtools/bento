@@ -773,6 +773,25 @@ function bentoMsgrMessageRow(f, nowDate) {
   }, nowDate);
 }
 
+// One single-match row of Messenger's search results: an old message with its text and age. It gets an id of its own
+// kind ("S"), never the chat's list row ("L"), which stands for the chat's LATEST line and holds its inbox place: an
+// old hit stored as that took archived chats back to the inbox (a2979). The row names no sender but Scott himself.
+// Null without text or a time that can be read, as an undated old message would sort as the newest. Pure.
+function bentoMsgrHitRow(f, nowDate) {
+  var text = bentoMsgrToSnippet(f.snippet || "");
+  var name = bentoMsgrSanitizeNameList(bentoMsgrCleanName(f.name || "", f.whenText));
+  var ts = bentoMsgrTs(f.whenText || "", nowDate);
+  if (!f.cid || !text || bentoMsgrIsSearchSummary(text) || ts === null || ts === undefined) return null;
+  var own = bentoMsgrIsOwnPreview(text);
+  var shown = own ? bentoMsgrStripYouPrefix(text) : text;
+  return bentoMsgrRow({
+    cid: f.cid, prefix: "S", idSeed: shown, // the drawn age drifts, so it is no part of the id
+    from_name: own ? "me" : name, from_address: own ? "self" : "", to: name,
+    subject: bentoMsgrSubjectOf(shown, name, nowDate),
+    group: f.group, whenText: f.whenText, ts: ts, snippet: shown, body_text: shown, e2ee: !!f.e2ee
+  }, nowDate);
+}
+
 // Run extract(i) for each index and hand each truthy result to onRow; a row whose extract THROWS is
 // counted, not fatal (one malformed DOM row must never sink the whole scrape). Returns the failure
 // count, which the counts-only diagnostic reports so a selector drift is observable. Pure and
@@ -1316,7 +1335,13 @@ function bentoMsgrReactionItem(menu, emoji) {
   // The chat-list row anchors, one per conversation: only anchors that pass bentoMsgrIsChatListAnchor (in a
   // role=gridcell, nav traps and the "Chats" rail excluded) -- the same scope as the identity proof. Without
   // the gridcell/trap filter, the cid de-dup collapsed an open chat onto its earlier nav trap (a2795 C04).
+  // Messenger's search results take the chat list's place, and a single match is drawn exactly like a chat: name, text,
+  // age. So while they are up there is no chat list to read (a2979).
   function listLinks() {
+    return searchResultsShown() ? [] : chatRowLinks();
+  }
+
+  function chatRowLinks() {
     var anchors = document.querySelectorAll('a[href^="/t/"], a[href*="/e2ee/t/"]');
     var out = [];
     var seen = Object.create(null);
@@ -4044,90 +4069,65 @@ function bentoMsgrReactionItem(menu, emoji) {
     return true; // async response
   });
 
-  // --- Platform phrase search: drive Messenger's OWN search box, READ-ONLY (a2865 S19) --------------
-  // The worker sends BENTO_SEARCH for Scott's EXACT phrase; we type it into Messenger's chat search field, let
-  // the results render, and hand the matches back as ingest rows for the "search" view -- Scott's OWN history,
-  // older than the window Bento has scraped (the server dedups, matching the Gmail handler). READ-ONLY: we only
-  // TYPE into search and READ the drawn result rows (exactly as scrapeList reads a list row), then clear the
-  // field back to the Chats list; we never open a conversation, react, archive, or mutate anything. Capped at
-  // MSGR_SEARCH_MAX ("truncated" when it fills); a failure answers empty with a short error, never the phrase.
+  // --- Platform phrase search: drive Messenger's OWN search box, READ-ONLY (a2865 S19, a2979) --------
+  // The worker sends BENTO_SEARCH for Scott's EXACT phrase. As seen on the live page: typing it draws suggestions, the
+  // last of them "Search messages for <phrase>", about a second later; Enter does nothing, and neither does a click on
+  // that suggestion. Only a click on the link INSIDE it searches the message history. The results then replace both the
+  // chat list and the search box, and "Back" brings those two back. No conversation is ever opened, as that would mark
+  // it read. A failure answers with a short error, never the phrase.
   var MSGR_SEARCH_MAX = 50;              // cap the conversations one phrase returns (mirror GMAIL_SEARCH_MAX)
-  var MSGR_SEARCH_POLL_MS = 150;         // poll interval while the field appears / results come in
-  var MSGR_SEARCH_FIELD_WAIT_MS = 4000;  // give up on the search field after this long
+  var MSGR_SEARCH_POLL_MS = 150;         // poll interval while the page draws something
+  var MSGR_SEARCH_FIELD_WAIT_MS = 4000;  // give up on the search box after this long
+  var MSGR_SEARCH_ENTRY_WAIT_MS = 8000;  // give up on the "Search messages for" suggestion after this long
   var MSGR_SEARCH_QUIET_MS = 1200;       // read the results once they have stopped changing this long
   var MSGR_SEARCH_RESULTS_WAIT_MS = 8000; // give up waiting for results to settle after this long
 
-  // The conversation-hit anchors on the search-results page: links to /t/<id> whose row carries a "N matched messages"
-  // count -- the row shape Messenger draws for a phrase hit -- found WHEREVER they are drawn, not inside a guessed
-  // container (a2965). De-dup is the caller's, by conversation id.
-  function searchResultLinks() {
-    var anchors = document.querySelectorAll('a[href^="/t/"], a[href*="/e2ee/t/"]');
-    var out = [];
-    for (var i = 0; i < anchors.length; i++) {
-      var spans = spanTextsOf(rowOf(anchors[i]));
-      if (spans.some(function (s) { return bentoMsgrIsSearchSummary(s); })) out.push(anchors[i]);
-    }
-    return out;
+  function searchField() {
+    return q(document, 'input[aria-label="Search Messenger"]')
+      || q(document, '[role="combobox"][aria-label="Search Messenger"]')
+      || q(document, '[role="textbox"][aria-label="Search Messenger"]');
   }
-
-  // Poll for Messenger's chat search field, resolving it or null after the cap. bgTick-paced so the cap is real
-  // time even in a long-hidden background tab (a2795 M22), like the other SPA waits here. The field is an input
-  // aria-labelled "Search Messenger" (GUESS pending live QE, as other selectors here are), the combobox/textbox
-  // carrying that label as fallbacks.
-  function awaitSearchField() {
+  // Whether the page shows its message-search results, Bento's search or Scott's own. They have no search box: a
+  // search inside one chat leaves it, and the chat list, in place.
+  function searchResultsShown() {
+    if (searchField()) return false;
+    return !!q(document, '[role="button"][aria-label="Clear search"]') || chatRowLinks().some(function (link) {
+      return spanTextsOf(rowOf(link)).some(bentoMsgrIsSearchSummary);
+    });
+  }
+  // Poll ``look`` until it gives something, and resolve that, or null after ``waitMs``. bgTick-paced, so the wait is
+  // real time in a hidden tab too (a2795 M22).
+  function awaitDrawn(look, waitMs) {
     var waited = 0;
-    return (function look() {
-      var field = q(document, 'input[aria-label="Search Messenger"]')
-        || q(document, '[role="combobox"][aria-label="Search Messenger"]')
-        || q(document, '[role="textbox"][aria-label="Search Messenger"]')
-        || q(document, '[aria-label="Search Messenger"]');
-      if (field) return Promise.resolve(field);
+    return (function poll() {
+      var found = look();
+      if (found) return Promise.resolve(found);
       waited += MSGR_SEARCH_POLL_MS;
-      if (waited >= MSGR_SEARCH_FIELD_WAIT_MS) return Promise.resolve(null);
-      return bgTick(MSGR_SEARCH_POLL_MS).then(look);
+      if (waited >= waitMs) return Promise.resolve(null);
+      return bgTick(MSGR_SEARCH_POLL_MS).then(poll);
     })();
   }
-  // Type the phrase into the field and SUBMIT it so Messenger runs its own search -- never by synthesising results.
-  // Typing alone only draws the typeahead (people and recent chats); the older-history match B9 needs appears only once
-  // the phrase is submitted, on Messenger's search-results page. Press Enter the way the send path does, firing keyup
-  // too: the page acts on the key coming back UP and ignores a lone keydown (the LinkedIn twin, reproduced live in
-  // a2968). Returns whether it went in.
-  function enterSearchPhrase(field, phrase) {
-    try {
-      field.focus();
-      field.value = phrase;
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-      ["keydown", "keypress", "keyup"].forEach(function (t) {
-        field.dispatchEvent(new KeyboardEvent(t, { bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13 }));
-      });
-      return true;
-    } catch (e) { void e; return false; }
+  function typeInSearch(field, phrase) {
+    field.focus();
+    field.value = phrase;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
   }
-  // Messenger's typeahead offers a "Search messages for '<phrase>'" entry that opens the full message-search page; click
-  // it if drawn, in case Enter alone did not submit. READ-ONLY: this only opens the search view, never a conversation
-  // (a conversation link is a /t/ anchor, which this never matches). Best-effort; absent on some renders.
-  function clickSearchMessagesEntry() {
-    var nodes = document.querySelectorAll('[role="option"], [role="button"], [role="link"]');
-    for (var i = 0; i < nodes.length; i++) {
-      if (/^\s*search messages\b/i.test(text(nodes[i]) || "")) { realClick(nodes[i]); return true; }
+  // The link inside the "Search messages for <phrase>" suggestion, once it is drawn for THIS phrase.
+  function searchEntryLink(phrase) {
+    var plain = function (s) { return (s || "").replace(/["\u201c\u201d]/g, "").replace(/\s+/g, " ").trim().toLowerCase(); };
+    var want = "search messages for " + plain(phrase);
+    var options = document.querySelectorAll('[role="option"]');
+    for (var i = 0; i < options.length; i++) {
+      if (plain(text(options[i])) === want) return q(options[i], "a");
     }
-    return false;
+    return null;
   }
-  // Whether Messenger actually RAN the phrase search -- the one honest proof that an empty read means "no older match"
-  // and not "the search never ran" (a2965; the LinkedIn twin a2968 takes the same stance). True when the results page
-  // is showing: a container it labels "Search results" is drawn (kept only as one signal -- the live page does not
-  // reliably draw it, which was the original bug), OR hit rows are present, OR the URL is a search route, OR the page
-  // drew either a "N matched messages" count or a "no results" empty state. GUESS on the exact selectors pending
-  // Prime's live QE, so several independent signals are accepted; any one means it ran.
-  function searchRan() {
-    if (q(document, '[aria-label="Search results"]') || searchResultLinks().length) return true;
-    if (/\/search\b/.test(location.pathname || "") || /[?&]q(uery)?=/.test(location.search || "")) return true;
-    var notices = document.querySelectorAll('[dir="auto"], [role="status"], [role="alert"]');
-    for (var i = 0; i < notices.length; i++) {
-      var t = text(notices[i]) || "";
-      if (bentoMsgrIsSearchSummary(t) || /\bno results\b|\bnothing to show\b|\bno messages found\b/i.test(t)) return true;
-    }
-    return false;
+  // Whether the results page says in words that nothing matched. Without it an empty page may just be slow, and must
+  // not pass for "no older matches" (a2965).
+  function saysNoResults() {
+    return Array.prototype.some.call(document.querySelectorAll('[dir="auto"], [role="status"], [role="alert"]'), function (el) {
+      return /^\s*(no (results|messages|matches)\b|nothing to show\b|(we )?(couldn|didn)['\u2019]t find\b)/i.test(text(el) || "");
+    });
   }
   // Messenger draws matches in waves, so a read waits for them to settle before reading. Resolve true once the
   // set ``sigOf`` describes has been non-empty and unchanged for ``quietMs``, or false once ``waitMs`` is spent
@@ -4151,96 +4151,86 @@ function bentoMsgrReactionItem(menu, emoji) {
     })();
   }
 
-  // Resolve once the results have stopped changing for MSGR_SEARCH_QUIET_MS (they come in waves, like the
-  // New-message recipient matches), or the overall wait is spent. Never rejects.
+  // Resolve once the results have stopped changing for MSGR_SEARCH_QUIET_MS, or the overall wait is spent. Only the
+  // first MSGR_SEARCH_MAX rows can affect the capped read, so the signature stops there (gatehouse r5111895249).
   function settleSearchResults() {
     return bentoMsgrSettle(function () {
-      // Only the first MSGR_SEARCH_MAX links can affect the capped collection, so the change signature stops
-      // there instead of traversing and allocating the whole rendered set every poll (gatehouse r5111895249).
-      var links = searchResultLinks();
-      var sig = [];
-      for (var i = 0; i < links.length && i < MSGR_SEARCH_MAX; i++) {
-        sig.push((attr(links[i], "href") || "") + "\x1f" + (attr(links[i], "aria-label") || ""));
-      }
-      return sig.join("\n");
+      return chatRowLinks().slice(0, MSGR_SEARCH_MAX).map(function (link) {
+        return (attr(link, "href") || "") + "\x1f" + spanTextsOf(rowOf(link)).join("\x1f");
+      }).join("\n");
     }, MSGR_SEARCH_POLL_MS, MSGR_SEARCH_QUIET_MS, MSGR_SEARCH_RESULTS_WAIT_MS);
   }
-  // The rendered result rows as ingest rows, read EXACTLY as scrapeList reads a Chats-list row (so the shape
-  // matches the normal scrape) and built by the same bentoMsgrListRow. One row per conversation (de-duped by
-  // id); ``truncated`` true once the cap is hit. READ-ONLY: it only reads the drawn rows.
+  // The results, one per conversation: a single match shows the old message itself, which becomes a row; several show
+  // only "N matched messages", so that conversation is named in ``unchecked`` with its link, for Scott to follow.
   function collectSearchRows() {
-    var links = searchResultLinks();
-    var rows = [];
-    var seen = Object.create(null);
-    var truncated = false;
-    for (var i = 0; i < links.length; i++) {
-      var link = links[i];
-      var cid = bentoMsgrConvIdFromHref(attr(link, "href"));
-      if (!cid || seen[cid]) continue;
-      if (rows.length >= MSGR_SEARCH_MAX) { truncated = true; break; }
-      seen[cid] = true;
+    var links = chatRowLinks();
+    var now = new Date();
+    var out = { rows: [], unchecked: [], truncated: links.length > MSGR_SEARCH_MAX };
+    links.slice(0, MSGR_SEARCH_MAX).forEach(function (link) {
       var row = rowOf(link);
       var spans = spanTextsOf(row);
       var wt = whenText(row, spans);
       var name = rowName(row, link, wt);
-      var built = bentoMsgrListRow({
-        cid: cid,
+      var href = attr(link, "href") || "";
+      var hit = bentoMsgrHitRow({
+        cid: bentoMsgrConvIdFromHref(href),
         name: name,
-        // the matched message's text, with the name and timestamp spans excluded (bentoMsgrPickText)
         snippet: bentoMsgrPickText(spans, name, wt),
         group: rowGroup(row),
-        unread: rowUnread(row, link),
         whenText: wt,
-        e2ee: bentoMsgrHrefIsE2ee(attr(link, "href"))
-      }, new Date());
-      if (built) rows.push(built);
-    }
-    return { rows: rows, truncated: truncated };
+        e2ee: bentoMsgrHrefIsE2ee(href)
+      }, now);
+      if (hit) out.rows.push(hit);
+      else if (name) out.unchecked.push({ name: name, url: new URL(href, "https://www.messenger.com").href, unread: rowUnread(row, link) });
+    });
+    return out;
   }
-  // Clear the field (fire "input" on the empty value, then blur) so Messenger drops the results and returns to
-  // the Chats list -- the search's only restore. Never rejects.
-  function clearSearch(field) {
-    try {
-      field.value = "";
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-      if (typeof field.blur === "function") field.blur();
-    } catch (e) { void e; }
-    return Promise.resolve(true);
-  }
-  // Drive one phrase search end to end and resolve {rows, truncated, error}; it NEVER rejects, so the worker
-  // always gets an answer. The field is always cleared afterwards, on the success and failure paths alike, so a
-  // search never leaves Scott's own search box full.
-  function searchMessenger(phrase) {
-    return awaitSearchField().then(function (field) {
-      if (!field) return { rows: [], truncated: false, error: "messenger search field not found" };
-      if (!enterSearchPhrase(field, phrase)) {
-        return clearSearch(field).then(function () {
-          return { rows: [], truncated: false, error: "could not enter the search phrase" };
-        });
+  // Put the chat list back, and resolve whether it is there: "Back" from the results, or an emptied search box.
+  function leaveSearch() {
+    return Promise.resolve().then(function () {
+      var field = searchField();
+      if (field) {
+        typeInSearch(field, "");
+        if (typeof field.blur === "function") field.blur();
+        return true;
       }
-      clickSearchMessagesEntry(); // open the full message-search page if the Enter press alone did not (best-effort)
-      // Clear the field after EVERY outcome -- a clean read, a rejected settle, OR a throw while collecting
-      // rows -- so a failure never leaves Scott's own search box full (gatehouse r5111687208). The catch sits
-      // after the collect step, not as settleSearchResults' reject arm, so a throw in collectSearchRows is
-      // caught too; the final then clears the field once, whichever arm produced the result.
-      return settleSearchResults()
-        .then(function () {
-          var result = collectSearchRows();
-          // An empty read is an honest "no older match" ONLY if the search actually ran. With no proof it did -- the
-          // results page never drew, the old failure that showed as a clean "0 found" (a2965) -- answer with an error
-          // so the worker reports it unsearched, never searched-with-nothing (the LinkedIn twin, a2968).
-          if (!result.rows.length && !searchRan()) {
-            return { rows: [], truncated: false, error: "messenger didn't answer the search" };
-          }
-          return { rows: result.rows, truncated: result.truncated, error: "" };
-        })
-        .catch(function (err) {
-          // Keep the error CLASS (err.name) for the diag below -- never the message or the phrase (r5111895260).
-          return { rows: [], truncated: false, error: "messenger search failed", errName: err && err.name };
-        })
-        .then(function (result) {
-          return clearSearch(field).then(function () { return result; });
+      // The Back beside "Clear search", not one that belongs to an open conversation.
+      var at = q(document, '[role="button"][aria-label="Clear search"]');
+      var back = null;
+      while (at && !back) { at = at.parentElement; back = q(at, '[role="button"][aria-label="Back"]'); }
+      if (!back || !clickControl(back)) return false;
+      return awaitDrawn(searchField, MSGR_SEARCH_FIELD_WAIT_MS).then(Boolean);
+    }).catch(function (err) {
+      console.warn("Bento: could not leave Messenger's search", err && err.name);
+      return false;
+    });
+  }
+  // Drive one phrase search end to end and resolve {rows, unchecked, truncated, error, home}; it NEVER rejects, and
+  // always tries to leave the tab on its chat list. Results someone is looking at stay: the worker asks again.
+  function searchMessenger(phrase) {
+    var none = function (error, errName) { return { rows: [], unchecked: [], truncated: false, error: error, errName: errName }; };
+    if (searchResultsShown() && userViewing()) return Promise.resolve(none("busy"));
+    return (searchResultsShown() ? leaveSearch() : Promise.resolve(true)).then(function () {
+      return awaitDrawn(searchField, MSGR_SEARCH_FIELD_WAIT_MS);
+    }).then(function (field) {
+      if (!field) return none("messenger search field not found");
+      typeInSearch(field, phrase);
+      return awaitDrawn(function () { return searchEntryLink(phrase); }, MSGR_SEARCH_ENTRY_WAIT_MS).then(function (link) {
+        if (!link || !realClick(link)) return none("messenger offered no message search");
+        return awaitDrawn(searchResultsShown, MSGR_SEARCH_RESULTS_WAIT_MS).then(function (shown) {
+          if (!shown) return none("messenger didn't answer the search");
+          return awaitDrawn(function () { return chatRowLinks().length || saysNoResults(); }, MSGR_SEARCH_RESULTS_WAIT_MS)
+            .then(function () { return chatRowLinks().length ? settleSearchResults() : false; }).then(function () {
+              var found = collectSearchRows();
+              if (!found.rows.length && !found.unchecked.length && !saysNoResults()) return none("messenger didn't answer the search");
+              return { rows: found.rows, unchecked: found.unchecked, truncated: found.truncated, error: "" };
+            });
         });
+      });
+    }).catch(function (err) {
+      return none("messenger search failed", err && err.name); // the error CLASS only, never its message (r5111895260)
+    }).then(function (result) {
+      return leaveSearch().then(function (home) { result.home = home; return result; });
     });
   }
 
@@ -4253,10 +4243,10 @@ function bentoMsgrReactionItem(menu, emoji) {
     if (!phrase) { try { sendResponse({ rows: [], truncated: false }); } catch (e) { void e; } return; } // sync: nothing to search
     runTabJob(function () { return searchMessenger(phrase); }).then(function (r) {
       chrome.runtime.sendMessage(
-        { type: "BENTO_DIAG", diag: { type: "messenger-search", rows: r.rows.length, truncated: r.truncated ? 1 : 0, failed: r.error ? 1 : 0, err: r.errName, host: location.host } },
+        { type: "BENTO_DIAG", diag: { type: "messenger-search", rows: r.rows.length, unchecked: r.unchecked.length, truncated: r.truncated ? 1 : 0, failed: r.error ? 1 : 0, home: r.home ? 1 : 0, err: r.errName, host: location.host } },
         function () { void chrome.runtime.lastError; }
       );
-      try { sendResponse({ rows: r.rows, truncated: r.truncated, error: r.error || "" }); } catch (e) { void e; }
+      try { sendResponse({ rows: r.rows, unchecked: r.unchecked, truncated: r.truncated, error: r.error || "" }); } catch (e) { void e; }
     }, function (err) {
       // Record the error CLASS (err.name, e.g. "TypeError") in the diag so operational failures can be told
       // apart -- never the message or the phrase (gatehouse r5111687223).
@@ -4304,6 +4294,7 @@ if (typeof module !== "undefined" && module.exports) {
     scrapeDiag: bentoMsgrScrapeDiag,
     toSnippet: bentoMsgrToSnippet,
     isSearchSummary: bentoMsgrIsSearchSummary,
+    hitRow: bentoMsgrHitRow,
     listRow: bentoMsgrListRow,
     messageRow: bentoMsgrMessageRow,
     collect: bentoMsgrCollect,

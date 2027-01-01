@@ -118,7 +118,7 @@ def test_the_search_counts_go_once_at_start_and_real_messages_stay(
         "store: dropped 2 messenger search count(s) filed as messages",
         "store: 1 messenger thread(s) kept without their search count, 1 in the inbox, 0 unread",
     ]
-    assert _version(store) == 4
+    assert _version(store) == 5  # the next one-time repair has run too
 
     # It ran once: a later start leaves even such a text alone.
     _scrape(store, _line("500", "2 matched messages"))

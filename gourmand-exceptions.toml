@@ -2148,3 +2148,10 @@ path = "tests/test_messenger_files.py"
 pattern = "_post"
 justification = "Test helper wrapping the client call."
 classification = "by_design"
+
+[[exceptions]]
+check = "CQ013-hardcoded_years"
+path = "src/bento/store/_search_reads.py"
+pattern = "2027"
+justification = "The minutes on 2027-01-01 when Messenger's search results are known to have been read as the chat list. A one-time repair looks only there, so a fixed past date is the point: it can't go stale."
+classification = "by_design"
