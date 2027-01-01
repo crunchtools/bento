@@ -3297,18 +3297,23 @@ test("Google Messages files: its tab is answered once its files are in, so the w
   assert.deepEqual([replies, log.stored], [[[{ ok: true, stored: 1 }, 1]], TEXTED_STORED]);
 });
 
-test("a search of a service whose one tab is asleep says so, and never that it isn't open (a2943)", async () => {
-  const reasonFor = async (account, tabs, fails) => {
+test("a search that can't reach a live tab says why, never that it isn't open, and wakes only a reloadable one (a2943, a2981)", async () => {
+  const reasonFor = async (account, tabs, { fails = false } = {}) => {
     const worker = loadWorker([], {});
     const reports = [];
+    const reloaded = []; // tab ids the worker reloaded to try to wake a reloadable source (a2981)
+    const updated = []; // chrome.tabs.onUpdated listeners, driven to "complete" when a reload finishes
     worker.chrome.tabs.query = (_filter, cb) => {
       worker.chrome.runtime.lastError = fails ? { message: "no" } : undefined;
-      cb(fails ? undefined : tabs);
+      cb(fails ? undefined : tabs); // the reload never revives it here, so a woken tab is still asleep on retry
       worker.chrome.runtime.lastError = undefined;
     };
-    worker.chrome.tabs.sendMessage = () => assert.fail("a sleeping tab must not be messaged");
+    worker.chrome.tabs.sendMessage = () => assert.fail("a tab with no live page must not be messaged");
     worker.chrome.tabs.create = () => assert.fail("no tab may be opened");
-    worker.chrome.tabs.reload = () => assert.fail("no tab may be reloaded");
+    worker.chrome.tabs.onUpdated = { addListener: (fn) => updated.push(fn),
+      removeListener: (fn) => { const at = updated.indexOf(fn); if (at >= 0) updated.splice(at, 1); } };
+    worker.chrome.tabs.update = (_id, _props, cb) => { if (cb) cb(); };
+    worker.chrome.tabs.reload = (id, cb) => { reloaded.push(id); if (cb) cb(); updated.slice().forEach((fn) => fn(id, { status: "complete" })); };
     worker.bentoFetch = async (path, opts) => {
       if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: [account] }) };
       if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "dinner plans" }] }) };
@@ -3318,17 +3323,19 @@ test("a search of a service whose one tab is asleep says so, and never that it i
     await worker.drainSearches();
     await drainedReports(reports, 1);
     assert.deepEqual([reports.length, reports[0].asked, reports[0].found], [1, false, 0]);
-    return reports[0].reason;
+    return { reason: reports[0].reason, reloaded: reloaded };
   };
-  // Messenger stands in for any searchable fixed-account service with one paired tab (Google Messages itself
-  // is no longer searched on the web, a2943): its sleeping tab must read "asleep" (click it), never "no_tab".
+  // Messenger stands in for a searchable fixed-account service with one paired tab (Google Messages itself is no
+  // longer searched on the web, a2943). Its sleeping tab is now woken in place and retried (a2981); if the reload
+  // doesn't bring it back, the reason is still "asleep" (click it), never "no_tab" -- and Messages is never reloaded.
   const url = "https://www.messenger.com/t/1";
-  assert.equal(await reasonFor("messenger", [{ id: 1, url, discarded: true }]), "asleep");
-  assert.equal(await reasonFor("messenger", [{ id: 1, url, status: "unloaded" }]), "asleep"); // restored after a restart
-  assert.equal(await reasonFor("messenger", []), "no_tab");
-  assert.equal(await reasonFor("messenger", [], true), "failed"); // Chrome didn't say: no claim that there is none
-  // With several accounts the sleeping tab may be another's, so it proves nothing about this one.
-  assert.equal(await reasonFor("scott@example.com", [{ id: 1, url: "https://mail.google.com/mail/u/0/", discarded: true }]), "no_tab");
+  assert.deepEqual(await reasonFor("messenger", [{ id: 1, url, discarded: true }]), { reason: "asleep", reloaded: [1] });
+  assert.deepEqual(await reasonFor("messenger", [{ id: 1, url, status: "unloaded" }]), { reason: "asleep", reloaded: [1] }); // restored asleep after a restart
+  assert.deepEqual(await reasonFor("messenger", []), { reason: "no_tab", reloaded: [] });
+  assert.deepEqual(await reasonFor("messenger", [], { fails: true }), { reason: "failed", reloaded: [] }); // Chrome didn't say: no claim that there is none
+  // An address-account service (Gmail) is never woken: with several accounts the sleeping tab may be another's,
+  // so it proves nothing about this one and must not be reloaded.
+  assert.deepEqual(await reasonFor("scott@example.com", [{ id: 1, url: "https://mail.google.com/mail/u/0/", discarded: true }]), { reason: "no_tab", reloaded: [] });
 });
 
 test("Google Messages is not searched on the web: a parked search never asks its tab (a2943)", async () => {

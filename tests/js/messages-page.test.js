@@ -57,8 +57,57 @@ const PLACEHOLDER = "11111111-2222-4333-8444-555555555555"; // the page's own id
 
 class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
 
+// An element drawn from HTML, which a selector finds only if it would on the live page. ``press`` hears of each click.
+class Drawn {
+  constructor(tag, attrs, parent, press) { Object.assign(this, { tag, attrs, parent, press, kids: [] }); }
+  get textContent() { return this.kids.map((kid) => (typeof kid === "string" ? kid : kid.textContent)).join(""); }
+  getAttribute(name) { return this.attrs[name] ?? null; }
+  click() { this.press(this); }
+  fits(step) {
+    const bits = step.match(/^\*|^[a-z][\w-]*|\.[\w-]+|\[[\w-]+\]/g) || [];
+    assert.equal(bits.join(""), step, "a selector this page can't read");
+    return bits.every((bit) => bit === "*" || (bit[0] === "." ? (this.attrs.class || "").split(" ").includes(bit.slice(1))
+      : bit[0] === "[" ? bit.slice(1, -1) in this.attrs : this.tag === bit));
+  }
+  matches(selector) {
+    return selector.split(",").some((one) => {
+      const steps = one.trim().split(/\s+/);
+      if (!this.fits(steps.pop())) return false;
+      for (let up = this.parent; up && steps.length; up = up.parent) if (up.fits(steps[steps.length - 1])) steps.pop();
+      return !steps.length;
+    });
+  }
+  closest(selector) { return this.matches(selector) ? this : this.parent && this.parent.closest(selector); }
+  querySelectorAll(selector) {
+    return this.kids.filter((kid) => typeof kid !== "string").flatMap((kid) => (kid.matches(selector) ? [kid] : []).concat(kid.querySelectorAll(selector)));
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+function drawHtml(html, press) {
+  const top = new Drawn("body", {}, null, press);
+  let at = top;
+  for (const [, close, tag, attrs, words] of html.matchAll(/<(\/?)([a-z][\w-]*)([^>]*)>|([^<]+)/g)) {
+    if (words) { if (words.trim()) at.kids.push(words.trim()); }
+    else if (close) at = at.parent;
+    else at.kids.push(at = new Drawn(tag, Object.fromEntries([...attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)].map((a) => [a[1], a[2] || ""])), at, press));
+  }
+  assert.equal(at, top, "every element is closed");
+  return top;
+}
+
+// Google's switched-off notice as recorded live (a2997), less its styling classes and empty spans.
+const NOTICE = `<mat-dialog-container role="dialog" aria-modal="false" class="mat-mdc-dialog-container mdc-dialog--open">
+  <mws-dialog class="mat-mdc-dialog-component-host"><div class="layout">
+    <h1 mat-dialog-title="" class="mat-mdc-dialog-title title">Use Google Messages for web here?</h1>
+    <mat-dialog-content><div>Google Messages for web is open in more than one tab or browser</div></mat-dialog-content>
+    <mat-dialog-actions><button color="primary" mat-button="" data-e2e-action-button-confirm="" class="primary-button action-button" aria-label="Use here">
+      <span class="confirm-button-content"><span>Use here</span></span></button></mat-dialog-actions>
+  </div></mws-dialog></mat-dialog-container>`;
+const NOTICE_BUTTON = "mat-dialog-container mws-dialog button[data-e2e-action-button-confirm]";
+
 async function openPage(convs, { focused = false, account = "On", stores = () => true, background = false, composer = true, session = {} } = {}) {
-  const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [], session, textOutcomes: [] };
+  const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [], session, textOutcomes: [],
+    winListeners: {}, docListeners: {}, unsentPushes: [] };
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
   const changed = () => page.observers.forEach((fn) => fn());
   page.observers = [];
@@ -131,13 +180,27 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     const entry = { click: () => {
       if (entry.used) return;
       entry.used = page.archiveOpen = true;
+      page.boxAt = page.now;
       if (!page.covered) navs.splice(navs.indexOf(entry), 1);
     } };
     return entry;
   };
   page.archive = []; // conversations in the Archived box, whose rows carry no id
-  const archived = () => page.archive.map((c) => node({}, { "*": [node({}, null, c.name), node({}, null, c.last)],
-    "[data-e2e-unarchive-button]": [{ click: () => { page.unarchived = c.cid; if (!page.stuck) convs.push(c); } }] }, c.name + c.last));
+  // It is fetched from his phone, behind a spinner, for a second at least. What the script uses of it, and no more.
+  const fetchingBox = () => page.loading || page.now < page.boxAt + 1000;
+  const archivedBox = () => drawHtml(`<mat-dialog-container><div>${fetchingBox() ? "<mat-progress-spinner></mat-progress-spinner>" : page.archive.map((c, i) =>
+    `<div data-e2e-archived-conversation=""><span>${c.name}</span><span>${c.last}</span><button data-e2e-unarchive-button="" data-row="${i}"></button></div>`).join("")}
+    <button class="primary-button action-button">Done</button></div></mat-dialog-container>`, (pressed) => {
+    const row = pressed.getAttribute("data-row");
+    if (row === null) { page.archiveOpen = false; return; }
+    page.unarchived = page.archive[row].cid;
+    if (!page.stuck) convs.push(page.archive[row]);
+  });
+  // Google's dialogs on the page, the notice (or another with its one button named page.dialogButton) first.
+  const dialogs = () => [
+    ...(page.dialogButton ? [drawHtml(NOTICE.replaceAll("Use here", page.dialogButton), () => { page.noticePressed = true; })] : []),
+    ...(page.archiveOpen ? [archivedBox()] : []),
+  ];
   const sent = []; // {cid, id, words} for each text the page sent
   const bubbles = () => (convs.find((c) => c.cid === page.drawn) || { ids: [] }).ids.map((id) => {
     if (id.startsWith("photo")) return Object.assign(node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-IMAGE-MESSAGE-PART" }] }));
@@ -270,7 +333,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
       if (at && what === "insertText") at.textContent = page.typed ? page.typed(words) : words;
       if (at && what === "delete" && !page.stuckWords) at.textContent = "";
     },
-    body: { dispatchEvent: (e) => { if (e.key === "Escape") { page.escapes = (page.escapes || 0) + 1; closePicker(); } } }, documentElement: {}, addEventListener: (type, fn) => { if (type === "keydown") page.touch = () => fn({ isTrusted: true }); }, hasFocus: () => focused,
+    body: { dispatchEvent: (e) => { if (e.key === "Escape") { page.escapes = (page.escapes || 0) + 1; closePicker(); } } }, documentElement: {}, addEventListener: (type, fn) => { if (type === "keydown") page.touch = () => fn({ isTrusted: true }); page.docListeners[type] = fn; }, hasFocus: () => focused, hidden: false,
     activeElement: null,
     querySelectorAll: (sel) => {
       if (page.broken && sel === page.broken) throw new Error("the page changed");
@@ -284,12 +347,9 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
       if (sel === "button,[role='button'],[role='option']") return choices();
       if (sel === "[data-e2e-branded-header-menu-button]") return [{ click: () => { if (!page.menuStuck) navs.push(navEntry()); } }];
       if (sel === "[data-e2e-nav-item='ARCHIVED']") return navs.slice();
+      if (/mat-dialog-container|data-e2e-archived-conversation/.test(sel)) return dialogs().flatMap((drawn) => drawn.querySelectorAll(sel));
       if (sel.startsWith("mws-conversations-list mat-progress-spinner")) return page.fetching ? [node({})] : [];
-      if (sel === "mat-dialog-container") return page.archiveOpen ? [node({})] : [];
-      if (sel === "[data-e2e-archived-conversation]") return page.archiveOpen && !page.loading ? archived() : [];
-      if (sel === "mat-dialog-container mat-progress-spinner") return page.archiveOpen && page.loading ? [node({})] : [];
       if (sel === "a[data-e2e-start-button]") return page.noWayOut ? [] : [{ click: () => { page.outs = (page.outs || 0) + 1; page.leave(); } }];
-      if (sel === "mat-dialog-container button.primary-button.action-button") return page.archiveOpen ? [{ click: () => { page.archiveOpen = false; } }] : [];
       if (sel === "[data-e2e-reply-header]") return [node({})]; // a sent reply on screen draws one too, so it proves nothing
       if (sel === "[data-e2e-close-reply-mode-button]") return page.quoting ? [{ click: () => { page.quoting = ""; } }] : [];
       if (sel === "button[data-e2e-message-reaction]") return page.picks.slice();
@@ -304,6 +364,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
     getElementsByTagName: (tag) => tag === "mws-conversations-list" ? page.lists : new Proxy([], { has: (_none, key) => key in bubbles(), get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
   });
+  page.document = document;
   // Scrolling to the top draws the page of history above, a moment later.
   // Not while the window is covered: Chrome draws no frames then, and the page waits for one (seen live).
   const scroller = { scrollHeight: 999, dispatchEvent: () => undefined, get scrollTop() { return page.top; }, set scrollTop(top) {
@@ -348,6 +409,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
             page.box.textContent = page.typed ? page.typed(m.words) : m.words;
             return Promise.resolve(true);
           }
+          if (m.type === "BENTO_MESSAGES_UNSENT") { page.unsentPushes.push(m.unsent); return; }
           if (m.type === "BENTO_ACCOUNT_STATE") return account === "hung" ? new Promise(() => undefined) : Promise.resolve(account);
           if (m.type === "BENTO_DRAW_MESSAGES") { page.draws.push(m.on); page.helped = m.on && !page.undrawable; if (page.helped) page.undrawn = undefined; return Promise.resolve(page.helped || !m.on); }
           if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
@@ -366,6 +428,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     },
   });
   context.window = context;
+  context.addEventListener = (type, fn) => { page.winListeners[type] = fn; }; // window-level, e.g. pagehide
   ["common.js", "messages-content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
   page.run = async (ms) => {
     const end = page.now + ms;
@@ -1039,6 +1102,27 @@ test("unarchive: picks the one row with that name, proves it is back in the list
   const slow = await attempt([zoe], false, true);
   assert.deepEqual([slow.result.ok, slow.result.retry, slow.page.unarchived], [false, true, undefined], "still loading: tried again later");
   assert.match((await attempt([zoe], true)).result.error, /didn't put it back/);
+});
+
+test("unarchive presses only the Archived box's own button, never the switched-off notice's 'Use here' (a3001)", async () => {
+  const shared = "mat-dialog-container button.primary-button.action-button";
+  assert.equal(drawHtml(NOTICE).querySelector(shared).getAttribute("aria-label"), "Use here", "the classes alone can't tell them apart");
+  const back = { action: "unarchive", messages_thread_id: "z", conversation_name: "Zoe", conversation_snippet: "see you" };
+  const attempt = async (more) => {
+    const page = Object.assign(await openPage(CONVS()), { dialogButton: "Use here" }, more);
+    const result = await page.apply(back);
+    assert.equal(page.noticePressed, undefined, "the live session stays where it is");
+    assert.ok(!page.archiveOpen, "the box is closed again");
+    return { page, result };
+  };
+  const zoe = { cid: "z", name: "Zoe", last: "see you", ids: [] };
+  const found = await attempt({ archive: [zoe] });
+  assert.deepEqual([found.result.ok, found.page.unarchived], [true, "z"]);
+  assert.match((await attempt({ archive: [] })).result.error, /isn't in Google Messages' archive/);
+  assert.equal((await attempt({ archive: [zoe], loading: true })).result.retry, true);
+  // The box never opens, and the notice is the only dialog there is: it isn't taken for an empty archive either.
+  const shut = await attempt({ archive: [zoe], menuStuck: true });
+  assert.deepEqual([shut.result.ok, shut.result.retry, shut.result.error], [false, true, "waiting: Google Messages' Archived box didn't open"]);
 });
 
 test("unarchive in a covered window: a menu left over from the last one is never pressed", async () => {
@@ -1811,4 +1895,59 @@ test("a Google Messages search touches no send, react, menu, or conversation con
   // nothing was opened, archived, marked, reacted, or sent (the page's Send/Download would assert.fail if pressed)
   assert.deepEqual([page.clicked, page.acted, page.outcomes, Object.keys(page.his)], [[], undefined, [], []]);
   assert.equal(page.at, "a"); // never left the conversation it was in
+});
+
+test("the liveness ping reports a live Messages tab as active (a2981)", async () => {
+  const page = await openPage(CONVS());
+  const { reply } = page.tell({ type: "BENTO_PING" });
+  assert.deepEqual([reply.ok, reply.source, reply.active], [true, "messages", true]);
+});
+
+test("the switched-off check looks for what Google's recorded notice really holds (a2997)", () => {
+  let from = 0;
+  for (const part of NOTICE_BUTTON.split(" ")) { // each step of the selector, outermost first
+    const [, tag, hook] = part.match(/^([a-z-]+)(?:\[([a-z0-9-]+)\])?$/);
+    const found = NOTICE.slice(from).match(new RegExp(`<${tag}(?=[\\s>])[^>]*${hook ? `\\s${hook}[=\\s>]` : ""}[^>]*>`));
+    assert.ok(found, part + " is in the notice");
+    from += found.index + found[0].length;
+  }
+  assert.match(NOTICE.slice(0, from), /aria-label="Use here">$/);
+});
+
+test("the liveness ping reports a tab Google has switched off as NOT active, so the worker skips it (a2981, a2997)", async () => {
+  const page = await openPage(CONVS());
+  page.dialogButton = "Use here"; // the notice is up, and the list is still drawn behind it
+  const { reply } = page.tell({ type: "BENTO_PING" });
+  assert.deepEqual([reply.ok, reply.active], [true, false]);
+});
+
+test("another Google dialog, or a text that says 'use here', leaves the live tab active (a2997)", async () => {
+  const page = await openPage(CONVS());
+  page.dialogButton = "Delete";
+  assert.equal(page.tell({ type: "BENTO_PING" }).reply.active, true);
+  page.dialogButton = "";
+  const link = { getAttribute: () => null, textContent: "Kim there's a charger you can use here 2:34 PM" };
+  page.document.body.querySelectorAll = () => [link]; // a conversation in the list, whatever is asked of the page
+  assert.equal(page.tell({ type: "BENTO_PING" }).reply.active, true);
+});
+
+test("the Messages content script reports an unsent text at check-in, on visibility change and on pagehide (a2981)", async () => {
+  const page = await openPage(CONVS());
+  // Check-in: the liveness ping carries the flag. Nothing typed -> no draft; a half-typed message -> a draft.
+  assert.equal(page.tell({ type: "BENTO_PING" }).reply.unsent, false);
+  page.box.textContent = "half a message he hasn't sent";
+  assert.equal(page.tell({ type: "BENTO_PING" }).reply.unsent, true);
+
+  // When the tab's visibility changes and as the page goes away, it pushes the flag -- the worker's only word on a
+  // tab once Chrome has discarded it.
+  page.docListeners.visibilitychange();
+  page.winListeners.pagehide();
+  assert.deepEqual(page.unsentPushes, [true, true], "both the visibility change and the pagehide report the draft");
+
+  // With the box cleared, the same events report no draft, so a later reload of the sleeping tab is safe.
+  page.box.textContent = "";
+  page.unsentPushes = [];
+  page.docListeners.visibilitychange();
+  page.winListeners.pagehide();
+  assert.deepEqual(page.unsentPushes, [false, false]);
 });

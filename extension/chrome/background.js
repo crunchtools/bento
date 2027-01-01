@@ -458,15 +458,30 @@ function within(ms, otherwise, start) {
   });
 }
 
-// Whether a tab holds a CURRENT Bento script: "yes", "absent" when nothing there is listening (a tab left over
-// from before an extension reload), or "silent" when the tab didn't answer in time.
+// Whether a tab holds a CURRENT Bento script that may be driven: "yes", "elsewhere" when it answers but Google has
+// switched its single Messages web session to another tab (``active``: false -- driving this one presses dead
+// controls Google never sees, a2981), "absent" when nothing there is listening (a tab left over from before an
+// extension reload), or "silent" when the tab didn't answer in time.
 function pingTab(tab, ms) {
   return within(ms, "silent", (done) => {
     chrome.tabs.sendMessage(tab.id, { type: "BENTO_PING" }, (resp) => {
-      done(!chrome.runtime.lastError && !!resp && resp.ok === true ? "yes" : "absent");
+      if (chrome.runtime.lastError || !resp || resp.ok !== true) { done("absent"); return; }
+      if (typeof resp.unsent === "boolean") messagesUnsent.set(tab.id, resp.unsent); // its check-in flag (a2981)
+      done(resp.active === false ? "elsewhere" : "yes");
     });
   });
 }
+
+// Google Messages tab id -> whether, when last heard from, it held an unsent text of Scott's. A discarded tab's
+// page is gone and can no longer be asked, so the content script reports this at check-in (its ping) and pushes it
+// when the tab is hidden and on pagehide (a2981); findMessagesTab consults it so reviving a sleeping tab -- which
+// reloads it -- never throws away a draft he left half-typed.
+const messagesUnsent = new Map();
+chrome.runtime.onMessage.addListener(function (message, sender) {
+  if (message && message.type === "BENTO_MESSAGES_UNSENT" && sender && sender.tab) {
+    messagesUnsent.set(sender.tab.id, message.unsent === true);
+  }
+});
 
 // Runs INSIDE the tab, next to Bento's scripts: how far they got, as 0/1 facts for the diagnostic below.
 function messagesScriptState() {
@@ -496,7 +511,9 @@ async function injectMessagesTab(tab) {
         () => done(chrome.runtime.lastError ? "refused" : "yes"));
     });
     answer = put === "yes" ? await pingTab(tab, INJECT_TIMEOUT_MS) : put;
-  } while (answer !== "yes" && answer !== "refused" && tries < INJECT_TRIES);
+    // "elsewhere" (Google switched its session to another tab) is terminal: re-injecting a switched-off tab only
+    // answers "elsewhere" again, so stop rather than burn every try (a2981).
+  } while (answer !== "yes" && answer !== "refused" && answer !== "elsewhere" && tries < INJECT_TRIES);
   const state = answer === "yes" ? {} : await within(PING_TIMEOUT_MS, {}, (done) => {
     chrome.scripting.executeScript({ target, func: messagesScriptState, injectImmediately: true }, (frames) => {
       done(chrome.runtime.lastError || !frames || !frames[0] ? {} : frames[0].result);
@@ -516,6 +533,7 @@ const MESSAGES_TAB_TROUBLE = {
   absent: "is open, but Bento couldn't start in its tab; try again in a minute",
   silent: "is open, but its tab isn't responding; click it once and try again",
   refused: "is open, but Chrome won't let Bento into its tab; check the extension's site access",
+  elsewhere: "is open in another tab",
 };
 
 // Reload a discarded tab in place (never in front) and wait until it has a page again -- status "complete" --
@@ -545,30 +563,44 @@ function wakeDiscardedTab(tabId) {
   });
 }
 
-// The open Google Messages tab that answers, as {id}, or {why} there is none (a MESSAGES_TAB_TROUBLE key). When
-// none answers, the scripts are put back into the open tabs and each is asked again, for longer. A discarded
-// (sleeping) tab can't drive its own controls: a caller that needs the tab to act (``wake``) reloads one in place
-// and retries ONCE before giving up with "asleep" -- which only tells Scott to click it -- so Bento recovers on
-// its own (a2976). The startup liveness check leaves ``wake`` off: it only re-injects, never reloads (#46), and a
-// discarded tab with no page has nothing to re-inject. Never opens a tab (#46). ``reloaded`` guards the retry so a
-// tab that will not come back is reported, not reloaded forever.
+// The open, LIVE Google Messages tab, as {id}, or {why} there is none (a MESSAGES_TAB_TROUBLE key). When none
+// answers, the scripts are put back and each is asked again, for longer. Google keeps ONE web session: a tab it
+// switched off answers but its controls are dead (a2981), so a tab that pings "elsewhere" is skipped, and when
+// EVERY answering tab is switched off the reason is "elsewhere" ("is open in another tab"), not a false "asleep".
+// A caller that needs the tab to act (``wake``) reloads a discarded one in place and retries ONCE before giving up
+// with "asleep" (a2976); the startup check leaves ``wake`` off -- it only re-injects, never reloads (#46). Never
+// opens a tab (#46). ``reloaded`` guards the retry so a tab that will not come back is reported, not looped.
 async function findMessagesTab({ wake = false, reloaded = false } = {}) {
   const tabs = await new Promise((resolve) => {
     chrome.tabs.query({ url: MESSAGES_MATCH }, (found) => resolve(chrome.runtime.lastError ? [] : found || []));
   });
   const awake = tabs.filter((tab) => !tab.discarded);
   // Every open tab is discarded and a caller needs one: wake it and try again, just once, before reporting asleep.
+  // Reviving a discarded tab reloads it, and reloading throws away any unsent text Scott left typed there -- which
+  // the tab, discarded, can no longer be asked about, so its LAST-KNOWN flag decides (a2981). Reload only a tab
+  // whose flag is not "held a draft"; when every sleeping tab did, report "asleep" (he clicks it, and his words
+  // are safe) rather than reload one out from under him.
   if (wake && !awake.length && tabs.length && !reloaded) {
-    await wakeDiscardedTab(tabs[0].id);
+    const sparable = tabs.find((tab) => messagesUnsent.get(tab.id) !== true);
+    if (!sparable) return { why: "asleep" };
+    await wakeDiscardedTab(sparable.id);
     return findMessagesTab({ wake: true, reloaded: true });
   }
-  for (const tab of awake) if (await pingTab(tab, PING_TIMEOUT_MS) === "yes") return { id: tab.id };
+  let elsewhere = false; // some tab answered, but Google has switched its live session to another tab
+  for (const tab of awake) {
+    const ping = await pingTab(tab, PING_TIMEOUT_MS);
+    if (ping === "yes") return { id: tab.id };
+    if (ping === "elsewhere") elsewhere = true;
+  }
   let why = tabs.length ? "asleep" : "closed";
   for (const tab of awake) {
-    why = await injectMessagesTab(tab);
-    if (why === "yes") return { id: tab.id };
+    const put = await injectMessagesTab(tab);
+    if (put === "yes") return { id: tab.id };
+    if (put === "elsewhere") elsewhere = true;
+    else why = put;
   }
-  if (tabs.length) workerDiag("messages-tab", { open: tabs.length, awake: awake.length, answering: 0, reloaded: reloaded ? 1 : 0 });
+  if (elsewhere) why = "elsewhere"; // a switched-off tab that answers outranks a vague "asleep"
+  if (tabs.length) workerDiag("messages-tab", { open: tabs.length, awake: awake.length, answering: 0, reloaded: reloaded ? 1 : 0, elsewhere: elsewhere ? 1 : 0 });
   return { why: why };
 }
 
@@ -1409,6 +1441,20 @@ function queueSearch(account, query) {
   next.finally(() => { if (searchTurns.get(account) === next) searchTurns.delete(account); });
 }
 
+// Reload a reloadable source's one asleep search tab in place and wait for its page back, so a search runs on it
+// instead of dead-ending on "asleep" (a2976, a2981); returns whether a tab was woken. NEVER Google Messages:
+// reloading it can evict Scott's phone pairing (#46), which is why callers gate on ``reloadOnUpdate``. A reloadable
+// tab's content scripts re-run on the reload, so the caller just re-resolves the tab and asks again.
+async function wakeSearchTab(driver) {
+  const tabs = await new Promise((resolve) => {
+    chrome.tabs.query({ url: driver.match }, (found) => resolve(chrome.runtime.lastError ? [] : found || []));
+  });
+  const asleep = tabs.find((tab) => isAsleep(tab));
+  if (!asleep) return false;
+  await wakeDiscardedTab(asleep.id);
+  return true;
+}
+
 // Run one account's phrase search through its driver and ingest what the page found, like any scraped batch
 // (the "search" view so the hits claim no inbox membership). A search is transient, not held and re-tried like
 // an action -- Scott can simply search again -- so one that couldn't run is reported settled too, but as
@@ -1422,6 +1468,12 @@ async function runSearch(account, query) {
   const driver = driverId ? BENTO_DRIVERS[driverId] : null;
   let tabId;
   if (driver && driver.search) tabId = await searchTabFor(driverId, account);
+  // A reloadable source (Messenger, LinkedIn) whose only tab is asleep: wake it in place and retry once, rather
+  // than dead-ending on "asleep". Gated on reloadOnUpdate so Google Messages never reloads (#46), and on a fixed
+  // account so a sleeping tab can't be another account's (a2943's rule for noSearchTabReason).
+  if (driver && driver.search && tabId === undefined && driver.reloadOnUpdate && driver.account === "fixed") {
+    if (await wakeSearchTab(driver)) tabId = await searchTabFor(driverId, account);
+  }
   let rows = [];
   let unchecked = []; // conversations the service lists as matches, with no match to show, as {name, url, unread}
   let reason = driver && driver.search ? "no_tab" : "failed"; // why it wasn't searched; "" once it was
@@ -3442,7 +3494,9 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
   // forward, and no conversation is opened. A tab that doesn't answer is left to the five-minute sweep.
   if (alarm && alarm.name === LOOK_ALARM_NAME) {
     chrome.tabs.query({ url: MESSAGES_MATCH }, function (tabs) {
-      (tabs || []).forEach(function (tab) {
+      // A discarded tab has no page to read and must never be reloaded here (#46); poking it only wakes a dead
+      // shell. Skip it and leave it to the five-minute sweep, which wakes one safely (a2976, a2981).
+      (tabs || []).filter(function (tab) { return !isAsleep(tab); }).forEach(function (tab) {
         chrome.tabs.sendMessage(tab.id, { type: "BENTO_LOOK_MESSAGES" }, function () { void chrome.runtime.lastError; });
       });
     });

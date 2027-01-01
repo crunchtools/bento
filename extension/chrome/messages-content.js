@@ -1706,6 +1706,14 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     });
   }
 
+  // The open Archived box, known by what only it holds: its rows, or the spinner while they load. Google's other dialogs
+  // close with a button of the same classes, and on the switched-off notice that button is "Use here", which would take
+  // the one live session from another tab (a3001).
+  function archivedBox() {
+    var inside = q(document, "mat-dialog-container [data-e2e-archived-conversation],mat-dialog-container mat-progress-spinner");
+    return inside && inside.closest("mat-dialog-container");
+  }
+
   // Put a conversation back in the inbox. Google Messages keeps archived ones in a box whose rows carry no id,
   // so a row is picked by the name Bento knows and the latest text it saw there, both, and never on a guess: one row
   // with the name can still be another conversation with the same person.
@@ -1725,13 +1733,17 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     // there, and pressing its Archived does nothing (seen live, a2819). Only one that this press opened counts.
     function entries() { return Array.prototype.slice.call(document.querySelectorAll("[data-e2e-nav-item='ARCHIVED']")); }
     var old = entries();
+    var box = null; // kept from when it is first seen: an empty one shows neither rows nor spinner once it has loaded
     menu.click();
     return waitFor(function () { return entries().filter(function (e) { return old.indexOf(e) < 0; })[0]; }, APPLY_ONE_TIMEOUT_MS).then(function (nav) {
       if (!nav) return null;
       nav.click();
-      return waitFor(function () { return q(document, "[data-e2e-archived-conversation]"); }, ARCHIVE_LOAD_MS);
+      return waitFor(function () {
+        box = archivedBox() || box;
+        return q(document, "[data-e2e-archived-conversation]");
+      }, ARCHIVE_LOAD_MS);
     }).then(function (loaded) {
-      var opened = !!q(document, "mat-dialog-container");
+      box = archivedBox() || box;
       var named = Array.prototype.filter.call(document.querySelectorAll("[data-e2e-archived-conversation]"), function (row) {
         var parts = Array.prototype.map.call(row.querySelectorAll("*"), function (part) { return squash(text(part)); });
         var at = parts.indexOf(squash(name));
@@ -1744,12 +1756,12 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       if (button) button.click();
       var loading = !!q(document, "mat-dialog-container mat-progress-spinner");
       return wait(MESSAGES_SETTLE_MS).then(function () {
-        var done = q(document, "mat-dialog-container button.primary-button.action-button");
+        var done = box && q(box, "button.primary-button.action-button");
         if (done) done.click();
         else pressEscape();
         // It fetches the archive from his phone: while that is still under way, an empty list says nothing.
         if (!loaded && loading) return { ok: false, retry: true, error: "waiting: Google Messages' archive didn't load" };
-        if (!opened) return { ok: false, retry: true, error: "waiting: Google Messages' Archived box didn't open" };
+        if (!box) return { ok: false, retry: true, error: "waiting: Google Messages' Archived box didn't open" };
         if (named.length > 1) return no("more than one archived conversation has that name");
         // Not there: an earlier try, or he, may have put it back already. A reply has just searched the list itself.
         if (!button && asked) return no("it isn't in Google Messages' archive");
@@ -1778,13 +1790,42 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     }, Promise.resolve()).then(function () { return out; });
   }
 
+  // Google Messages for web keeps ONE session: a tab opened later takes it, and the older one is switched off behind
+  // a "Use Google Messages for web here?" notice, yet it still answers and still draws its list, so driving it
+  // presses dead controls (a2981). Recorded live (a2997): the notice is Google's ordinary dialog, and only
+  // its one button, "Use here", tells it from the others. Looked for in a dialog alone: each conversation in the
+  // list is a link holding its latest text, and a text saying "use here" must not make the live tab look dead.
+  var MESSAGES_NOTICE_BTN_SEL = "mat-dialog-container mws-dialog button[data-e2e-action-button-confirm]";
+  var MESSAGES_USE_HERE_RE = /^use here$/i;
+
+  // Tell the worker whether this tab holds an unsent text of Scott's, so a decision to revive a sleeping tab can
+  // spare his draft: reviving reloads the tab, which throws a half-typed message away, and once Chrome has
+  // discarded the tab its page is gone and can no longer be asked (a2981). Reported at check-in (the ping carries
+  // it, below) and -- because a discard comes with no warning -- pushed whenever the tab's visibility changes
+  // (so it covers becoming hidden before a discard) and as the page goes away (pagehide).
+  function messagesUnsentNow() {
+    try { return inHisHands(0) === "Draft"; } catch (e) { void e; return false; }
+  }
+  function reportUnsentToWorker() {
+    try { chrome.runtime.sendMessage({ type: "BENTO_MESSAGES_UNSENT", unsent: messagesUnsentNow() }); } catch (e) { void e; }
+  }
+  window.addEventListener("pagehide", reportUnsentToWorker);
+  document.addEventListener("visibilitychange", reportUnsentToWorker);
+
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message) return undefined;
-    // Liveness ping: the worker uses it to tell THIS freshly-injected content script from a stale one
-    // left in a tab opened before the extension reloaded (that older build has no handler for this type,
-    // so it never answers and the worker routes the apply batch to a tab that does). Touches no DOM.
+    // Liveness ping: the worker tells THIS fresh content script from a stale one left by an older build (which
+    // never answers this type), a live tab from one Google switched off to another (``active``: false, a2981), and
+    // whether the tab holds an unsent text (``unsent``), its check-in report of the flag above. A detection that
+    // throws falls back to active:true/unsent:false -- work as before -- and the ping always answers.
     if (message.type === "BENTO_PING") {
-      try { sendResponse({ ok: true, source: MESSAGES_ACCOUNT }); } catch (e) { void e; }
+      var active = true;
+      try {
+        active = !Array.prototype.some.call(document.querySelectorAll(MESSAGES_NOTICE_BTN_SEL), function (button) {
+          return MESSAGES_USE_HERE_RE.test(attr(button, "aria-label") || text(button));
+        });
+      } catch (e) { void e; }
+      try { sendResponse({ ok: true, source: MESSAGES_ACCOUNT, active: active, unsent: messagesUnsentNow() }); } catch (e) { void e; }
       return true;
     }
     if (message.type !== "BENTO_APPLY_ACTIONS") return undefined;
