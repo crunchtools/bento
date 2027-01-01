@@ -1191,3 +1191,59 @@ def test_a_reaction_listed_before_his_reply_is_not_kept_as_a_text(store: Store) 
     store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: " + _REACTED.format("see you"), 0)])
     store.upsert_messages(MESSAGES_ACCOUNT, [_listed("great", 60, own=True)])
     assert _shown(store) == ["great"]
+
+
+# ---- a2950: so does one that another incoming text follows before he replies ---------------------
+
+
+@pytest.mark.parametrize("new_id", [f"L{_CID}_x", f"L{_CID}_y"])
+def test_incoming_texts_between_two_reads_all_stay(store: Store, new_id: str) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(_listed("Lee: dinner at 7?", 0), unread=True)])
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {f"L{_CID}_x"}, floor=_FLOOR, remove=True)
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(_listed("Sam: or 8?", 2 * _MIN, mid=new_id), unread=True)])
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {new_id}, floor=_FLOOR, remove=True)
+    assert _shown(store) == ["Lee: dinner at 7?", "Sam: or 8?"]
+    row = store.list_threads(inbox_only=True)[0]
+    assert (row.snippet, row.unread) == ("Sam: or 8?", True)
+    # Read in Google Messages, the chat is read here too: the kept text has no unread mark of its own.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Sam: or 8?", 3 * _MIN, mid=new_id)])
+    assert store.list_threads(inbox_only=True)[0].unread is False
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: 8 it is", 5 * _MIN, mid=new_id)])
+    assert _shown(store) == ["Lee: dinner at 7?", "Sam: or 8?", "Lee: 8 it is"]
+    # Once the chat is opened, each gives way to the real one.
+    said = [("a", "dinner at 7?", 0, "Lee Roe"), ("b", "or 8?", 2, "Sam Poe"), ("c", "8 it is", 5, "Lee Roe")]
+    store.upsert_messages(
+        MESSAGES_ACCOUNT, [_bubble(name, words, at * _MIN, sender=sender) for name, words, at, sender in said]
+    )
+    assert _shown(store) == ["dinner at 7?", "or 8?", "8 it is"]
+
+
+def test_an_incoming_line_read_again_is_not_kept_as_another_text(store: Store) -> None:
+    for at, date in ((0, "now"), (11 * _MIN, "11 min"), (59 * _MIN, "1 hr"), (-40 * _MIN, "2 hr")):
+        store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", at, date=date)])
+        assert _shown(store) == ["Lee: dinner at 7?"]
+    # A line whose words were not read takes nobody's place.
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(_listed("", 300 * _MIN), subject="Book club")])
+    assert _shown(store) == ["Lee: dinner at 7?"]
+
+
+def test_the_same_incoming_words_hours_later_are_another_text(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: ok", 0)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: ok", 300 * _MIN)])
+    assert _shown(store) == ["Lee: ok", "Lee: ok"]
+
+
+def test_a_text_deleted_in_google_messages_is_not_kept_when_the_list_goes_back(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 0)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: wrong chat", 300 * _MIN)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 0)])
+    assert _shown(store) == ["Lee: dinner at 7?"]
+
+
+def test_a_reaction_in_the_list_does_not_take_a_texts_place(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 0)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Sam: " + _REACTED.format("dinner at 7?"), 2 * _MIN)])
+    assert _shown(store)[0] == "Lee: dinner at 7?"
+    # The next text takes the reaction's line: a reaction is not kept.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Sam: yes", 4 * _MIN)])
+    assert _shown(store) == ["Lee: dinner at 7?", "Sam: yes"]

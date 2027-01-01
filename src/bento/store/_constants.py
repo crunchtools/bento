@@ -264,7 +264,7 @@ _REACTION_LINE_SHOWN_ON_BUBBLE = (
 )
 
 # The words of a Google Messages list line (``messages``) are those of a bubble (``mb``). A "_~line_" bubble is an
-# incoming text kept from the list when his reply took its line (a2946): never that reply, even in the same words.
+# incoming text kept from the list when a newer line took its place (a2946): never his reply, even in the same words.
 _LINE_REPEATS_BUBBLE = (
     "(REPLACE(mb.snippet, ' ', '') = REPLACE(messages.snippet, ' ', '')"
     " OR (messages.chip = 'Group DM' AND instr(messages.snippet, ': ') > 1"

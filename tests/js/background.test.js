@@ -1089,6 +1089,27 @@ test("mail that comes while Gmail is being read is read for afterwards, not forg
   assert.equal(asked.length, 1, "nothing came meanwhile, so nothing more is read");
 });
 
+test("new mail a Gmail tab was told of is looked for until a read shows it, three reads at most (a2938)", async () => {
+  const worker = loadSweepWorker([]);
+  const asked = [];
+  worker.requestQuickSweep = (floor) => { asked.push(floor); };
+  const shown = [[], ["a1"], ["b2"], [], [], [], []]; // what each read in turn finds
+  worker.tabsByAccount = async () => new Map([["me@example.com", 7]]);
+  worker.postInbox = async () => undefined;
+  worker.readListInTab = async (_tab, type) => (type === "BENTO_READ_INBOX" ? { ok: true, ids: shown.shift() } : { ok: false });
+  const reads = async () => {
+    for (let due = asked.length; due; due = asked.length) { asked.length = 0; await worker.syncInboxes(false); }
+    return 7 - shown.length;
+  };
+  worker.batch({ type: "BENTO_NEW_MAIL", ids: ["a1"] });
+  assert.deepEqual(asked, [20 * 1000]);
+  assert.equal(await reads(), 2, "the first read was too early, the second showed it");
+  worker.batch({ type: "BENTO_NEW_MAIL", ids: ["b2"] });
+  assert.equal(await reads(), 3, "shown at once, so read once");
+  worker.batch({ type: "BENTO_NEW_MAIL", ids: ["c3"] });
+  assert.equal(await reads(), 6, "never shown: archived meanwhile, say");
+});
+
 // A worker whose send endpoints answer from `accounts` and `sendsByAccount`, records the results
 // POSTed to /api/sends/report, and routes a Slack send to a fake Slack tab. Guards the drainSends
 // routing: an account with no sender must fail explicitly, never fall through to the Slack

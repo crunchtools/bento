@@ -1349,6 +1349,18 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
+  // Gmail's page was just told of new inbox mail: have the worker read the inbox, drawn here or not (a2938).
+  window.addEventListener("message", function (event) {
+    var news = event.data;
+    if (event.source !== window || !news || news.bento !== "gm-mail" || !Array.isArray(news.ids)) return;
+    try {
+      chrome.runtime.sendMessage({ type: "BENTO_NEW_MAIL", ids: news.ids.map(decimalToHex).filter(Boolean) },
+        function () { void chrome.runtime.lastError; });
+    } catch (err) {
+      console.warn("Bento: couldn't pass on new mail", err); // an old script after an update
+    }
+  });
+
   // The messages drawn when Bento changed mail from this tab, by id. The page never redraws such a change, so
   // until it reloads (a hidden tab, not before Scott looks at it) those rows are what Gmail had before.
   var drawnBeforeChange = null;

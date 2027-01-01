@@ -209,6 +209,10 @@ let syncingInbox = false;
 // read for new mail, which the one running may have been too early to see (a2938).
 let pendingFullSweep = false;
 let pendingQuickSweep = false;
+// New mail a Gmail tab was told of that no read has shown yet, as Gmail's search can lag behind (a2938): message id ->
+// how many more reads to look for it in.
+const awaitedMail = new Map();
+const AWAITED_READS = 3;
 
 // The lookback cutoff (epoch ms) from the server's sync_window_days, or 0 for "all mail".
 async function sweepCutoffMs() {
@@ -675,6 +679,7 @@ async function syncInboxes(full) {
       workerDiag("gmail-inbox", inboxDiag);
       if (read.ok && full) await learnLabelIds(account, tabId);
       if (read.ok) await postInbox(account, read, full);
+      if (read.ok) read.ids.forEach((id) => awaitedMail.delete(id));
       // Also read Gmail's OWN Inbox-folder listing and ADD any thread the in:inbox search omitted (its
       // index can lag the label view, a2862). Every sweep, add-only -- so it is safe without the full
       // pass; it is a no-op when no inbox folder load has been captured in this tab yet.
@@ -734,10 +739,19 @@ async function syncInboxes(full) {
     if (pendingFullSweep) {
       pendingFullSweep = false;
       syncInboxes(true);
-    } else if (quick) {
+    } else if (mailStillAwaited() || quick) {
       requestQuickSweep(NEW_MAIL_FLOOR_MS);
     }
   }
+}
+
+// Whether new mail is still to be looked for, now that one more read is over.
+function mailStillAwaited() {
+  awaitedMail.forEach((left, id) => {
+    if (left > 1) awaitedMail.set(id, left - 1);
+    else awaitedMail.delete(id);
+  });
+  return awaitedMail.size > 0;
 }
 
 // The label ids a tab reported that Bento does not hold yet, or holds wrongly: what is worth posting.
@@ -834,6 +848,13 @@ async function requestQuickSweep(floorMs) {
     syncInboxes(false);
   }, due - now) };
 }
+
+// A Gmail tab's page was told of new inbox mail.
+chrome.runtime.onMessage.addListener(function (message) {
+  if (!message || message.type !== "BENTO_NEW_MAIL" || !Array.isArray(message.ids)) return;
+  message.ids.forEach((id) => awaitedMail.set(id, AWAITED_READS));
+  requestQuickSweep(NEW_MAIL_FLOOR_MS);
+});
 
 // --- Action mirroring ------------------------------------------------------------------
 

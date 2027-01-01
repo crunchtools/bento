@@ -97,6 +97,20 @@ def _ts_seconds(value: str) -> float | None:
             return None
 
 
+def _follows_line(newer: tuple[str, str, str, str], line: sqlite3.Row) -> bool:
+    """Whether an incoming Google Messages list line (its sender, words, time and time label) is another text than the
+    stored ``line``, said after it. The same words are the same text read again, unless their times are further apart
+    than an hour and than both labels can be off. Other words that much earlier are an older text, which the list goes
+    back to when the latest one is deleted."""
+    _, words, newer_at, label = newer
+    new, stored = _ts_seconds(newer_at), _ts_seconds(str(line["ts_utc"]))
+    later = new - stored if new is not None and stored is not None else 0.0
+    unsure = max(3600, _list_time_error(label) + _list_time_error(str(line["date_raw"])))
+    if "".join(words.split()) == "".join(str(line["snippet"]).split()):
+        return later > unsure
+    return later >= -unsure
+
+
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -725,8 +739,9 @@ class MessagesMixin(_Base):
                     if files:
                         filed.add(thread_id)
                     files = files or str(existing["files"])
-                if message.source == "messages" and row_kind == "L" and from_address == "self":
-                    self._keep_replaced_text_locked(thread_id, ts_utc, received_at)
+                # An incoming line whose words weren't read stands for the one stored.
+                if message.source == "messages" and row_kind == "L" and (from_address == "self" or message.snippet):
+                    self._keep_replaced_text_locked(thread_id, (from_address, snippet, ts_utc, date_raw), received_at)
                 self._conn.execute(
                     """
                     INSERT INTO messages (
@@ -861,11 +876,13 @@ class MessagesMixin(_Base):
             self._untrash_returned_chats_locked()
         return stored, threads, new_count
 
-    def _keep_replaced_text_locked(self, thread_id: str, replied_at: str, now: str) -> None:
-        """Keep the incoming text a Google Messages list line stands for, now that Scott's own line is about to take its
-        place. The list shows only a chat's latest line, so a text not collected from the open chat yet has no other
-        copy, and replying lost it (a2946). It is stored like a bubble: read, as he has answered it, and out of the
-        inbox, where the list line stands for the chat. A reaction is no text. The caller holds the lock."""
+    def _keep_replaced_text_locked(self, thread_id: str, newer: tuple[str, str, str, str], now: str) -> None:
+        """Keep the incoming text a Google Messages list line stands for, now that the line ``newer`` (its sender,
+        words, time and the list's label for that time) is about to take its place. The list shows only a chat's latest
+        line, so a text not collected from the open chat yet has no other copy, and Scott's reply (a2946) or the next
+        incoming text (a2950) lost it. It is stored like a bubble: out of the inbox and read, as the list line holds
+        the chat's place there and its unread mark. A reaction is no text. The caller holds the lock."""
+        from_address, _, newer_at, _ = newer
         cid = thread_id.removeprefix("messages:")
         for line in self._conn.execute(
             "SELECT message_id, snippet, date_raw, ts_utc FROM messages WHERE message_id >= ? AND message_id < ?"
@@ -874,9 +891,11 @@ class MessagesMixin(_Base):
         ).fetchall():
             if _REACTION_LINE_RE.search(str(line["snippet"])) or self._line_collected_locked(line):
                 continue
-            # Its time was rounded, perhaps to that of the reply or later.
-            before_reply = datetime.fromisoformat(replied_at or now) - timedelta(milliseconds=1)
-            said_at = min(str(line["ts_utc"]) or now, before_reply.isoformat())
+            if from_address != "self" and not _follows_line(newer, line):
+                continue
+            # Its time was rounded, perhaps to that of the newer line or later.
+            before_newer = datetime.fromisoformat(newer_at or now) - timedelta(milliseconds=1)
+            said_at = min(str(line["ts_utc"]) or now, before_newer.isoformat())
             mark = hashlib.sha256(f"{said_at}\x1f{line['snippet']}".encode()).hexdigest()[:12]
             kept_id = f"messages:M{cid}_~line_{mark}"
             self._conn.execute(

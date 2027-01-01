@@ -12,7 +12,7 @@
 //
 // The content script asks over window.postMessage ({bento: "gm-req", id, kind, ...}) and gets
 // {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "labels", "mutate", "snooze",
-// "draft", "list", "inInbox", "refresh".
+// "draft", "list", "inInbox", "refresh". Unasked, it posts only {bento: "gm-mail", ids}: new inbox mail Gmail's page was told of.
 // Matches a Gmail user-label id: a caret, x, underscore, then digits. System folders and categories
 // are not user labels and carry no learnable id, so they are excluded. Top-level and exported so the
 // parse runs under node:test; the browser wiring below is skipped when there is no window.
@@ -161,6 +161,10 @@ function draftRequest(req, now) {
   // until an inbox or category fd is seen.
   var inboxFolders = {};
   var inboxLabels = Object.create(null); // see noteInboxLabels: from every answer this page has had from Gmail
+  // The inbox mail Bento has been told of from here, by id. Gmail's page hears of new mail within a second, whatever it
+  // is showing, while the list Bento scrapes may not be on screen at all (a2938).
+  var toldOf = Object.create(null);
+  var NEW_MAIL_MS = 5 * 60 * 1000; // filed longer ago than this, it isn't news
 
   function reloadIfStale() {
     if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
@@ -233,7 +237,18 @@ function draftRequest(req, now) {
         // is COUNTED (observable in the diag, not silently indistinguishable from "no inbox fd this cycle")
         // and leaves the last good capture in place. rememberNativeIds here, not in the pure capture helper.
         try {
-          noteInboxLabels(inboxLabels, parseThreads(root));
+          var threads = parseThreads(root);
+          noteInboxLabels(inboxLabels, threads);
+          var fresh = [];
+          threads.forEach(function (t) {
+            t.messages.forEach(function (m) {
+              // A message id's high bits are the millisecond Gmail filed it.
+              if (toldOf[m.id] || m.labels.indexOf("^i") < 0 || Date.now() - Number(BigInt(m.id) >> 20n) > NEW_MAIL_MS) return;
+              toldOf[m.id] = true;
+              fresh.push(m.id);
+            });
+          });
+          if (fresh.length) window.postMessage({ bento: "gm-mail", ids: fresh }, location.origin);
           var snap = inboxFolderCapture(kind, location.hash, root, Date.now());
           if (snap) {
             snap.threads = rememberNativeIds(snap.threads);

@@ -176,6 +176,22 @@ test("a drawn row is marked as inbox mail only when Gmail labels its conversatio
   assert.deepEqual(await marks(), [true, false]);
 });
 
+test("new inbox mail Gmail's page hears of is passed on once, with nothing of it drawn (a2938)", async () => {
+  const page = gmailPage({ mail: [], find: () => false });
+  const filed = (minutes) => (BigInt(Date.now() - minutes * 60000) << 20n).toString(16);
+  const answer = (hex, labels) => {
+    const message = Object.assign(new Array(56).fill(null), { 0: "msg-f:" + dec(hex), 1: [1, "a@example.com", ""], 6: 1, 9: "", 10: labels });
+    return [Object.assign(new Array(20).fill(null), { 0: "s", 1: "", 2: 1, 3: "thread-f:" + dec(hex), 4: [message] })];
+  };
+  const [fresh, sent, old] = [filed(0), filed(1), filed(60)];
+  const text = JSON.stringify([answer(fresh, ["^i", "^u"]), answer(sent, ["^f"]), answer(old, ["^i"])]);
+  page.gmailHears(text);
+  page.gmailHears(text);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(page.told.filter((m) => m.type === "BENTO_NEW_MAIL"), [{ type: "BENTO_NEW_MAIL", ids: [fresh] }]);
+  assert.equal(page.lists.length, 0, "the page itself asks Gmail nothing");
+});
+
 test("a snooze reminder is named, never handed over as mail", async () => {
   const page = gmailPage({ mail: conversation("^i"), find: () => true });
   const inbox = await page.ask({ type: "BENTO_READ_INBOX", cutoffMs: 0 });
