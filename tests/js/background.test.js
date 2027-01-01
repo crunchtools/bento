@@ -2663,3 +2663,21 @@ test("BENTO_LOOPBACK: a worker-side fetch failure relays as {error} so the poll 
   const reply = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: WAIT, method: "GET" });
   assert.match(reply.error, /Failed to fetch/);
 });
+
+test("sendSlackDraft: words unsent in ANY Slack tab stop the send, whichever tab would have done it (a2904)", async () => {
+  // As it happened: one tab had the conversation open and empty, the other held what Scott had typed.
+  const tabs = [1, 2].map((id) => ({ id, url: "https://app.slack.com/client/E0GRID01/D0ABC123" }));
+  const looks = { 1: { ...LOOK, open: true, unsent: false }, 2: { ...LOOK, open: true, unsent: true } };
+  const wants = [];
+  const answer = (m, reply, _w, id) => {
+    if (m.type === "BENTO_SLACK_LOOK") { wants.push(m.want); reply(looks[id]); } else sendOk(m, reply);
+  };
+  const { worker, log } = slackSendWorker({ tabs, answer });
+  const r = await worker.sendSlackDraft(SLACK_DM);
+  assert.deepEqual([r.ok, r.retry, !!r.maybe_sent, log.sent, log.navs], [false, false, false, [], []]);
+  assert.match(r.error, /unsent text/);
+  assert.deepEqual(wants, ["D0ABC123", "D0ABC123"]);
+  looks[2].unsent = false;
+  assert.equal((await worker.sendSlackDraft(SLACK_DM)).ok, true);
+  assert.equal(log.sent.length, 1);
+});

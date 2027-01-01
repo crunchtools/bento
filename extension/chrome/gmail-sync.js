@@ -12,7 +12,7 @@
 //
 // The content script asks over window.postMessage ({bento: "gm-req", id, kind, ...}) and gets
 // {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "labels", "mutate", "snooze",
-// "draft", "list", "refresh".
+// "draft", "list", "inInbox", "refresh".
 // Matches a Gmail user-label id: a caret, x, underscore, then digits. System folders and categories
 // are not user labels and carry no learnable id, so they are excluded. Top-level and exported so the
 // parse runs under node:test; the browser wiring below is skipped when there is no window.
@@ -69,6 +69,22 @@ function inboxFolderBucket(hash) {
   return isInboxHash(hash) ? "primary" : null;
 }
 
+// Keep what Gmail says of each message in ``threads``: whether it carries the inbox label. ``known`` is {thread id:
+// {message id: true|false}}, by message because an answer may hold only some of a conversation's. A message that came
+// with no labels at all says nothing. It is the only proof Bento takes that a drawn row is inbox mail: the address
+// changes before the list does, and the lists of folders looked at earlier stay in the page, so rows of Sent can be
+// read under "#inbox" (a2904). Pure and exported for tests.
+function noteInboxLabels(known, threads) {
+  threads.forEach(function (t) {
+    if (!t.thread) return;
+    t.messages.forEach(function (m) {
+      if (!m.labels.length) return;
+      if (!known[t.thread]) known[t.thread] = Object.create(null);
+      known[t.thread][m.id] = m.labels.indexOf("^i") >= 0;
+    });
+  });
+}
+
 // The labels Gmail's own client puts on a draft it saves. The request below names no others.
 var DRAFT_LABELS = ["^all", "^r", "^r_bt", "^io_im", "^io_imc3"];
 
@@ -119,7 +135,7 @@ function draftRequest(req, now) {
   if (typeof module !== "undefined" && module.exports) {
     module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, draftRequest: draftRequest,
       parseThreads: parseThreads, parseDrafts: parseDrafts, isInboxHash: isInboxHash,
-      inboxFolderBucket: inboxFolderBucket,
+      inboxFolderBucket: inboxFolderBucket, noteInboxLabels: noteInboxLabels,
       inboxFolderCapture: inboxFolderCapture, freshInboxFolder: freshInboxFolder,
       freshInboxFolderUnion: freshInboxFolderUnion };
   }
@@ -144,6 +160,7 @@ function draftRequest(req, now) {
   // any thread the search omits, covering the whole Inbox and not only the tab last viewed (a2876). Empty
   // until an inbox or category fd is seen.
   var inboxFolders = {};
+  var inboxLabels = Object.create(null); // see noteInboxLabels: from every answer this page has had from Gmail
 
   function reloadIfStale() {
     if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
@@ -216,6 +233,7 @@ function draftRequest(req, now) {
         // is COUNTED (observable in the diag, not silently indistinguishable from "no inbox fd this cycle")
         // and leaves the last good capture in place. rememberNativeIds here, not in the pure capture helper.
         try {
+          noteInboxLabels(inboxLabels, parseThreads(root));
           var snap = inboxFolderCapture(kind, location.hash, root, Date.now());
           if (snap) {
             snap.threads = rememberNativeIds(snap.threads);
@@ -354,13 +372,17 @@ function draftRequest(req, now) {
   // folder load (not the fd endpoint, or the page is not on the inbox) and the caller should keep its last
   // good capture. ``now`` stamps the snapshot so freshInboxFolder can expire it. The fd request is the one
   // Gmail's Inbox page itself makes, off the LABEL index -- unlike the in:inbox SEARCH, which Gmail's search
-  // index can lag, hiding a thread the Inbox still shows (a2862). Pure (no rememberNativeIds side effect, so
-  // the caller does that) and exported for tests.
+  // index can lag, hiding a thread the Inbox still shows (a2862). The address may already say inbox while this
+  // is another folder's answer, so only conversations Gmail labels as inbox are kept (a2904). Pure (no
+  // rememberNativeIds side effect, so the caller does that) and exported for tests.
   function inboxFolderCapture(kind, hash, root, now) {
     if (kind !== "fd") return null;
     var bucket = inboxFolderBucket(hash);
     if (!bucket) return null;
-    return { key: bucket, threads: parseThreads(root), whole: listIsWhole(root), at: now };
+    var threads = parseThreads(root).filter(function (t) {
+      return t.messages.some(function (m) { return m.labels.indexOf("^i") >= 0; });
+    });
+    return { key: bucket, threads: threads, whole: listIsWhole(root), at: now };
   }
 
   // The captured Inbox folder if it is still fresh enough to act on, else null. A snapshot older than
@@ -405,6 +427,7 @@ function draftRequest(req, now) {
     var threads;
     try {
       threads = rememberNativeIds(parseThreads(JSON.parse(text)));
+      noteInboxLabels(inboxLabels, threads);
     } catch (err) {
       // A body that is not the itemlist JSON we expect: surface WHY (so a changed response shape is
       // visible in the console), then leave confirmation to the HTTP status rather than guess.
@@ -485,6 +508,15 @@ function draftRequest(req, now) {
       var union = freshInboxFolderUnion(inboxFolders, Date.now(), INBOX_FOLDER_TTL_MS);
       if (!union) return Promise.resolve({ status: 0, error: "no fresh inbox folder load seen yet" });
       return Promise.resolve({ status: 200, whole: union.whole, threads: union.threads, at: union.at });
+    },
+
+    // Which of ``threads`` (decimal ids) Gmail has labelled as inbox, by what this page has heard: those with any
+    // message there. Asks Gmail nothing.
+    inInbox: function (req) {
+      return Promise.resolve({ threads: req.threads.filter(function (thread) {
+        var messages = inboxLabels[thread] || {};
+        return Object.keys(messages).some(function (id) { return messages[id]; });
+      }) });
     },
 
     // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the
@@ -594,7 +626,9 @@ function draftRequest(req, now) {
           var drafts = parseDrafts(root);
           return { status: 200, whole: whole, threads: rememberNativeIds(drafts.threads), shapes: drafts.shapes };
         }
-        return { status: 200, whole: whole, threads: rememberNativeIds(parseThreads(root)) };
+        var threads = rememberNativeIds(parseThreads(root));
+        noteInboxLabels(inboxLabels, threads);
+        return { status: 200, whole: whole, threads: threads };
       });
     },
 

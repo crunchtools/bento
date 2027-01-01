@@ -654,7 +654,8 @@ function bentoSlackMediaId(sourceMessageId, index) {
   // We send ONLY when (a) the open workspace matches the draft, (b) the draft's exact conversation or
   // thread is open, (c) its composer holds exactly the draft's text, and then (d) the composer CLEARS
   // (Slack clears it only on a real send). Any miss fails back so Bento keeps the draft -- never a post
-  // to the wrong place, never a false "sent".
+  // to the wrong place, never a false "sent". And never while Slack holds an unsent draft of Scott's there:
+  // the send would take its place and clear it, in every tab and device he has (a2904).
 
   function threadPaneEl() {
     return (
@@ -745,6 +746,13 @@ function bentoSlackMediaId(sourceMessageId, index) {
   var LEFT_BEHIND_MS = 3600000;
   var LEFT_BEHIND_AGAIN_MS = 1000; // between tries: a dialog may be keeping the focus, and must not be fought for it
   var leftBehind = new Set();
+  function leftAt(place) {
+    return Array.from(leftBehind).find(function (left) { return left.place === place; }) || null;
+  }
+  // Whether a message box holds words that aren't ones Bento left there itself (``left``, or null).
+  function holdsHisWords(box, left) {
+    return composerHasContent(box) && !(left && bentoSlackTextLanded(left.body, box.innerText, true));
+  }
   function takeOutLater(place, body) {
     var until = Date.now() + LEFT_BEHIND_MS;
     var nextTry = 0;
@@ -765,7 +773,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
       }
       drop();
     }
-    var left = { place: place, drop: drop, typedThere: function () { if (isOpen()) drop(); } };
+    var left = { place: place, body: body, drop: drop, typedThere: function () { if (isOpen()) drop(); } };
     leftBehind.add(left);
     observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
     look();
@@ -776,16 +784,25 @@ function bentoSlackMediaId(sourceMessageId, index) {
   // minute, which could let a send the worker had already reported as failed go out afterwards. The worker
   // holds the clock and calls the send off (BENTO_CANCEL_SLACK); ``deadline`` is the backstop if the
   // worker itself is gone. Once called off, nothing can press Send.
+  var UNSENT_TEXT = "that Slack conversation has unsent text in it; send or clear it in Slack first";
+  var DRAFT_SETTLE_MS = 2000; // how long a box must stay empty first: Slack draws it, and only then puts a draft in
+  var DRAFT_ANSWER_MS = 5000; // how long to wait for Slack's own list of drafts
   function runSlackSend(draft, deadline, respond) {
     var want = draft.slack_channel || "";
     var body = draft.body || "";
     var wantsThread = bentoSlackWantsThread(want);
     // Content-free per-stage flags, mirrored into the worker's slack-send diag.
-    var diag = { editorFound: 0, textVerified: 0, sendClicked: 0, composerCleared: 0 };
+    var diag = { editorFound: 0, draftsListed: 0, textVerified: 0, sendClicked: 0, composerCleared: 0 };
     var stage = "open";
     var box = null;
     var place = want; // where it was typed: a draft from before ``want`` was filled in doesn't say
     var landed = false; // whether any of the text showed in the box
+    var typed = ""; // what the box held right after Bento typed in it
+    var left = leftAt(want);
+    var watched = null; // the empty box being given time to fill in
+    var settled = false; // and it has had it
+    var asked = false;
+    var hasDraft; // what Slack says of a draft there (null: it didn't), undefined until it has
     var usesBefore = 0; // Scott's own use of the tab, up to when Bento typed
     var done = false;
     var stepping = false;
@@ -803,11 +820,10 @@ function bentoSlackMediaId(sourceMessageId, index) {
       if (stage === "pressed" && !ok) reply.maybe_sent = true;
       if (stage === "typed") {
         // Take Bento's words back out, so they aren't left for Scott to send by accident. Never anything of his: the
-        // box holds the whole text, or, if he hasn't touched the tab since, a part of it. Otherwise it has been
-        // changed or emptied, and he may have sent them.
+        // box holds the whole text, or, if he hasn't touched the tab since, just what it held once Bento had typed.
+        // Otherwise it has been changed or emptied, and he may have sent them.
         var has = composerHasContent(box);
-        var his = !bentoSlackTextLanded(body, box.innerText, has) &&
-          (uses !== usesBefore || bentoSlackTextCore(body).indexOf(bentoSlackTextCore(box.innerText)) < 0);
+        var his = !bentoSlackTextLanded(body, box.innerText, has) && (uses !== usesBefore || box.innerText !== typed);
         if (has ? his : landed) {
           reply.error = "Slack's message box changed before Bento could press Send; check Slack before retrying";
           reply.maybe_sent = true;
@@ -817,6 +833,31 @@ function bentoSlackMediaId(sourceMessageId, index) {
         }
       }
       respond(reply);
+    }
+
+    // Give the box time to fill in, and ask Slack whether it holds a draft there. Both are timed by the worker, and
+    // whatever comes after the send is over changes nothing.
+    function lookForDraft() {
+      if (watched !== box) {
+        watched = box;
+        settled = false;
+        var mine = box;
+        window.Bento.bgTick(DRAFT_SETTLE_MS).then(function () { if (watched === mine) { settled = true; step(); } });
+      }
+      if (asked) return;
+      asked = true;
+      var heard = function (answer) {
+        if (hasDraft !== undefined) return;
+        hasDraft = answer;
+        step();
+      };
+      var api = window.BentoSlackApi;
+      if (!api || !api.hasDraft) { hasDraft = null; return; }
+      api.hasDraft(conversationId(), wantsThread ? want : "").then(heard, function (err) {
+        console.warn("Bento: couldn't ask Slack for its drafts", err);
+        heard(null);
+      });
+      window.Bento.bgTick(DRAFT_ANSWER_MS).then(function () { heard(null); });
     }
 
     function advance() {
@@ -840,12 +881,15 @@ function bentoSlackMediaId(sourceMessageId, index) {
         if (!box) return;
         diag.editorFound = 1;
         if (inUse()) { finish(false, "Slack is in use", true); return; }
-        if (composerHasContent(box) && !bentoSlackTextLanded(body, box.innerText, true)) {
-          finish(false, "that Slack conversation has unsent text in it; send or clear it in Slack first");
-          return;
-        }
+        // Slack's list may still name the words Bento left there itself.
+        if (holdsHisWords(box, left) || (hasDraft && !left)) { finish(false, UNSENT_TEXT); return; }
+        lookForDraft();
+        if (!settled || hasDraft === undefined) return;
+        diag.draftsListed = hasDraft === null ? 0 : 1; // whether Slack said, or only the boxes could be judged by
         if (!replaceText(box, body)) return;
+        leftBehind.forEach(function (words) { if (words.place === want) words.drop(); });
         stage = "typed";
+        typed = box.innerText;
         place = want || conversationId();
         landed = composerHasContent(box);
         usesBefore = uses;
@@ -879,7 +923,6 @@ function bentoSlackMediaId(sourceMessageId, index) {
       cancel: function () { finish(false, bentoSlackStageError(stage)); }
     };
     activeSend = job;
-    leftBehind.forEach(function (left) { if (left.place === want) left.drop(); });
     observer.observe(document.documentElement, {
       childList: true, subtree: true, characterData: true,
       attributes: true, attributeFilter: ["aria-disabled", "disabled", "data-qa"]
@@ -1084,9 +1127,13 @@ function bentoSlackMediaId(sourceMessageId, index) {
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message) return;
     if (message.type === "BENTO_SLACK_LOOK") {
+      // For a send: the message box of where it is going (``want``: a conversation, or a thread's root), if open here.
+      var going = message.want && !bentoSlackThreadGuard(message.want, currentThreadRootTs(), conversationId())
+        ? slackComposer(bentoSlackWantsThread(message.want)) : null;
       sendResponse({ open: conversationId() === message.cid, unread: sidebarUnread(message.cid),
         sized: window.innerWidth > 0 && window.innerHeight > 0, url_key: bentoSlackUrlKey(location.href),
         reading: !!window.BentoSlackApi && window.BentoSlackApi.reading(), busy: !!activeSend || inUse(),
+        unsent: !!going && holdsHisWords(going, leftAt(message.want)),
         // Signed in (S8) = the API saw at least one workspace token; null (unknown) until the API is up.
         signedIn: window.BentoSlackApi && window.BentoSlackApi.allTeams
           ? window.BentoSlackApi.allTeams().some(function (t) { return !!t.token; }) : null });

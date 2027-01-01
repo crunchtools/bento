@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts, isInboxHash, inboxFolderBucket, inboxFolderCapture, freshInboxFolder, freshInboxFolderUnion } = require("../../extension/chrome/gmail-sync.js");
+const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts, isInboxHash, inboxFolderBucket, inboxFolderCapture, freshInboxFolder, freshInboxFolderUnion, noteInboxLabels } = require("../../extension/chrome/gmail-sync.js");
 
 test("scanLabelCatalog: reads every catalog row, nested paths and empty labels included", () => {
   const row = (id, name, count) => [id, name, null, null, null, null, count, null];
@@ -122,6 +122,25 @@ test("inboxFolderCapture: keeps an inbox fd load, ignores other folders and endp
   assert.equal(inboxFolderCapture("fd", "#sent", root, 1000), null);
   assert.equal(inboxFolderCapture("fd", "#label/Orders", root, 1000), null);
   assert.equal(inboxFolderCapture("bv", "#inbox", root, 1000), null);
+});
+
+test("inboxFolderCapture: another folder's answer under an inbox address gives no inbox mail (a2904)", () => {
+  // The address turns to #inbox before Sent's answer is in: only what Gmail labels as inbox counts.
+  const root = [thread("thread-f:77", "4d", [message("msg-f:77", "4d", ["^f"])]),
+    thread("thread-f:88", "58", [message("msg-f:88", "58", ["^f"]), message("msg-f:89", "59", ["^i"])])];
+  assert.deepEqual(inboxFolderCapture("fd", "#inbox", root, 1000).threads.map((t) => t.thread), ["88"]);
+});
+
+test("noteInboxLabels: keeps Gmail's latest word on each message, and an answer without one changes nothing (a2904)", () => {
+  const known = {};
+  const hear = (...messages) => {
+    noteInboxLabels(known, parseThreads([thread("thread-f:77", "4d", messages)]));
+    return { ...known["77"] };
+  };
+  assert.deepEqual(hear(message("msg-f:77", "4d", ["^f"]), message("msg-f:78", "4e", ["^i"])), { 77: false, 78: true });
+  assert.deepEqual(hear(message("msg-f:79", "4f", ["^f"])), { 77: false, 78: true, 79: false }); // only his new reply
+  assert.deepEqual(hear(message("msg-f:78", "4e", [])), { 77: false, 78: true, 79: false });
+  assert.deepEqual(hear(message("msg-f:78", "4e", ["^all"])), { 77: false, 78: false, 79: false }); // archived
 });
 
 test("freshInboxFolder: a snapshot is used while fresh and dropped once stale", () => {

@@ -574,3 +574,30 @@ test("the wrapper still refuses a write that is not close/open", async () => {
   );
   assert.ok(!slack.calls.includes("chat.postMessage"));
 });
+
+test("hasDraft: finds Scott's unsent draft by its conversation, or by its thread (a2904)", async () => {
+  const drafts = [
+    { destinations: [{ channel_id: "D0GONE01" }], is_deleted: true },
+    { destinations: [{ channel_id: "D0SENT01" }], is_sent: true },
+    { destinations: [{ channel_id: "D0ABC123" }] },
+    { destinations: [{ channel_id: "C0CHAN99", thread_ts: "1735241234.001200" }] },
+  ];
+  const { api } = loadApi({ "drafts.list": () => ({ drafts }) });
+  const asked = [["D0ABC123", ""], ["C0CHAN99", "1735241234.001200"], ["C0CHAN99", ""], ["D0GONE01", ""], ["D0SENT01", ""]];
+  const found = [];
+  for (const [cid, root] of asked) found.push(await api.hasDraft(cid, root));
+  assert.deepEqual(found, [true, true, false, false, false]);
+});
+
+test("hasDraft: an answer it can't be sure of is never taken for no draft (a2904)", async () => {
+  const other = { destinations: [{ channel_id: "D0OTHER1" }] };
+  for (const answer of [
+    () => { throw new Error("unknown_method"); },
+    () => ({}),
+    () => ({ drafts: [other], has_more: true }),
+    () => ({ drafts: [{}] }),
+    () => ({ drafts: [{ destinations: [{ user_ids: ["U0ALEX"] }] }] }),
+  ]) assert.equal(await loadApi({ "drafts.list": answer }).api.hasDraft("D0ABC123", ""), null);
+  const found = { drafts: [{}, { destinations: [{ channel_id: "D0ABC123" }] }], has_more: true };
+  assert.equal(await loadApi({ "drafts.list": () => found }).api.hasDraft("D0ABC123", ""), true);
+});

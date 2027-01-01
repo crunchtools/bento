@@ -4032,6 +4032,7 @@ def test_inbox_view_ingest_restores_a_thread_the_search_index_hid(app: BentoApp)
         "subject": "Your order has shipped",
         "source_thread_id": "T1",
         "source_message_id": "M1",
+        "gmail_inbox": True,
     }
     body = json.dumps({"account": "you@example.com", "view": "#inbox", "messages": [msg]}).encode()
     assert app.handle("POST", "/api/ingest", None, body).status == 200
@@ -4049,6 +4050,14 @@ def test_inbox_view_ingest_restores_a_thread_the_search_index_hid(app: BentoApp)
     )
     store._conn.commit()
     assert store._conn.execute("SELECT in_inbox FROM messages WHERE message_id = 'gmail:M1'").fetchone()[0] == 0
+
+    # A row read under #inbox that Gmail doesn't label as inbox proves nothing: Gmail's address changes before its
+    # list does, so these were rows of Sent, and they brought archived mail back (a2904).
+    unmarked = {**msg, "gmail_inbox": False}
+    for messages in ([unmarked], [unmarked, {**msg, "source_thread_id": "T2", "source_message_id": "M2"}]):
+        stale = json.dumps({"account": "you@example.com", "view": "#inbox", "messages": messages}).encode()
+        assert app.handle("POST", "/api/ingest", None, stale).status == 200
+        assert _msg_in_inbox(app, "gmail:M1") == 0
 
     # Gmail's Inbox VIEW still renders the thread: scraping and ingesting that view restores membership.
     assert app.handle("POST", "/api/ingest", None, body).status == 200

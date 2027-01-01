@@ -94,7 +94,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
     location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", pathname: "/mail/u/0/", hash: "#inbox" },
     addEventListener: (type, fn) => { if (type === "message") heard.push(fn); },
     removeEventListener: (_type, fn) => { const at = heard.indexOf(fn); if (at >= 0) heard.splice(at, 1); },
-    chrome: { runtime: { lastError: null, sendMessage: (message) => page.told.push(plain(message)), onMessage: { addListener: (fn) => page.listeners.push(fn) } } },
+    chrome: { runtime: { lastError: null, sendMessage: (message, reply) => { page.told.push(plain(message)); if (message.type === "BENTO_GET_IK") reply({}); }, onMessage: { addListener: (fn) => page.listeners.push(fn) } } },
   });
   context.window = context;
   context.postMessage = (data) => {
@@ -124,7 +124,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   context.Bento = {
     MAX_ROWS: 200, attr: (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "", text: (el) => (el && el.words) || "",
     q: (root, selector) => (selector === ".y6 span.bog" && root.subject ? { words: root.subject } : null),
-    start(_source, scrape) { page.scrape = () => plain(scrape().messages); },
+    start(_source, scrape, enrich) { page.scrape = () => plain(scrape().messages); page.enrich = async (rows) => { await enrich(rows); return rows; }; },
   };
   ["gmail-sync.js", "content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
   // Gmail's own first request, whose session headers Bento's requests reuse.
@@ -162,6 +162,18 @@ test("an inbox read is whole only when Gmail says there is no more, and never as
     assert.equal((await page.ask({ type: "BENTO_READ_DRAFTS", cutoffMs: 0 })).complete, complete);
     assert.ok(page.lists.every((l) => l.count < 250)); // at 250 Gmail says "no more" even when there is
   }
+});
+
+test("a drawn row is marked as inbox mail only when Gmail labels its conversation so, whatever the address says (a2904)", async () => {
+  // Sent's rows still on the page under #inbox, as on the night two archived conversations came back.
+  const kept = { thread: "1a2c700000000001", hex: "1a2c700000000011", labels: ["^i"], ts: 50 };
+  const archived = { thread: "1a2c700000000002", hex: "1a2c700000000012", labels: ["^f"], ts: 60 };
+  const page = gmailPage({ mail: [kept, archived], find: () => true });
+  page.rows = [kept, archived].map((m) => ({ hex: m.hex, thread: m.thread, subject: "s" }));
+  const marks = async () => (await page.enrich(page.scrape())).map((r) => r.gmail_inbox === true);
+  assert.deepEqual(await marks(), [false, false]); // Gmail has said nothing yet
+  await page.ask({ type: "BENTO_READ_SENT", cutoffMs: 0 });
+  assert.deepEqual(await marks(), [true, false]);
 });
 
 test("a snooze reminder is named, never handed over as mail", async () => {

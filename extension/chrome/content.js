@@ -724,6 +724,16 @@ var BENTO_ACTION_LABELS = {
       });
   }
 
+  // Mark the rows whose conversation Gmail itself labels as inbox (``gmail_inbox``). Only those may bring one back
+  // into Bento's inbox: the page's address is no proof of which folder a drawn row belongs to (a2904).
+  function markInbox(messages) {
+    var threadOf = function (m) { return hexToDecimal(m.source_thread_id) || m._omDecimal || ""; };
+    return gm("inInbox", { threads: messages.map(threadOf).filter(Boolean) }, SESSION_PROBE_MS).then(function (resp) {
+      var inbox = resp.threads || [];
+      messages.forEach(function (m) { if (inbox.indexOf(threadOf(m)) >= 0) m.gmail_inbox = true; });
+    }, function (err) { console.warn("Bento: couldn't ask which rows are inbox mail", err); });
+  }
+
   // common.js calls this after de-dup with ONLY the rows about to be sent, so we
   // fetch full source for new/changed messages only. Fills msg.eml in place and
   // ALWAYS resolves (never rejects) so sending proceeds regardless. It also emits
@@ -731,7 +741,7 @@ var BENTO_ACTION_LABELS = {
   // resolved once per page load via the MAIN-world injection before any URL is
   // built.
   function enrichGmail(messages) {
-    return resolveIk().then(function (ik) {
+    return markInbox(messages).then(resolveIk).then(function (ik) {
       var stats = {
         ik_found: !!ik,
         fetched_ok: 0,

@@ -284,16 +284,20 @@ class SyncMixin(_Base):
         # not be swept into Sent here; the Drafts label is owned by the drafts-truth pass instead.
         if stored and default_source == "gmail" and payload.get("drafts") is not True:
             self._store.label_own_mail_sent(account)
-        # Ingest NEVER sets inbox membership from a view and NEVER reconciles: the URL hash leads the
-        # rendered list, so any view-based inference is unsafe. Membership (in and out) is owned only
-        # by set_inbox_truth(), fed by the confirmed #search/in:inbox page-through (/api/inbox-truth).
-        # ONE exception, add-only: Gmail's search index can lag its own Inbox label VIEW, so the in:inbox
-        # SEARCH that feeds set_inbox_truth sometimes omits a thread Gmail's Inbox still shows -- stranding a
-        # thread Bento archived but Gmail never did (a2862). A confirmed #inbox / #category render is Gmail's
-        # own word they are in the inbox, so restore any such thread Bento stranded, matched by the stable
-        # message ids too so a re-keyed thread is still reached (a2876; see _restore_inbox_from_view).
-        view_mids = {derive_message_id(account, m) for m in messages if m.source == "gmail"}
-        self._restore_inbox_from_view(account, default_source, view, threads, view_mids)
+        # Ingest NEVER sets inbox membership from a view and NEVER reconciles: the URL hash leads the rendered list.
+        # Membership is owned by set_inbox_truth(), fed by the confirmed in:inbox read (/api/inbox-truth). ONE
+        # exception, add-only: Gmail's search index can lag its own Inbox, stranding a thread Bento archived but
+        # Gmail never did (a2862). Only a row whose conversation Gmail itself labels as inbox may restore one: rows
+        # left over from Sent were read under #inbox, and brought archived mail back (a2904). Matched by message id
+        # too, so a re-keyed thread is still reached (a2876; see _restore_inbox_from_view).
+        vouched = [
+            msg
+            for raw, msg in zip(raw_messages, messages, strict=True)
+            if msg.source == "gmail" and raw.get("gmail_inbox") is True
+        ]
+        view_threads = {f"gmail:{m.source_thread_id}" for m in vouched if m.source_thread_id}
+        view_mids = {derive_message_id(account, m) for m in vouched}
+        self._restore_inbox_from_view(account, default_source, view, view_threads, view_mids)
         if stored:
             self._sync.note_ingest()
         # A read of this account's source finished (even storing nothing): record it for source health,

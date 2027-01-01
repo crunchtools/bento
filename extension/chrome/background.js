@@ -1603,8 +1603,9 @@ async function openSlackTabs(account) {
 // would do. A tab without scripts (open since before the extension was updated) gets them put in first.
 // In a page that has no size (one that has never been shown) Slack draws no thread, and its emoji picker has been
 // seen not to open. Such a tab comes after its equals, and when the job ``needsSize`` after every tab that has one.
-async function rankSlackTabs(account, cid, needsSize) {
-  const message = { type: "BENTO_SLACK_LOOK", cid: cid };
+// ``want``, for a send: where it goes (a conversation, or a thread's root), to hear of unsent words there.
+async function rankSlackTabs(account, cid, needsSize, want) {
+  const message = { type: "BENTO_SLACK_LOOK", cid: cid, want: want || "" };
   const looked = await Promise.all((await openSlackTabs(account)).map(async (tab) => {
     let answer = await messageTab(tab.id, message, PING_TIMEOUT_MS);
     if (answer.absent && (await injectSlackScripts(tab.id))) answer = await messageTab(tab.id, message, PING_TIMEOUT_MS);
@@ -1706,7 +1707,8 @@ async function sendOnSlackTab(draft, visit) {
   // thread id or any message text): where a send stalls shows up in /api/diag without leaking anything.
   const diag = {
     draft: draft.id, tabFound: 0, teamFound: 0, deepLink: slackDeepLinkShape(draft),
-    navIssued: 0, urlAfterNavOk: 0, editorFound: 0, textVerified: 0, sendClicked: 0, composerCleared: 0,
+    navIssued: 0, urlAfterNavOk: 0, editorFound: 0, draftsListed: 0, textVerified: 0,
+    sendClicked: 0, composerCleared: 0,
   };
   const finish = (r) => {
     workerDiag("slack-send", Object.assign(diag, r.diag));
@@ -1721,9 +1723,14 @@ async function sendOnSlackTab(draft, visit) {
   // Slack drops the thread from the address once it has opened it, so the URL can't say whether a thread
   // is open: a thread reply always navigates, a conversation only when it isn't the one already open.
   const isThread = /^\d+\.\d+$/.test(draft.slack_channel || "");
-  const ranked = await rankSlackTabs(draft.account, conv, isThread);
+  const ranked = await rankSlackTabs(draft.account, conv, isThread, draft.slack_channel || conv);
   Object.assign(diag, slackTabCounts(ranked));
   if (!ranked.length) return finish({ ok: false, error: "no open Slack tab" });
+  // Slack keeps one draft per conversation for all its tabs, but a tab doesn't always show what was typed in another.
+  // Sending from any of them clears it, so words in one stop the send in all (a2904).
+  if (ranked.some(({ look }) => look && look.unsent)) {
+    return finish({ ok: false, error: "that Slack conversation has unsent text in it; send or clear it in Slack first" });
+  }
   const { tab, look } = ranked[0];
   diag.tabFound = 1;
   if (isThread && look && !look.sized) {

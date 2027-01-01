@@ -39,7 +39,8 @@
     "emoji.list": 1,
     "team.info": 1,
     "auth.test": 1,
-    "usergroups.list": 1
+    "usergroups.list": 1,
+    "drafts.list": 1
   };
   // The ONLY writes permitted: close/open a DM or group DM in the sidebar, mirroring a Bento archive. No
   // message is sent or changed. Kept apart from ALLOWED so the read-only guarantee above is still exact, and
@@ -509,6 +510,39 @@
       return { ok: true, type: type };
     }
     return { ok: false, reason: reached ? "unsettled" : "not-found" };
+  }
+
+  // Whether Slack holds an unsent draft of Scott's for conversation ``cid``, or for its thread ``root``. Slack keeps
+  // one draft per conversation for all his tabs and devices, and sending from any of them clears it, so the box in
+  // one tab can't settle it. true, false, or null when Slack's answer doesn't: it is not a documented call, so a
+  // refusal, a cut-off list or a draft without a readable destination all count as not knowing (a2904). Only the
+  // destination is read, never the words.
+  async function hasDraft(cid, root) {
+    var teams = allTeams().filter(function (t) { return !!t.token; });
+    var known = teams.length > 0;
+    for (var i = 0; i < teams.length; i++) {
+      var answer;
+      try {
+        answer = await call("drafts.list", teams[i].token, { limit: 100 });
+      } catch (err) {
+        console.warn("Bento: Slack didn't list its drafts", err);
+        known = false;
+        continue;
+      }
+      if (!Array.isArray(answer.drafts) || answer.has_more) known = false;
+      var drafts = Array.isArray(answer.drafts) ? answer.drafts : [];
+      for (var j = 0; j < drafts.length; j++) {
+        var draft = drafts[j] || {};
+        if (draft.is_deleted || draft.is_sent) continue;
+        if (!Array.isArray(draft.destinations)) { known = false; continue; }
+        for (var k = 0; k < draft.destinations.length; k++) {
+          var to = draft.destinations[k] || {};
+          if (!to.channel_id) known = false;
+          else if (to.channel_id === cid && String(to.thread_ts || "") === (root || "")) return true;
+        }
+      }
+    }
+    return known ? false : null;
   }
 
   // The Slack API carries reactions on a message as [{name, count, users}]. Map to Bento's
@@ -1382,6 +1416,7 @@
     known: function (cid) { return _known[cid] || null; },
     settleType: settleType,
     setConversationOpen: setConversationOpen,
+    hasDraft: hasDraft,
     // Resolve "<@U…>"/"<@U…|handle>" id-mentions in arbitrary text to "@DisplayName". Returns a
     // Promise<string>; never rejects (unresolved ids fall back to "@<id>").
     resolveMentionsInText: function (text) { return resolveMentions(text, sharedNameOf()); }

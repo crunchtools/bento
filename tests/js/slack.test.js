@@ -253,6 +253,8 @@ function slackPage(opts) {
       text: (el) => (el ? el.textContent.trim() : ""),
       start: (_source, scrape, enrich) => { started = scrape; enriched = enrich; },
       syncNow: () => { page.synced += 1; },
+      // The worker's clock. A wait is over at once, within the same step, unless ``waits`` is given to hold it in.
+      bgTick: (ms) => ({ then: (fn) => { if (o.waits) o.waits.push({ ms, fn }); else fn(); } }),
       // Photo-capture stand-ins (S14): the real fetch/capture is covered by common.test.js and the Messenger
       // page test; here enrichPhotos records the opts the content script passed and fills row.photos from the
       // refs, so a test can assert WHICH images the scrape chose to capture.
@@ -373,6 +375,140 @@ test("send: text Scott left in that conversation is never overwritten or sent", 
   assert.match(got.reply.error, /unsent text/);
   assert.equal(page.main.editor.ownText, "half a thought");
   assert.deepEqual(page.sent, []);
+});
+
+test("send: an unsent draft that looks like Bento's message is still Scott's, and is never taken over (a2904)", () => {
+  for (const [his, body] of [["/close", "close"], ["hello there", "hello there"], ["Hello, there!", "hello there"]]) {
+    const page = slackPage({ conv: DM });
+    page.main.editor.ownText = his;
+    const got = page.send({ slack_channel: DM, body });
+    page.mutate(() => {});
+    assert.match(got.reply.error, /unsent text/);
+    assert.deepEqual([page.main.editor.ownText, page.sent], [his, []]);
+  }
+});
+
+test("send: a draft Slack puts in the box a moment after drawing it stops the send (a2904)", () => {
+  const waits = [];
+  const page = slackPage({ conv: DM, waits });
+  const got = page.send({ slack_channel: DM });
+  assert.deepEqual([got.reply, page.main.editor.ownText], [null, ""]); // empty so far, so it is given time
+  page.mutate(() => { page.main.editor.ownText = "/close"; });
+  waits.forEach((w) => w.fn());
+  assert.match(got.reply.error, /unsent text/);
+  assert.deepEqual([page.main.editor.ownText, page.sent, page.observers.size], ["/close", [], 0]);
+});
+
+test("send: a message box Slack draws anew gets its own time to fill in (a2904)", () => {
+  const waits = [];
+  const page = slackPage({ conv: DM, waits });
+  page.send({ slack_channel: DM });
+  const box = page.moveTo(DM, "");
+  waits.shift().fn(); // the first box's time is up, but it is gone
+  assert.equal(box.editor.ownText, "");
+  waits.shift().fn();
+  page.mutate(() => {});
+  assert.deepEqual(page.sent.map((s) => s.text), ["hello there"]);
+});
+
+// Slack's own word on its drafts, given when the test says so.
+const listing = () => {
+  const api = { asked: [], reading: () => false, hasDraft: (...where) => {
+    api.asked.push(where);
+    return new Promise((resolve, reject) => { api.say = resolve; api.fail = reject; });
+  } };
+  return api;
+};
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+test("send: a draft only Slack knows of, typed in another tab, stops the send (a2904)", async () => {
+  const api = listing();
+  const page = slackPage({ conv: DM, api, waits: [] });
+  const got = page.send({ slack_channel: DM });
+  api.say(true);
+  await turn();
+  assert.match(got.reply.error, /unsent text/);
+  assert.deepEqual([page.main.editor.ownText, page.sent], ["", []]);
+});
+
+test("send: goes ahead once Slack says there is no draft, or can't say and the box stayed empty (a2904)", async () => {
+  for (const [settle, listed] of [[(api) => api.say(false), 1], [(api) => api.say(null), 0], [(api) => api.fail(new Error("no")), 0]]) {
+    const api = listing();
+    const waits = [];
+    const page = slackPage({ conv: DM, api, waits });
+    const got = page.send({ slack_channel: DM });
+    settle(api);
+    await turn();
+    assert.deepEqual(page.sent, []); // the box hasn't had its time yet
+    waits.find((w) => w.ms === 2000).fn();
+    page.mutate(() => {});
+    assert.equal(page.sent.length, 1);
+    assert.deepEqual([got.reply.ok, got.reply.diag.draftsListed], [true, listed]);
+    assert.deepEqual(api.asked, [[DM, ""]]);
+  }
+});
+
+test("send: a Slack that never lists its drafts holds a send up only so long (a2904)", () => {
+  const waits = [];
+  const api = listing();
+  const page = slackPage({ threadRoot: ROOT, api, waits });
+  page.send({ slack_channel: ROOT });
+  waits.find((w) => w.ms === 2000).fn();
+  assert.deepEqual(page.sent, []);
+  waits.find((w) => w.ms === 5000).fn();
+  page.mutate(() => {});
+  assert.deepEqual(page.sent, [{ composer: "thread", text: "hello there" }]);
+  assert.deepEqual(api.asked, [[CHAN, ROOT]]);
+});
+
+test("send: called off while it is still looking for a draft, it types nothing later (a2904)", async () => {
+  const waits = [];
+  const api = listing();
+  const page = slackPage({ conv: DM, api, waits });
+  const got = page.send({ slack_channel: DM });
+  page.cancel();
+  api.say(false);
+  await turn();
+  waits.forEach((w) => w.fn());
+  assert.match(got.reply.error, /nothing was sent/);
+  assert.deepEqual([page.main.editor.ownText, page.sent], ["", []]);
+});
+
+test("send: Bento's own words, left in the box or on Slack's list, don't stop it trying again (a2904)", async () => {
+  const api = listing();
+  const page = slackPage({ conv: DM, enableButtons: false, api });
+  page.send({ slack_channel: DM });
+  page.moveTo("D0OTHER99", "");
+  page.cancel(); // its words stay behind in the DM
+  page.send({ slack_channel: DM });
+  const back = page.moveTo(DM, "hello there");
+  api.say(true); // the draft Slack names is those words
+  await turn();
+  assert.equal(back.editor.ownText, "hello there");
+  back.button.attrs["aria-disabled"] = "false";
+  page.mutate(() => {});
+  assert.equal(page.sent.length, 1);
+});
+
+test("send: a draft that replaced Bento's words is left alone, even one made of the same letters (a2904)", () => {
+  for (const his of ["/close", "..."]) {
+    const page = slackPage({ conv: DM, enableButtons: false });
+    const got = page.send({ slack_channel: DM, body: "please close the ticket" });
+    page.mutate(() => { page.main.editor.ownText = his; });
+    page.cancel();
+    assert.equal(page.main.editor.ownText, his);
+    assert.equal(got.reply.maybe_sent, true);
+  }
+});
+
+test("look: says whether this tab shows unsent words where a send is going, and only there (a2904)", () => {
+  const unsent = (page, want) => page.tell({ type: "BENTO_SLACK_LOOK", cid: DM, want }).unsent;
+  const page = slackPage({ conv: DM, threadRoot: ROOT });
+  assert.equal(unsent(page, DM), false);
+  page.main.editor.ownText = "/close";
+  assert.deepEqual([DM, ROOT, "D0OTHER99", ""].map((want) => unsent(page, want)), [true, false, false, false]);
+  page.pane.editor.ownText = "half a reply";
+  assert.equal(unsent(page, ROOT), true);
 });
 
 test("send: text that only partly landed is not sent", () => {
@@ -802,7 +938,7 @@ test("look: reports the row's state, and busy only while Scott himself is using 
   // url_key is "" here because the harness tab has no workspace URL; bentoSlackUrlKey's reduction is
   // covered by its own unit test above.
   // signedIn is null here: no BentoSlackApi in this page, so the token proxy can't tell (a2850 S8).
-  assert.deepEqual(look(page), { open: false, unread: true, sized: true, url_key: "", reading: false, busy: false, signedIn: null });
+  assert.deepEqual(look(page), { open: false, unread: true, sized: true, url_key: "", reading: false, busy: false, unsent: false, signedIn: null });
   assert.equal(look(page, "D0OTHER99").unread, null);
   page.use({ isTrusted: false }); // Bento's own typing is not use
   assert.equal(look(page).busy, false);
