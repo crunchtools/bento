@@ -317,11 +317,11 @@ every run that uses it. Nothing else is excused.
 | Platform | Case | Exception | Approved |
 |---|---|---|---|
 | Gmail | B7 | Gmail can't change a sent reaction. Per Google's help, a reaction can only be taken back through the Undo toast within the Undo Send window (5–30 s). B7's "change" passes when it's done within Bento's undo window, before the reaction is sent. | Scott, 2026-12-31 |
+| Gmail | B7 | Gmail greys reactions on group messages, so Bento greys React there with the reason. B7 runs on a one-to-one message. | Scott, 2027-01-01 |
+| Slack | B3 | Archiving a Slack channel changes Bento only; Slack has no per-user archive for a channel. Passes when Bento archives and unarchives it. | Scott, 2027-01-01 |
+| Slack, Google Messages, Messenger, LinkedIn | B4 | Those platforms have no labels, so a label lives in Bento only. Passes when Bento adds and removes it and it survives a reload. | Scott, 2027-01-01 |
+| Google Messages, Messenger, LinkedIn | E3 | The platform doesn't show who reacted, so E3 is n/a there. | Scott, 2027-01-01 |
 
-Pending Scott's decision, so **not excused** until approved (a run records these
-as fails): Gmail greying reactions on group messages; Slack channel archive staying
-Bento-only; Bento-only labels on Slack, Google Messages, Messenger and LinkedIn;
-E3 n/a on Google Messages, Messenger and LinkedIn.
 
 ## Changing the bar
 
