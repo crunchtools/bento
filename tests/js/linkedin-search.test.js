@@ -109,6 +109,7 @@ function linkedinPage({ hits = [], hasSearchBox = true, deaf = false } = {}) {
     MAX_ROWS: 200,
     start() {},
     syncNow() {},
+    searchMode: () => undefined,
     bgTick: (ms) => { page.now += ms; return new Promise((res) => setImmediate(res)); }, // the clock is the test's
   };
   vm.runInContext(read("linkedin-content.js"), context, { filename: "linkedin-content.js" });

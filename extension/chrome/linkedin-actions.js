@@ -880,6 +880,7 @@ function bentoLiFailures(tried, now) {
     var before = oldestDrawn(cid);
     list.scrollTop = -list.scrollHeight; // drawn from the bottom up: 0 is the newest message
     list.dispatchEvent(new Event("scroll")); // a hidden tab is sent none of its own
+    Bento.markSeen(".msg-s-message-list__top-of-list"); // nor is it told this came into view, which is what loads more (a2968)
     return until(5 * 1000, function () { return showing(cid) && oldestDrawn(cid) < before; });
   }
 
@@ -1085,16 +1086,19 @@ function bentoLiFailures(tried, now) {
       return wanted || inHand || lastTouch > startedAt || !Bento.alive() || Date.now() - startedAt > RESULTS_MS
         || page.composers().some(Bento.text);
     };
-    // Go up to the start. It is the start once the first message is as old as the conversation, or nothing older comes.
-    function goUp(conv, pages, empty) {
+    // Go up to the start, a page at a time; ``got`` is how many messages the last one held. It is the start once the first
+    // message is as old as the conversation, or nothing older comes after a page that wasn't full. After a full one
+    // LinkedIn has more that it didn't give, so the conversation isn't read whole.
+    function goUp(conv, pages, got, empty) {
       if (!showing(conv.id) || !allKnown(conv.id)) return false;
       if (conv.began !== null && oldestDrawn(conv.id) <= conv.began + BEGAN_SLACK_S) return true;
-      if (empty > (bubblesOf(conv.id).length < FIRST_PAGE ? 0 : 1)) return navigator.onLine;
+      if (empty > (got < FIRST_PAGE ? 0 : 1)) return got < FIRST_PAGE && navigator.onLine;
       if (pages >= RESULT_PAGES || stop()) return false;
+      var drawnBefore = bubblesOf(conv.id).length;
       return loadOlder(conv.id).then(function (came) {
-        if (!came) return goUp(conv, pages, empty + 1);
+        if (!came) return goUp(conv, pages, got, empty + 1);
         return until(HEARD_MS, function () { return !showing(conv.id) || allKnown(conv.id); })
-          .then(function () { return goUp(conv, pages + 1, 0); });
+          .then(function () { return goUp(conv, pages + 1, bubblesOf(conv.id).length - drawnBefore, 0); });
       });
     }
     function next() {
@@ -1132,7 +1136,7 @@ function bentoLiFailures(tried, now) {
       }).then(function (conv) {
         if (!conv) return undefined;
         opened[conv.id] = true;
-        return Promise.resolve(goUp(conv, 0, 0)).then(function (all) { if (all) whole[conv.id] = true; });
+        return Promise.resolve(goUp(conv, 0, bubblesOf(conv.id).length, 0)).then(function (all) { if (all) whole[conv.id] = true; });
       }).then(next);
     }
     return Promise.resolve().then(next).catch(function (err) {

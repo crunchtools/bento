@@ -278,7 +278,7 @@ async function openPage(quirks = {}) {
     const drawn = page.pane || cid; // the pane can still show the conversation before
     const inside = [];
     if (drawn && threads[drawn] && quirks.spinmail) inside.push(el("div.msg-spinmail-thread-presenter", {}, [])); // an InMail: no message list, no urns
-    else if (drawn && threads[drawn]) inside.push(Object.assign(el("div.msg-s-message-list", {}, drawnOf(drawn).map(bubble)), { scrollHeight: 900, scrollTop: 0, on: { scroll: () => scrolled(drawn, inside.find((e) => "scrollTop" in e).scrollTop) } }));
+    else if (drawn && threads[drawn]) inside.push(Object.assign(el("div.msg-s-message-list", {}, drawnOf(drawn).map(bubble).concat(page.top || [])), { scrollHeight: 900, scrollTop: 0, on: { scroll: () => scrolled(drawn, inside.find((e) => "scrollTop" in e).scrollTop) } }));
     // LinkedIn fills the menu only when its fade-in's transition starts; a tab that isn't drawing (hidden, or with
     // quirks.menuNeedsNudge: visible but unfocused) never starts it on its own and leaves the open menu empty.
     const fill = (e) => { if (e.propertyName === "visibility" && e.bubbles && page.menuOpen) page.menuFilled = true; };
@@ -331,6 +331,9 @@ async function openPage(quirks = {}) {
       return;
     }
     page.pane = "";
+    page.top = el("div.msg-s-message-list__top-of-list");
+    page.top.getBoundingClientRect = () => ({});
+    new window.IntersectionObserver((entries) => { if (entries[0].isIntersecting) loadOlder(cid); }).observe(page.top);
     const held = page.long[cid];
     if (held && held.cached && held.heard) return; // drawn again from what the page kept, with no new request
     if (held) held.drawn = PAGE;
@@ -341,10 +344,14 @@ async function openPage(quirks = {}) {
   function drawnOf(cid) {
     return page.long[cid] ? threads[cid].slice(-page.long[cid].drawn) : threads[cid];
   }
+  // Live: it loads them when the top of the list comes into view, which Chrome never tells a hidden tab (a2968).
   function scrolled(cid, top) {
     page.scrolled?.(top);
+    if (top === -900 && !page.hidden) loadOlder(cid);
+  }
+  function loadOlder(cid) {
     const held = page.long[cid];
-    if (!held || top !== -900 || held.drawn >= threads[cid].length || held.stuck) return;
+    if (!held || held.drawn >= threads[cid].length || held.stuck) return;
     later(300, () => {
       const older = threads[cid].slice(0, -held.drawn).slice(-PAGE);
       held.drawn += PAGE;
@@ -368,9 +375,9 @@ async function openPage(quirks = {}) {
     }
   };
   class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
-  Object.assign(window, { XMLHttpRequest, document, navigator: { get onLine() { return page.online; } },
+  Object.assign(window, { XMLHttpRequest, document, IntersectionObserver: class { observe() {} }, WeakRef, performance: { now: () => page.now }, navigator: { get onLine() { return page.online; } },
     addEventListener: (type, fn) => window.listeners.push(fn),
-    postMessage: (data) => window.listeners.forEach((fn) => fn({ source: page.self, data: JSON.parse(JSON.stringify(data)) })),
+    postMessage: (data) => { page.posts?.push(data); window.listeners.forEach((fn) => fn({ source: page.self, data: JSON.parse(JSON.stringify(data)) })); },
     getSelection: () => ({ selectAllChildren: () => undefined, collapseToEnd: () => undefined }) });
   const chrome = {
     runtime: { id: "x", lastError: undefined, getManifest: () => ({ version: "1" }),
@@ -400,7 +407,8 @@ async function openPage(quirks = {}) {
     setTimeout: (fn, ms) => { const t = { at: page.now + (ms || 0), fn }; page.timers.push(t); return t; },
     clearTimeout: (t) => { page.timers = page.timers.filter((x) => x !== t); } }));
   page.self = vm.runInContext("window", context); // the page's own view of itself
-  ["linkedin-graphql.js", "common.js", "linkedin-content.js", "linkedin-actions.js"].forEach((f) => vm.runInContext(read(f), context, { filename: f }));
+  const scripts = ["search-mode.js", "linkedin-graphql.js", "common.js", "linkedin-content.js", "linkedin-actions.js"];
+  scripts.slice(quirks.before ? 1 : 0).forEach((f) => vm.runInContext(read(f), context, { filename: f }));
   page.warned = warned;
 
   // Let ``ms`` pass, one timer at a time.
@@ -1799,6 +1807,37 @@ test("a search opens the conversations LinkedIn lists and brings back the old me
   assert.deepEqual([answer.home, answer.at], ["2-ann==", "2-eve=="]); // for the worker to take the tab back
 });
 
+test("in a hidden tab too, a search goes up long conversations to their start (a2968)", async () => {
+  const page = await openPage();
+  page.hidden = true;
+  page.posts = [];
+  result(page, "2-dot==", "Dot Dale", { newer: 47 });
+  result(page, "2-eve==", "Eve East", { newer: 70 });
+  const answer = await searched(page);
+  assert.deepEqual([threadsOf(answer.rows), leftOut(answer)], [["2-dot==", "2-eve=="], []]);
+  assert.equal(page.long["2-eve=="].asked, 3); // one page each time
+  const modes = page.posts.filter((m) => m.bento === "bento-search-mode" && "ms" in m).map((m) => m.ms);
+  assert.deepEqual(modes, [150000, 0]);
+});
+
+test("search mode ends when LinkedIn never answers the search, too", async () => {
+  const page = await openPage({ noSearch: true });
+  page.posts = [];
+  page.hidden = true;
+  const answer = await searched(page);
+  assert.notEqual(answer.error, "");
+  assert.deepEqual(page.posts.filter((m) => m.bento === "bento-search-mode").map((m) => m.ms), [150000, 0]);
+});
+
+test("in a hidden tab open since before this update, a long conversation counts as not checked (a2968)", async () => {
+  const page = await openPage({ before: true }); // search-mode.js comes with the page, so this tab hasn't got it
+  page.hidden = true;
+  result(page, "2-dot==", "Dot Dale");
+  result(page, "2-eve==", "Eve East", { newer: 47 }); // the match is past the newest page
+  const answer = await searched(page);
+  assert.deepEqual([threadsOf(answer.rows), leftOut(answer)], [["2-dot=="], [["Eve East", false]]]);
+});
+
 test("a search never opens an unread result: it is named, with its link, as not checked", async () => {
   const unread = {
     "by LinkedIn's data": (page) => result(page, "2-eve==", "Eve East", { read: false, unreadCount: 1 }),
@@ -1870,10 +1909,16 @@ test("a result read to its start without the phrase counts as checked, one too l
   assert.equal(page.long["2-eve=="].asked, 15);
   assert.deepEqual(leftOut(answer), [["Eve East", false]]);
 
+  const stuck = await openPage(); // LinkedIn stops giving older ones, as it did in a hidden tab (live)
+  result(stuck, "2-eve==", "Eve East", { newer: 40 });
+  stuck.long["2-eve=="].stuck = true;
+  const none = await searched(stuck);
+  assert.deepEqual([none.rows.length, leftOut(none)], [0, [["Eve East", false]]]);
+
   const offline = await openPage();
-  result(offline, "2-eve==", "Eve East", { newer: 40 });
-  offline.long["2-eve=="].stuck = true;
+  result(offline, "2-eve==", "Eve East", { newer: 10, createdAt: START - 2 * YEARS * 60000 });
   offline.online = false;
+  offline.threads["2-eve=="][0].body.text = "nothing";
   assert.deepEqual(leftOut(await searched(offline)), [["Eve East", false]]);
 });
 

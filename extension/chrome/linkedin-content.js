@@ -1605,6 +1605,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var SEARCH_CLEAR_MS = 3 * 1000; // for the page to take its results down again
   var SEARCH_LATE_MS = 30 * 1000; // how long an answer may still come after Bento stopped waiting for it
   var SEARCH_YIELD_MS = 20 * 1000; // for another of Bento's jobs in this tab to end
+  var SEARCH_MODE_MS = 150 * 1000; // as long as the worker waits for a search
 
   function liWait(ms) {
     return Bento.bgTick(ms);
@@ -1690,6 +1691,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       if (!box) return { rows: [], truncated: false, error: "no search box" };
       searching = true;
       searchAnswers = [];
+      Bento.searchMode(SEARCH_MODE_MS);
       return Promise.resolve().then(function () {
         typeSearch(box, phrase);
         return liUntil(SEARCH_WAIT_MS, function () { return searchAnswers.length > 0; });
@@ -1709,7 +1711,10 @@ function bentoLiFollowRows(convs, rows, seen, now) {
         });
       }).finally(function () {
         searchLateUntil = Date.now() + SEARCH_LATE_MS;
-        return Promise.resolve().then(clearSearch).finally(function () { searching = false; });
+        return Promise.resolve().then(clearSearch).finally(function () {
+          Bento.searchMode(0);
+          searching = false;
+        });
       });
     });
   }
