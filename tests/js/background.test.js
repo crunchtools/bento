@@ -478,6 +478,8 @@ function loadMessagesWorker(tabs, answers) {
   const listener = { addListener: noop };
   const heard = [];
   const shown = [];
+  const reloaded = []; // tab ids reloaded in place (a2976: a discarded Messages tab is woken before it is given up on)
+  const updatedListeners = []; // chrome.tabs.onUpdated listeners, so a reload can report the page ready
   // Every chrome.debugger call, in order ("attach" / method name / "detach"), so a test can prove the attach ->
   // click -> detach sequence and that detach runs even when a step fails. ``answers.attachError`` / ``commandError``
   // make attach or the dispatch reject, as Chrome does when it refuses a debuggee or a protocol call fails.
@@ -527,8 +529,21 @@ function loadMessagesWorker(tabs, answers) {
         }
         callback(a(message));
       },
-      update: (id, _what, callback) => { shown.push("tab " + id); callback({ windowId: 9 }); },
-      reload: noop,
+      update: (id, _what, callback) => { shown.push("tab " + id); if (callback) callback({ windowId: 9 }); },
+      reload: (id, callback) => {
+        reloaded.push(id);
+        if (callback) callback();
+        // A discarded tab that ``wakes`` comes back loaded and answering after the reload; otherwise it stays
+        // asleep. Either way the worker hears the page is ready, as Chrome reports a reloaded tab finishing.
+        if (answers.wakes) {
+          const t = (tabs || []).find((x) => x.id === id);
+          if (t) t.discarded = false;
+          answers[id] = PING;
+        }
+        updatedListeners.forEach((fn) => fn(id, { status: "complete" }));
+      },
+      onUpdated: { addListener: (fn) => updatedListeners.push(fn),
+        removeListener: (fn) => { const at = updatedListeners.indexOf(fn); if (at >= 0) updatedListeners.splice(at, 1); } },
     },
   };
   const hurried = (fn, ms) => workerTimeout(fn, ms / 100);
@@ -539,6 +554,7 @@ function loadMessagesWorker(tabs, answers) {
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
   context.hear = (message, sender, reply) => heard.forEach((fn) => fn(message, sender || null, reply || noop));
   context.shown = shown;
+  context.reloaded = reloaded;
   context.debuggerCalls = debuggerCalls;
   return context;
 }
@@ -555,11 +571,17 @@ test("findMessagesTab: undefined when no Messages tab answers (all stale or clos
   assert.equal((await worker.findMessagesTab()).id, undefined);
 });
 
-test("findMessagesTab: a discarded tab is never pinged or used", async () => {
-  const worker = loadMessagesWorker([{ id: 1, discarded: true }], {
+test("findMessagesTab: a discarded tab is woken and retried; while still asleep it is never pinged (a2976)", async () => {
+  // It must not be messaged while discarded -- a reload brings it back first, and only a woken tab is pinged.
+  const stuck = loadMessagesWorker([{ id: 1, discarded: true }], {
     1: () => { throw new Error("a discarded tab must not be messaged"); },
   });
-  assert.equal((await worker.findMessagesTab()).id, undefined);
+  assert.equal((await stuck.findMessagesTab({ wake: true })).id, undefined); // stayed discarded after the reload
+  assert.deepEqual(stuck.reloaded, [1]); // but it was woken once before being given up on
+  // A tab that wakes on the reload answers and is used, instead of the old dead-end "asleep".
+  const woken = loadMessagesWorker([{ id: 1, discarded: true }], { wakes: true });
+  assert.equal((await woken.findMessagesTab({ wake: true })).id, 1);
+  assert.deepEqual(woken.reloaded, [1]);
 });
 
 test("findMessagesTab: a tab orphaned by an extension reload gets its script back and is used", async () => {
@@ -2083,7 +2105,18 @@ function tabWorker(tabs, { stays, clicked, silent, turnedTo, whoami } = {}) {
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
+  const autoDiscardableBefore = tabs.map((tab) => tab.autoDiscardable);
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  // The worker keeps every open driver tab from being discarded at startup (a2976). That is covered on its own in
+  // keep-awake.test.js; here it is just startup noise, so undo its two effects -- the autoDiscardable updates it
+  // logged and the state it set on the shared tab objects -- leaving each tendTabs/page-ready test to observe only
+  // what its own alarm, ready() or tendTabs call does.
+  tabs.forEach((tab, i) => {
+    if (autoDiscardableBefore[i] === undefined) delete tab.autoDiscardable;
+    else tab.autoDiscardable = autoDiscardableBefore[i];
+  });
+  log.updates.length = 0;
+  log.reloads.length = 0;
   return { worker: context, log, alarm: (name = "bento-periodic-sync") => alarm({ name }), update: () => installed({ reason: "update" }),
     ready: (tab) => heard.forEach((fn) => fn({ type: "BENTO_PAGE_READY" }, { tab: { url: TAB_URLS[tab.on], ...tab } }, noop)) };
 }

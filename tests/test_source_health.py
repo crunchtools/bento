@@ -70,6 +70,32 @@ def test_post_health_then_view_roundtrips(app: BentoApp) -> None:
     assert row["quiet"] is True
 
 
+def test_last_answer_at_stamps_when_answering_and_holds_when_not(app: BentoApp) -> None:
+    # The server stamps last_answer_at whenever a tab reports itself answering, so a future operator
+    # interface can read how long a tab has been quiet -- without the extension tracking it (a2976).
+    def post(tab_state: str, answering: bool) -> dict:
+        report = {
+            "driver": "messages",
+            "url_key": "https://messages.google.com/web/",
+            "tab_state": tab_state,
+            "answering": answering,
+        }
+        app.handle("POST", "/api/sources/health", None, json.dumps(report).encode())
+        return json.loads(app.handle("GET", "/api/sources/health", None, b"").body)["health"][0]
+
+    # First report: asleep, not answering -- no answer time yet.
+    row = post("asleep", False)
+    assert row["last_answer_at"] == ""
+    # Then it answers: the answer time is stamped now.
+    row = post("awake", True)
+    answered_at = row["last_answer_at"]
+    assert answered_at
+    # It goes quiet again: the last answer time is held, not cleared, so "how long asleep" is knowable.
+    row = post("asleep", False)
+    assert row["last_answer_at"] == answered_at
+    assert row["tab_state"] == "asleep"
+
+
 def test_bad_report_is_rejected(app: BentoApp) -> None:
     # A free-text tab_state is refused, so only known state words are ever stored (spec §5).
     bad = {"driver": "gmail", "url_key": _GMAIL_URL, "tab_state": "whatever the page said"}
@@ -189,6 +215,7 @@ def test_view_carries_no_extra_free_text(app: BentoApp) -> None:
         "signed_in",
         "duplicates",
         "reported_at",
+        "last_answer_at",
         "last_read_at",
         "last_stored_at",
         "last_error",

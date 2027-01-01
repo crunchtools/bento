@@ -35,6 +35,9 @@ const WHOAMI_TIMEOUT_MS = 5000;
 const PING_TIMEOUT_MS = 2 * 1000;
 const INJECT_TIMEOUT_MS = 4 * 1000; // per step of putting a script back; a background tab can be this slow
 const INJECT_TRIES = 3;
+// How long to wait for a discarded tab reloaded in place to get a page back (status "complete") before the
+// caller pings it anyway; a background reload of an already-empty tab loses nothing if it runs on past this (a2976).
+const TAB_WAKE_TIMEOUT_MS = 10 * 1000;
 const WORKER_STARTED = Date.now(); // reported with a miss: a small age means the worker had just restarted
 const INBOX_READ_TIMEOUT_MS = 60 * 1000;
 
@@ -512,21 +515,57 @@ const MESSAGES_TAB_TROUBLE = {
   refused: "is open, but Chrome won't let Bento into its tab; check the extension's site access",
 };
 
+// Reload a discarded tab in place (never in front) and wait until it has a page again -- status "complete" --
+// or a timeout, so the caller can ping the fresh page rather than the empty shell. Keeps it from being discarded
+// again afterwards. For Google Messages this is the safe side of #46: a discarded tab's page is already gone, so
+// the pairing went with it; reloading can only restore it, where the old "asleep" dead-ended until Scott clicked
+// (a2976). Resolves once, whether the reload finished, failed or timed out.
+function wakeDiscardedTab(tabId) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, TAB_WAKE_TIMEOUT_MS);
+    function onUpdated(id, info) {
+      if (id === tabId && info && info.status === "complete") finish();
+    }
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.reload(tabId, () => {
+      if (chrome.runtime.lastError) { finish(); return; }
+      chrome.tabs.update(tabId, { autoDiscardable: false }, () => { void chrome.runtime.lastError; });
+    });
+  });
+}
+
 // The open Google Messages tab that answers, as {id}, or {why} there is none (a MESSAGES_TAB_TROUBLE key). When
 // none answers, the scripts are put back into the open tabs and each is asked again, for longer. A discarded
-// (sleeping) tab can't drive its own controls, so it is skipped without a ping. Never opens a tab (#46).
-async function findMessagesTab() {
+// (sleeping) tab can't drive its own controls: a caller that needs the tab to act (``wake``) reloads one in place
+// and retries ONCE before giving up with "asleep" -- which only tells Scott to click it -- so Bento recovers on
+// its own (a2976). The startup liveness check leaves ``wake`` off: it only re-injects, never reloads (#46), and a
+// discarded tab with no page has nothing to re-inject. Never opens a tab (#46). ``reloaded`` guards the retry so a
+// tab that will not come back is reported, not reloaded forever.
+async function findMessagesTab({ wake = false, reloaded = false } = {}) {
   const tabs = await new Promise((resolve) => {
     chrome.tabs.query({ url: MESSAGES_MATCH }, (found) => resolve(chrome.runtime.lastError ? [] : found || []));
   });
   const awake = tabs.filter((tab) => !tab.discarded);
+  // Every open tab is discarded and a caller needs one: wake it and try again, just once, before reporting asleep.
+  if (wake && !awake.length && tabs.length && !reloaded) {
+    await wakeDiscardedTab(tabs[0].id);
+    return findMessagesTab({ wake: true, reloaded: true });
+  }
   for (const tab of awake) if (await pingTab(tab, PING_TIMEOUT_MS) === "yes") return { id: tab.id };
   let why = tabs.length ? "asleep" : "closed";
   for (const tab of awake) {
     why = await injectMessagesTab(tab);
     if (why === "yes") return { id: tab.id };
   }
-  if (tabs.length) workerDiag("messages-tab", { open: tabs.length, awake: awake.length, answering: 0 });
+  if (tabs.length) workerDiag("messages-tab", { open: tabs.length, awake: awake.length, answering: 0, reloaded: reloaded ? 1 : 0 });
   return { why: why };
 }
 
@@ -1270,7 +1309,7 @@ async function drainActionsOnce() {
       // Route to a Messages tab that answers a ping, so a stale pre-reload tab never swallows the batch.
       // None answering (no tab open, or only a stale one) -> skip: the actions stay queued and held,
       // never fetched, never failed (the hold contract).
-      const msgTab = (await findMessagesTab()).id;
+      const msgTab = (await findMessagesTab({ wake: true })).id;
       if (msgTab !== undefined) await applyForAccount(msgTab, MESSAGES_ACCOUNT, true);
     }
     if (accounts.includes(MESSENGER_ACCOUNT)) {
@@ -2238,7 +2277,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 // before awaitPress ever started. Longer than the tab's own worst case, so a timeout means the tab died on the way.
 const MESSAGES_PREPARE_TIMEOUT_MS = 4 * 60 * 1000;
 async function prepareMessagesDraft(draft) {
-  const { id: tabId, why } = await findMessagesTab();
+  const { id: tabId, why } = await findMessagesTab({ wake: true });
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };
   // The words may be in the box by then, with the Send button's point to click.
   const unsure = { ok: false, maybe_sent: true, error: "no answer from Google Messages; check it before trying again" };
@@ -2271,7 +2310,7 @@ chrome.runtime.onMessage.addListener(function (message, sender) {
 // Never a new tab (#46), so when there is none he is told so.
 chrome.runtime.onMessage.addListener(function (message) {
   if (!message || message.type !== "BENTO_OPEN_MESSAGES") return undefined;
-  findMessagesTab().then(({ id, why }) => {
+  findMessagesTab({ wake: true }).then(({ id, why }) => {
     if (why) {
       notify("Bento", "Google Messages " + MESSAGES_TAB_TROUBLE[why]);
       return;
@@ -2911,6 +2950,19 @@ function isAsleep(tab) {
   return tab.discarded === true || tab.status === "unloaded";
 }
 
+// Tell Chrome never to discard one of Bento's driver tabs to free memory: set autoDiscardable:false the moment
+// the tab is first seen -- already open at a worker start, or loaded later (its page reports BENTO_PAGE_READY) --
+// so Gmail, Slack, Messenger, LinkedIn and Google Messages stay live and drive their own controls without Scott
+// clicking them (a2976). This is the safe half of #46 for Google Messages: keeping the page from being dropped
+// preserves the phone pairing -- it never reloads a live tab. A no-op for a non-driver tab, one Chrome won't
+// name, or one already kept.
+function keepDriverTabAwake(tab) {
+  if (!tab || tab.id === undefined || tab.id === chrome.tabs.TAB_ID_NONE) return;
+  if (!bentoDriverForUrl(tab.url || tab.pendingUrl || "")) return;
+  if (tab.autoDiscardable === false) return;
+  chrome.tabs.update(tab.id, { autoDiscardable: false }, () => { void chrome.runtime.lastError; });
+}
+
 // Bento's log keeps numbers and field names but only the length of a text, so the platform goes in a field name.
 function tabDiag(platform, counts) {
   workerDiag("tab-awake", Object.assign({ ["tabs_" + platform]: 1 }, counts));
@@ -3017,7 +3069,8 @@ async function tendTabs(platform, wake) {
 }
 
 // A page that has just loaded says so. If it is the one to keep, it hears it now: Chrome can freeze a tab nobody is
-// looking at within a minute, long before the next alarm.
+// looking at within a minute, long before the next alarm. tendTabs also sets autoDiscardable:false on the tab it
+// keeps, so a driver tab loaded after the worker started is kept from being discarded here (a2976).
 chrome.runtime.onMessage.addListener(function (message, sender) {
   if (!message || message.type !== "BENTO_PAGE_READY" || !sender.tab) return undefined;
   const platform = Object.keys(BENTO_DRIVERS).find((name) => String(sender.tab.url).startsWith(BENTO_DRIVERS[name].match.slice(0, -1)));
@@ -3279,6 +3332,14 @@ chrome.storage.local.get("bentoPendingTabReload", function (items) {
 });
 chrome.runtime.onInstalled.addListener(function (details) {
   if (details && details.reason === "update") refreshOpenTabs();
+});
+
+// Keep every driver tab already open from being discarded (a2976); Chrome forgets autoDiscardable across a
+// restart, so every worker start re-applies it. A tab opened or loaded later is caught as it first reports
+// BENTO_PAGE_READY (the onMessage handler below), so Bento never depends on a tab-lifecycle permission it
+// does not hold.
+chrome.tabs.query({ url: Object.values(BENTO_DRIVERS).map((driver) => driver.match) }, (openTabs) => {
+  if (!chrome.runtime.lastError) (openTabs || []).forEach(keepDriverTabAwake);
 });
 
 // Every worker start checks that the open Google Messages tab has a live script, and puts it back if not. After an

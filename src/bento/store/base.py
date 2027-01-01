@@ -345,6 +345,7 @@ class StoreBase(_Base):
             "open_attempts": "ALTER TABLE source_health ADD COLUMN open_attempts INTEGER NOT NULL DEFAULT 0",
             "open_state": "ALTER TABLE source_health ADD COLUMN open_state TEXT NOT NULL DEFAULT ''",
             "next_open_at": "ALTER TABLE source_health ADD COLUMN next_open_at TEXT NOT NULL DEFAULT ''",
+            "last_answer_at": "ALTER TABLE source_health ADD COLUMN last_answer_at TEXT NOT NULL DEFAULT ''",
         }
         for column, statement in health_additions.items():
             if column not in health_cols:

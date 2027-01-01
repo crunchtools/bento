@@ -2040,3 +2040,39 @@ test("flow 34: the list's Labels labels every ticked conversation, and Undo puts
   expect(await carrying(ids, action)).toBe(2);
   for (const id of ids) await api("/api/threads/" + encodeURIComponent(id) + "/labels", { add: [], remove: [acme.id, action.id] });
 });
+
+// Google Messages has no labels of its own, so a label lives in Bento only. Labelling one with its row ticked
+// posted to a conversation called "undefined" and put the labels back (a2975).
+test("flow 35: a ticked Google Messages conversation takes a label and gives it back, from the inbox and from search", async ({ page }) => {
+  const THREAD = "messages:c-rb42";
+  const threadUrl = "/api/threads/" + encodeURIComponent(THREAD);
+  const label = (await (await page.request.get("/api/labels")).json()).labels.find((l) => l.path === "organizations/Customers/Acme");
+  const carries = async () => (await (await page.request.get(threadUrl)).json()).labels.some((l) => l.id === label.id);
+  const posted = [];
+  page.on("response", (r) => {
+    const { pathname } = new URL(r.url());
+    if (r.request().method() === "POST" && pathname.endsWith("/labels")) posted.push([decodeURIComponent(pathname), r.status()]);
+  });
+  const row = page.locator("li.bento-thread", { hasText: "see you then" });
+  const openSearch = async () => {
+    await openList(page);
+    await page.fill("#search-input", "running late");
+    await page.press("#search-input", "Enter");
+    await expect(page.locator("li.bento-thread")).toHaveCount(1); // the inbox is gone: only the match is left
+  };
+  for (const open of [() => openList(page), openSearch]) {
+    for (const wanted of [true, false]) {
+      await open(); // a fresh page each time, so the removal also proves the label survived a reload
+      posted.length = 0;
+      await row.locator(".bento-thread__cb").check();
+      await page.click('.bento-listbar__selactions button[aria-label="Labels"]');
+      const tick = page.locator("#pick-" + label.id);
+      await expect(tick).toBeChecked({ checked: !wanted });
+      await tick.click();
+      await page.locator("#label-picker-view").getByRole("button", { name: "Apply" }).click();
+      await expect.poll(() => posted).toEqual([["/api/threads/" + THREAD + "/labels", 200]]);
+      expect(await carries()).toBe(wanted);
+      await expect(row.getByText("Acme")).toHaveCount(wanted ? 1 : 0);
+    }
+  }
+});

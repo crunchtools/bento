@@ -64,16 +64,22 @@ class HealthMixin(_Base):
         """Record one tab's health report, UPSERTing the (driver, url_key) row and stamping
         ``reported_at`` now. Leaves ``last_read_at`` / ``last_stored_at`` alone -- those belong to
         :meth:`stamp_source_read`, so a report never masquerades as a read."""
+        # The server stamps last_answer_at whenever a report says the tab is answering, so the view carries
+        # how long a tab has been quiet without the extension having to track it. A report that is not
+        # answering leaves the previous answer time alone (spec 003 §3.3, a2976).
         with self._tx() as now:
+            answered_at = now if report.answering else ""
             self._conn.execute(
                 "INSERT INTO source_health"
-                " (driver, url_key, account, tab_state, answering, signed_in, duplicates, reported_at, last_error,"
-                " open_attempts, open_state, next_open_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+                " (driver, url_key, account, tab_state, answering, signed_in, duplicates, reported_at,"
+                " last_answer_at, last_error, open_attempts, open_state, next_open_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(driver, url_key) DO UPDATE SET"
                 " account = excluded.account, tab_state = excluded.tab_state, answering = excluded.answering,"
                 " signed_in = excluded.signed_in, duplicates = excluded.duplicates,"
                 " reported_at = excluded.reported_at, last_error = excluded.last_error,"
+                " last_answer_at = CASE WHEN excluded.answering THEN excluded.last_answer_at"
+                " ELSE source_health.last_answer_at END,"
                 " open_attempts = excluded.open_attempts, open_state = excluded.open_state,"
                 " next_open_at = excluded.next_open_at",
                 (
@@ -85,6 +91,7 @@ class HealthMixin(_Base):
                     report.signed_in,
                     int(report.duplicates),
                     now,
+                    answered_at,
                     report.last_error,
                     int(report.open_attempts),
                     report.open_state,

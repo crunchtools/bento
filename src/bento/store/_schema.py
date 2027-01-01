@@ -431,6 +431,7 @@ CREATE TABLE IF NOT EXISTS source_health (
     signed_in      TEXT NOT NULL DEFAULT '',  -- 'yes'|'no'|''(unknown)|'other'(wrong account at this URL)
     duplicates     INTEGER NOT NULL DEFAULT 0,
     reported_at    TEXT NOT NULL DEFAULT '',
+    last_answer_at TEXT NOT NULL DEFAULT '',  -- the tab last reported itself awake (answering); '' if never
     last_read_at   TEXT NOT NULL DEFAULT '',  -- a read finished (even if it found nothing)
     last_stored_at TEXT NOT NULL DEFAULT '',  -- a batch stored >= 1 row
     last_error     TEXT NOT NULL DEFAULT '',  -- plain words, no content
