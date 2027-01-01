@@ -39,7 +39,7 @@
   }
 
   // Draw the conversation on screen again where the reader left it: renderDetailBody alone loses the scroll position
-  // and the open cards (a3051). One he has closed is drawn when he opens it again, on the account's own tab.
+  // and the open cards (a3041, a3051). One he has closed is drawn when he opens it again, on the account's own tab.
   function redrawInPlace() {
     if (currentThread && renderedThreadId === currentThread.thread_id) setViewMode(viewMode);
   }
@@ -377,13 +377,13 @@
     const prev = m.reactions;
     m.reactions = remove ? bentoRemoveReaction(m.reactions, emoji)
       : bentoAddReaction(m.reactions, emoji, BENTO_REACTIONS_KEPT.indexOf(m.source) >= 0 ? BENTO_REACTIONS[m.source] : null);
-    setViewMode(viewMode); // keeps the scroll position and the open cards, which renderDetailBody alone loses (a3041)
+    redrawInPlace();
     postJSON("/api/messenger/react", { thread_id: currentThread.thread_id, source_message_id: smid, emoji: emoji, remove: remove })
       .then(watchReaction)
       .catch(function (err) {
         console.warn("Bento: react failed", err);
         m.reactions = prev;
-        setViewMode(viewMode);
+        redrawInPlace();
         showToast(err.reason || (remove ? "Couldn't remove that reaction." : "Couldn't add that reaction."), "danger");
       });
   }

@@ -109,7 +109,7 @@ function page(srv = server()) {
     editorView: new Node("div"), editorPanel: new Node("div"), editorFrom: field(), editorTo: field(), editorCc: field(),
     editorSubject: field(), editorBody: field(), editorStatus: field(), editorSend: field(), editorAi: field(),
     renderSidebar() {}, bodiesHere: () => Promise.resolve(), showToast: (text) => toasts.push(text), showError: (text) => toasts.push(text), openThread: (tid) => sandbox.opened.push(tid),
-    opened: [], watchSend() {}, svgIcon: () => new Node("svg"),
+    opened: [], watchSend() {}, watchReaction() {}, svgIcon: () => new Node("svg"),
     getJSON: async (url) => (url === "/api/accounts" ? { accounts: [{ address: "me", kind: "gmail", enabled: true }] } : srv.ask("GET", url)),
     postJSON: (url, body) => srv.ask("POST", url, body),
     postJSON2: (method, url, body) => srv.ask(method, url, body),
@@ -304,6 +304,19 @@ test("a send refused after he closed the conversation leaves it closed, so it op
   assert.equal(p.sandbox.renderedThreadId, "");
   p.show("messenger:9");
   assert.match(p.words(), /Not sent.*hello.*Retry/);
+});
+
+test("a reaction refused after he closed the conversation leaves it closed, and is taken back off (a3051)", async () => {
+  const p = page();
+  p.show("messenger:9");
+  p.sandbox.postJSON = async () => { throw new Error("HTTP 409"); };
+  p.run(`sendReaction(currentThread.messages[0], "\u{1F44D}", false)`);
+  assert.equal(p.run("currentThread.messages[0].reactions.length"), 1);
+  p.sandbox.renderedThreadId = ""; // closeThreadPane
+  await settle();
+  assert.deepEqual(p.toasts, ["Couldn't add that reaction."]);
+  assert.equal(p.run("currentThread.messages[0].reactions"), undefined);
+  assert.equal(p.sandbox.renderedThreadId, "");
 });
 
 test("Drafts opens a half-typed chat in its own box, and Discard empties it", async () => {

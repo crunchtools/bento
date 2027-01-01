@@ -469,7 +469,7 @@ global.BENTO_ACTIONS = BENTO_ACTIONS;
 global.watchReaction = () => undefined; // app-actions.js
 global.messageBoxToKeep = () => null; // app-composer.js: no message box on this page
 const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
-// A reaction redraws through setViewMode (a3041), which reads these from the other page files.
+// A reaction redraws the conversation on screen (a3041), which reads these from the other page files.
 global.renderedThreadId = "";
 global.toggleSummary = makeNode("button");
 global.toggleOriginal = makeNode("button");
