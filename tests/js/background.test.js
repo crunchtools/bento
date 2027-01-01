@@ -1479,7 +1479,8 @@ test("sendSlackDraft: waits while Scott is using Slack, or while going there wou
     let drains = 0;
     const { worker, log } = slackSendWorker({ tabs: at(conv || "C0ELSEWHERE"), answer: (m, reply) => {
       if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, ...look });
-      sendOk(m, reply);
+      if (m.inPage && look.stuck) reply({ ok: false, unopened: true, error: "nothing was sent" });
+      else sendOk(m, reply);
     } });
     worker.drainSends = () => { drains += 1; };
     const sent = await worker.sendSlackDraft(draft);
@@ -1488,12 +1489,13 @@ test("sendSlackDraft: waits while Scott is using Slack, or while going there wou
     return [sent.ok, sent.retry, sent.error, log.sent.length, moved, log.diags[0].hold, drains];
   };
   const inUse = [false, true, "Slack is in use", 0, 0, 3, 1];
-  const beingRead = [false, true, "Slack is being read", 0, 0, 9, 1];
+  const beingRead = [false, true, "Slack is being read", 1, 0, 9, 1]; // the page was asked, and couldn't open it
   assert.deepEqual(await send({ busy: true }, SLACK_DM), inUse);
   assert.deepEqual(await send({ busy: true, open: true }, SLACK_DM, "D0ABC123"), inUse);
-  assert.deepEqual(await send({ reading: true }, SLACK_DM), beingRead);
-  // Already there: nothing has to move, so a read isn't cut off.
+  assert.deepEqual(await send({ reading: true, stuck: true }, SLACK_DM), beingRead);
+  // The page opens the conversation as it stands, or is already there: a read isn't cut off, so nothing waits (a2964).
   const through = [true, false, "", 1, 0, undefined, 0];
+  assert.deepEqual(await send({ reading: true }, SLACK_DM), through);
   assert.deepEqual(await send({ reading: true, open: true }, SLACK_DM, "D0ABC123"), through);
   // Nor does a thread reply wait for one: the page opens the thread as it stands (a2955).
   assert.deepEqual(await send({ reading: true, open: true }, SLACK_THREAD, "C0CHAN99"), through);
@@ -1517,7 +1519,8 @@ test("a Slack tab Scott has started using where Bento took it is not pulled away
   let there = false;
   const { worker, log } = slackSendWorker({ answer: (m, reply) => {
     if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, open: there, busy: there });
-    if (m.type === "BENTO_SEND_SLACK") { there = true; reply({ ok: true }); }
+    if (m.type === "BENTO_SEND_SLACK" && m.inPage) reply({ ok: false, unopened: true, error: "nothing was sent" });
+    else if (m.type === "BENTO_SEND_SLACK") { there = true; reply({ ok: true }); }
   } });
   assert.equal((await worker.sendSlackDraft(SLACK_DM)).ok, true);
   await settle();
@@ -2580,7 +2583,7 @@ test("sendSlackDraft: to someone he never wrote to, the DM with them is opened f
   await settle();
   assert.deepEqual(asked, [["E0GRID01", "U0DEE"]]);
   assert.deepEqual(typed, [[9, "D0NEW01", "hi"]]);
-  assert.equal(log.navs[0], "https://app.slack.com/client/E0GRID01/D0NEW01");
+  assert.deepEqual(log.navs, []); // the page opens it as it stands (a2964)
   assert.deepEqual(notedSends(log).map(({ cid, root, dm }) => [cid, root, dm]), [["D0NEW01", "", true]]); // so it shows in Bento
 });
 
@@ -2692,11 +2695,13 @@ test("sendSlackDraft: a thread reply doesn't load Slack again when the page can 
 test("sendSlackDraft: the next send waits for the page to go back from a thread it opened (a2955)", async () => {
   // Opening the thread moved the tab to its channel, and the page takes a moment to leave it again.
   const tabs = [{ id: 7, url: "https://app.slack.com/client/E0GRID01/C0ELSEWHERE" }];
-  const { worker, log } = slackSendWorker({ tabs, answer: (m, reply, w) => {
+  const from = [];
+  const { worker } = slackSendWorker({ tabs, answer: (m, reply, w) => {
     if (m.type === "BENTO_SLACK_LOOK") reply(LOOK);
     if (m.type === "BENTO_SLACK_LIGHT") reply({ ok: true }); // the read between the two takes no time
     if (m.type !== "BENTO_SEND_SLACK") return;
-    if (m.inPage) {
+    from.push(tabs[0].url.replace(/.*E0GRID01\//, ""));
+    if (m.draft.id === SLACK_THREAD.id) {
       tabs[0].url = "https://app.slack.com/client/E0GRID01/C0CHAN99";
       w.setTimeout(() => { tabs[0].url = "https://app.slack.com/client/E0GRID01/C0ELSEWHERE"; }, 100);
     }
@@ -2704,7 +2709,23 @@ test("sendSlackDraft: the next send waits for the page to go back from a thread 
   } });
   await worker.sendSlackDraft(SLACK_THREAD);
   await worker.sendSlackDraft({ id: 6, account: "E0GRID01", thread_id: "slack:C0CHAN99", slack_conv_id: "C0CHAN99", slack_channel: "C0CHAN99" });
-  assert.equal(log.navs[0], "https://app.slack.com/client/E0GRID01/C0CHAN99");
+  assert.deepEqual(from, ["C0ELSEWHERE", "C0ELSEWHERE"]);
+});
+
+test("sendSlackDraft: a plain message too is opened by the page, and the tab put back by address only if the page can't (a2964)", async () => {
+  for (const away of [false, true]) {
+    const tabs = [{ id: 7, url: "https://app.slack.com/client/E0GRID01/search" }];
+    const { worker, log } = slackSendWorker({ tabs, answer: (m, reply) => {
+      if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, reading: true });
+      if (m.type !== "BENTO_SEND_SLACK") return;
+      if (away) tabs[0].url = "https://app.slack.com/client/E0GRID01/D0ABC123";
+      reply({ ok: true, away });
+    } });
+    worker.sleep = async () => undefined;
+    assert.equal((await worker.sendSlackDraft(SLACK_DM)).ok, true);
+    await settle();
+    assert.deepEqual([log.sent.length, log.navs], [1, away ? ["https://app.slack.com/client/E0GRID01/search"] : []]);
+  }
 });
 
 test("sendSlackDraft: a thread the page can't open is loaded, even during a read, sent once, and the tab put back (a2955)", async () => {
@@ -2804,6 +2825,7 @@ test("sendSlackDraft: a second send waits until the tab is back where it was", a
 test("sendSlackDraft: a tab Scott has since moved himself is left where he put it", async () => {
   const tabs = [{ id: 7, url: "https://app.slack.com/client/E0GRID01/C0ELSEWHERE" }];
   const { worker, log } = slackSendWorker({ tabs, answer: (m, reply) => {
+    if (m.inPage) { reply({ ok: false, unopened: true, error: "nothing was sent" }); return; }
     tabs[0].url = "https://app.slack.com/client/E0GRID01/C0HISPICK";
     reply({ ok: true });
   } });

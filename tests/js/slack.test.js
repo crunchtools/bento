@@ -187,6 +187,7 @@ class Node {
   querySelectorAll(selector) {
     return this.children.flatMap((c) => (c.matches(selector) ? [c] : []).concat(c.querySelectorAll(selector)));
   }
+  closest(selector) { for (let n = this; n; n = n.parentElement) if (n.matches(selector)) return n; return null; }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
@@ -284,7 +285,7 @@ function slackPage(opts) {
   vm.runInContext(SOURCE, vm.createContext({ window, document, location, chrome, console, Date: o.Date || Date, MutationObserver, MouseEvent: FakeMouseEvent,
     Event: FakeMouseEvent, HTMLInputElement: FakeInput }));
   const page = {
-    synced: 0, main, pane, sent, observers, location, openThread, relayed, root, document, use: (e) => windowListeners.keydown(e),
+    synced: 0, main, pane, sent, observers, location, openThread, relayed, root, document, use: (e) => windowListeners.keydown(e), popped: (e) => windowListeners.popstate(e),
     mutate: (fn) => { fn(); [...observers].forEach((ob) => ob.fn()); },
     tell: (message) => { let reply; listeners.forEach((fn) => fn(message, {}, (r) => { reply = r; })); return reply; },
     listen: (message, respond) => listeners.forEach((fn) => fn(message, {}, respond)),
@@ -775,6 +776,140 @@ test("send: nothing is clicked while Scott is using the tab, and Slack stays whe
   moved.page.pane.button.click = () => { moved.page.sent.push("pressed"); moved.views.push("his"); moved.page.pane.editor.ownText = ""; };
   moved.after(2000);
   assert.deepEqual([moved.got.reply.ok, moved.views], [true, ["before", "conversation", "thread", "his"]]);
+});
+
+// --- opening anything from any Slack page, through the browser's history (a2964) -------------------------
+
+// Slack on a page with no sidebar and no message box, with the rules its history was seen to follow: it
+// draws the layout of the entry the browser comes back to, unless it didn't give out that entry's id, came back to that
+// id last, or finds it under an id that belongs to another view. ``ids``: how many views Scott has been to. ``deaf``: Slack draws nothing at all.
+function historyPage(draft, opts) {
+  const o = Object.assign({ at: "search", ids: 2, deaf: false }, opts);
+  const given = [];
+  const owner = {}; // id -> the tab Slack gave it out on
+  const entries = [];
+  const moves = [];
+  const waits = [];
+  const layout = { "v2::main::search::primary": { id: "SearchEmpty", viewType: "SearchEmpty" } };
+  let index = -1;
+  let last = "";
+  let showing = o.at;
+  let page = null;
+  const mint = (state, url, activeTab = "search") => {
+    given.push("view-" + given.length);
+    owner[given.at(-1)] = activeTab;
+    entries.splice(++index, Infinity, { state: { id: given.at(-1), teamId: "E0GRID01", activeTab, state }, url });
+  };
+  mint(layout, "/client/E0GRID01/" + o.at);
+  const history = {
+    get state() { return entries[index].state; },
+    pushState: (state, _title, url) => {
+      entries.splice(++index, Infinity, { state: plain(state), url });
+      page.location.pathname = url;
+    },
+    back: () => moves.push(-1),
+    go: (n) => moves.push(n),
+  };
+  page = slackPage({ conv: o.at, waits, history });
+  Object.defineProperty(page.location, "href", { get: () => page.location.pathname });
+  page.main.el.remove();
+  while (given.length < o.ids) {
+    mint(layout, page.location.pathname);
+    page.tell({ type: "BENTO_SLACK_LOOK", cid: "" }); // the worker looks in every minute or so
+  }
+  const clear = () => page.root.children.slice().forEach((c) => c.remove());
+  const draw = (state) => {
+    clear();
+    const { "v2::main::home::primary": primary, "v2::main::home::secondary": thread } = state.state;
+    showing = state.activeTab === "home" ? primary.id + (thread ? "/" + thread.params.threadId : "") : o.at;
+    if (state.activeTab !== "home") return;
+    page.main.el.attrs["data-channel-id"] = o.draws || primary.id;
+    page.root.append(page.main.el);
+    if (!thread) return;
+    page.pane.el.attrs["data-channel-id"] = o.draws || primary.id;
+    page.openThread(thread.params.threadId.split("-")[1]);
+    const close = page.root.append(new Node({ tag: "button", "data-qa": "close_flexpane" }));
+    close.click = () => { last = ""; mint({ ...state.state, "v2::main::home::secondary": undefined }, page.location.pathname, "home"); draw(history.state); };
+  };
+  // The browser makes its moves after the script is done, and Slack draws after them.
+  const settle = () => {
+    while (moves.length) {
+      index += moves.shift();
+      const { state, url } = entries[index];
+      page.location.pathname = url;
+      page.popped({ state });
+      const astray = state.activeTab !== "home" && owner[state.id] === "home";
+      const acts = !o.deaf && given.includes(state.id) && state.id !== last && !astray;
+      last = state.id;
+      page.mutate(() => { if (acts) draw(state); });
+    }
+    for (let n = 0; n < 3; n++) page.mutate(() => {});
+    if (moves.length) settle();
+  };
+  const after = (ms) => { waits.filter((w) => w.ms === ms && !w.over).forEach((w) => { w.over = true; w.fn(); }); settle(); };
+  const send = (what) => { const got = page.send(what || draft, undefined, true); settle(); return got; };
+  return { page, send, after, place: () => [showing, page.location.pathname.split("/").pop()] };
+}
+const OLD_THREAD = { slack_channel: ROOT, slack_conv_id: DM };
+const OLD_DM = { slack_channel: DM, slack_conv_id: DM };
+
+test("send: from Slack's search page, an old thread or a plain message is opened in the page, and Slack put back (a2964)", () => {
+  for (const [draft, composerName, shown] of [[OLD_THREAD, "thread", DM + "/" + DM + "-" + ROOT], [OLD_DM, "conversation", DM]]) {
+    const { page, send, after, place } = historyPage(draft);
+    for (let n = 1; n <= 5; n++) { // one after the other, each from where the last left Slack
+      const got = send();
+      assert.deepEqual(place(), [shown, DM]);
+      assert.equal(got.reply, null);
+      after(2000); // the box has had its time to show a draft of Scott's
+      assert.deepEqual([got.reply.ok, got.reply.away, page.sent.length], [true, undefined, n]);
+      assert.deepEqual(page.sent.at(-1), { composer: composerName, text: "hello there" });
+      assert.deepEqual(place(), ["search", "search"]);
+    }
+  }
+});
+
+test("send: when Slack has given out one view so far, it is put back by closing the thread, or by the worker (a2964)", () => {
+  const thread = historyPage(OLD_THREAD, { ids: 1 });
+  const got = thread.send();
+  thread.after(2000);
+  assert.deepEqual([got.reply.ok, got.reply.away], [true, undefined]);
+  thread.after(300);
+  assert.deepEqual(thread.place(), ["search", "search"]);
+  for (const draft of [OLD_DM, OLD_THREAD]) { // and from then on there are two
+    const next = thread.send(draft);
+    thread.after(2000);
+    assert.deepEqual([next.reply.ok, next.reply.away, thread.place()], [true, undefined, ["search", "search"]]);
+  }
+  const plainly = historyPage(OLD_DM, { ids: 1 });
+  const said = plainly.send();
+  plainly.after(2000);
+  assert.deepEqual([said.reply.ok, said.reply.away], [true, true]);
+});
+
+test("send: when Slack doesn't follow, nothing is typed, the address is put back and the worker is told to load it (a2964)", () => {
+  for (const [draft, ids] of [[OLD_THREAD, 2], [OLD_THREAD, 1], [OLD_DM, 2], [OLD_DM, 1]]) {
+    const { page, send, after, place } = historyPage(draft, { deaf: true, ids });
+    const got = send();
+    assert.deepEqual(place(), ["search", DM]); // the address says one thing and the page another
+    after(2000);
+    assert.equal(got.reply, null); // not before the address is back
+    after(300);
+    assert.deepEqual([got.reply.unopened, page.sent, page.main.editor.ownText], [true, [], ""]);
+    assert.deepEqual(place(), ["search", "search"]);
+  }
+});
+
+test("send: nothing is typed when the message box says it is for another conversation than the address (a2964)", () => {
+  const { page, send, after } = historyPage(OLD_DM, { draws: "D0SOMEONE" });
+  const got = send();
+  after(2000);
+  after(300);
+  assert.deepEqual([got.reply.unopened, page.sent, page.main.editor.ownText], [true, [], ""]);
+  const open = slackPage({ conv: DM });
+  open.main.el.attrs["data-channel-id"] = "D0SOMEONE";
+  const said = open.send(OLD_DM);
+  open.mutate(() => {});
+  assert.deepEqual([said.reply, open.sent, open.main.editor.ownText], [null, [], ""]);
 });
 
 // --- the sidebar scrape ------------------------------------------------------------------------------

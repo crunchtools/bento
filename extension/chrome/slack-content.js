@@ -781,13 +781,13 @@ function bentoSlackMediaId(sourceMessageId, index) {
     look();
   }
 
-  // --- Opening a thread in the page as it stands (a2955) ---------------------------------
+  // --- Opening a conversation or thread in the page as it stands (a2955, a2964) -----------
   //
-  // Loading Slack again to get to a thread takes it 4 to 9 seconds and cuts off whatever Bento is reading there. So
-  // the thread is opened as Scott would open it: its conversation from the sidebar when another is showing, then the
-  // replies under its first message, or "Reply in thread" on it. Only what Slack has drawn can be clicked; for
-  // anything else the worker loads the thread's own address.
-  var THREAD_OPEN_MS = 2000; // Slack takes about a quarter of a second; after this the page isn't going to
+  // Loading Slack again takes it 4 to 9 seconds, can run out of time, and cuts off whatever Bento is reading there. So
+  // a thread whose first message is drawn is opened from that message, as Scott would. Anything else is opened through
+  // the browser's history, and failing that from the sidebar, which on Slack's search, Later and Activity pages is empty.
+  var PAGE_OPEN_MS = 2000; // Slack takes about half a second; after this the page isn't going to
+  var PANE_CLOSE_MS = 300;
 
   // The message ``ts`` as the open conversation shows it, not its copy in the thread pane. null when it isn't drawn.
   function messageInConversation(ts) {
@@ -802,30 +802,85 @@ function bentoSlackMediaId(sourceMessageId, index) {
     return (window.history && window.history.state && window.history.state.id) || "";
   }
 
-  // Opens thread ``root`` of conversation ``conv``, one click each time ``step`` is called with the page ready for it.
-  function threadOpener(conv, root) {
+  // The ids Slack has given out in this page, as far as Bento has seen, and the one it last came back to.
+  var viewIds = [];
+  var cameBackTo = "";
+  function noteView() {
+    var id = slackViewId();
+    if (id && viewIds.indexOf(id) === -1) viewIds.push(id);
+  }
+  noteView();
+  window.addEventListener("popstate", function (e) {
+    cameBackTo = (e.state && e.state.id) || "";
+    noteView();
+  });
+
+  // An id Slack will act on, one other than ``not`` if there is a choice; "" when there is none.
+  function usableViewId(not) {
+    noteView();
+    var usable = viewIds.filter(function (id) { return id !== cameBackTo; });
+    return usable.find(function (id) { return id !== not; }) || usable[0] || "";
+  }
+
+  // Have the browser come back to an entry holding ``view``. The one showing now is the entry before it.
+  function comeBackTo(view, url) {
+    var here = window.history.state;
+    var hereUrl = location.href;
+    window.history.pushState(view, "", url);
+    window.history.pushState(here, "", hereUrl);
+    window.history.back();
+  }
+
+  // Opens conversation ``conv``, or its thread ``root``, a move each time ``step`` is called with the page ready for it.
+  function pageOpener(conv, root) {
     var clicks = 0; // each is one view further on in the browser's history
     var atConversation = false;
     var hovered = null;
     var asked = false;
+    var from = null; // what was showing before the history was used: { view, url, as: the id it went by }
     function press(el) {
       clicks++;
       el.click();
     }
+    // Slack keeps a view's whole layout in its history entry, and draws what the entry holds when the browser comes back
+    // to it. It was seen to ignore an entry whose id it didn't give out, or last came back to, or that says nothing new.
+    // The address changes even then, so from here on it alone doesn't say what is showing.
+    function throughHistory() {
+      var here = window.history && window.history.state;
+      var team = (/^\/client\/([A-Z0-9]+)/i.exec(location.pathname || "") || [])[1];
+      var id = here && here.state && team ? usableViewId(here.id) : "";
+      if (!id) return false;
+      from = { view: here, url: location.href, as: id };
+      var view = JSON.parse(JSON.stringify(here));
+      view.id = id;
+      view.activeTab = "home";
+      view.state["v2::main::home::sidebar"] = { id: "ChannelList", viewType: "ChannelList" };
+      // The visit makes it new: the Home tab may be holding this very conversation already.
+      view.state["v2::main::home::primary"] = { id: conv, viewType: "Channel",
+        params: { parentTab: conv, tabId: "channel", engagementEntryPointVisit: String(Date.now()) } };
+      delete view.state["v2::main::home::secondary"];
+      if (root) view.state["v2::main::home::secondary"] = { id: "thread", viewType: "Thread",
+        params: { threadId: conv + "-" + root, highlightRoot: false, dangerouslyOverrideRouting: false, parentTab: conv } };
+      comeBackTo(view, "/client/" + team + "/" + conv);
+      return true;
+    }
+    function stillThere() { return slackViewId() === from.as && conversationId() === conv && !inUse(); }
     return {
+      // Whether the address may name a conversation that isn't the one showing.
+      addressUnsure: function () { return !!from; },
       // False when there is nothing in the page to open it with, and waiting won't change that.
       step: function () {
-        if (asked) return true;
-        if (conversationId() !== conv) {
-          if (atConversation) return true; // on its way there
-          var row = q(document, '[data-qa-channel-sidebar-channel-id="' + conv + '"]');
+        if (asked || from) return true;
+        var first = root && conversationId() === conv ? messageInConversation(root) : null;
+        if (!first) {
+          if (atConversation) return true; // on its way there, or just opened, so the message may yet be drawn
+          if (throughHistory()) return true;
+          var row = conversationId() !== conv && q(document, '[data-qa-channel-sidebar-channel-id="' + conv + '"]');
           if (!row) return false;
           atConversation = true;
           press(row);
           return true;
         }
-        var first = messageInConversation(root);
-        if (!first) return atConversation; // just opened, so it may yet be drawn
         var control = q(first, '[data-qa="reply_bar_count"]') || q(first, '[data-qa="start_thread"]');
         if (control) {
           asked = true;
@@ -836,9 +891,28 @@ function bentoSlackMediaId(sourceMessageId, index) {
         }
         return true;
       },
-      // Put Slack back where it was, unless it has moved on from ``view`` or Scott is using it there.
+      // Put Slack back where it was, unless it has moved on from ``view`` or Scott is using it there. False when only
+      // loading that address will do it, which is for the worker.
       goBack: function (view) {
-        if (clicks && view && slackViewId() === view && !inUse()) window.history.go(-clicks);
+        if (!from) {
+          if (clicks && view && slackViewId() === view && !inUse()) window.history.go(-clicks);
+          return true;
+        }
+        if (!stillThere()) return true;
+        if (!view || from.view.id !== cameBackTo) { // with no ``view`` Slack didn't follow: only the address has to go back
+          window.history.go(-1);
+          return true;
+        }
+        // Slack has given out one id so far, which was used to get here, and it would ignore the entry before this one.
+        // Closing the thread is a step of Slack's own: after that it goes back to any entry again.
+        var close = root && q(document, '[data-qa="close_flexpane"]');
+        if (!close) return false;
+        close.click();
+        window.Bento.bgTick(PANE_CLOSE_MS).then(function () {
+          noteView();
+          if (slackViewId() !== from.as && conversationId() === conv && !inUse()) window.history.go(-2);
+        });
+        return true;
       }
     };
   }
@@ -848,9 +922,9 @@ function bentoSlackMediaId(sourceMessageId, index) {
   // minute, which could let a send the worker had already reported as failed go out afterwards. The worker
   // holds the clock and calls the send off (BENTO_CANCEL_SLACK); ``deadline`` is the backstop if the
   // worker itself is gone. Once called off, nothing can press Send.
-  // ``inPage``: a thread is to be opened in the page as it stands; if that can't be done the answer is ``unopened``,
-  // nothing typed, and the worker loads its address and asks again. Then Slack opens it, with the same clicks to help
-  // if it hasn't.
+  // ``inPage``: where it goes is to be opened in the page as it stands; if that can't be done the answer is
+  // ``unopened``, nothing typed, and the worker loads its address and asks again. Then Slack opens it, with the same
+  // moves to help if it hasn't. ``away`` in an answer: the page can't get back to where it was by itself.
   var UNSENT_TEXT = "that Slack conversation has unsent text in it; send or clear it in Slack first";
   var DRAFT_SETTLE_MS = 2000; // how long a box must stay empty first: Slack draws it, and only then puts a draft in
   var DRAFT_ANSWER_MS = 5000; // how long to wait for Slack's own list of drafts
@@ -871,9 +945,10 @@ function bentoSlackMediaId(sourceMessageId, index) {
     var asked = false;
     var hasDraft; // what Slack says of a draft there (null: it didn't), undefined until it has
     var usesBefore = 0; // Scott's own use of the tab, up to when Bento typed
-    var opener = wantsThread && draft.slack_conv_id ? threadOpener(draft.slack_conv_id, want) : null;
+    var conv = wantsThread ? draft.slack_conv_id || "" : want;
+    var opener = conv ? pageOpener(conv, wantsThread ? want : "") : null;
     var mayOpen = inPage;
-    var openedView = ""; // the view with the thread in it
+    var openedView = ""; // the view it was typed in
     var done = false;
     var stepping = false;
     var observer = new MutationObserver(function () { step(); });
@@ -904,8 +979,20 @@ function bentoSlackMediaId(sourceMessageId, index) {
           takeOutLater(place, body);
         }
       }
-      if (opener && inPage) opener.goBack(openedView); // a page loaded for this is put back by the worker
-      respond(reply);
+      if (opener && inPage && !opener.goBack(openedView)) reply.away = true; // a page loaded for this is put back by the worker
+      // The worker loads another address next, and must not do that while the browser is still on its way back.
+      if (unopened && opener.addressUnsure()) window.Bento.bgTick(PANE_CLOSE_MS).then(function () { respond(reply); });
+      else respond(reply);
+    }
+
+    // Why this isn't the place to type, or "". The address names the conversation, and so does the message box: the two
+    // must agree, and the box must say so once the address can't be relied on.
+    function wrongPlace() {
+      var wrong = bentoSlackThreadGuard(want, currentThreadRootTs(), conversationId());
+      if (wrong || !conv) return wrong;
+      var typeIn = slackComposer(wantsThread);
+      var named = attr(typeIn && typeIn.closest("[data-channel-id]"), "data-channel-id");
+      return (named ? named !== conv : opener.addressUnsure()) ? "open the Slack conversation before sending" : "";
     }
 
     // Give the box time to fill in, and ask Slack whether it holds a draft there. Both are timed by the worker, and
@@ -939,7 +1026,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
         // Slack empties the composer only when it accepts the message. If Slack redrew it, judge the one
         // now in its place, and only while the same conversation is open: a missing composer, or another
         // conversation's empty one, proves nothing.
-        if (bentoSlackThreadGuard(want, currentThreadRootTs(), conversationId())) return;
+        if (wrongPlace()) return;
         var shown = box.isConnected ? box : slackComposer(wantsThread);
         if (!shown || composerHasContent(shown)) return;
         diag.composerCleared = 1;
@@ -948,7 +1035,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
       }
       if (wrongWorkspace(draft.account)) { finish(false, "a different Slack workspace is open"); return; }
       // Re-checked on every step, so the page moving between typing and sending stops the send.
-      if (bentoSlackThreadGuard(want, currentThreadRootTs(), conversationId())) {
+      if (wrongPlace()) {
         if (stage === "open" && opener && mayOpen) {
           if (inUse()) { finish(false, "Slack is in use", true); return; }
           if (!opener.step() && inPage) finish(false, bentoSlackStageError(stage), false, true);
@@ -1009,7 +1096,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
       attributes: true, attributeFilter: ["aria-disabled", "disabled", "data-qa"]
     });
     step();
-    if (opener && !done) window.Bento.bgTick(THREAD_OPEN_MS).then(function () {
+    if (opener && !done && !box) window.Bento.bgTick(PAGE_OPEN_MS).then(function () {
       if (stage !== "open" || box) return;
       if (inPage) { finish(false, bentoSlackStageError(stage), false, true); return; }
       mayOpen = true;
@@ -1036,6 +1123,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message) return;
     if (message.type === "BENTO_SLACK_LOOK") {
+      noteView();
       // For a send: the message box of where it is going (``want``: a conversation, or a thread's root), if open here.
       var going = message.want && !bentoSlackThreadGuard(message.want, currentThreadRootTs(), conversationId())
         ? slackComposer(bentoSlackWantsThread(message.want)) : null;

@@ -1714,7 +1714,8 @@ function messageTab(tabId, message, timeoutMs) {
 // Ask a Slack tab's content script to send the draft, injecting the scripts first if the tab has none.
 // The draft is handed over a second time ONLY when nothing was there to receive the first: a tab that
 // took the draft and then went quiet may have sent it, and asking again could post it twice.
-// ``inPage``: open its thread without loading the page again; ``unopened`` in the answer says that couldn't be done.
+// ``inPage``: open its conversation or thread without loading the page again; ``unopened`` in the answer says that
+// couldn't be done, ``away`` that it was and the tab can't get back by itself.
 async function slackSendViaTab(tabId, draft, deadline, inPage) {
   const message = { type: "BENTO_SEND_SLACK", draft: draft, deadline: deadline, inPage: inPage };
   const timeoutMs = SLACK_SEND_TIMEOUT_MS + SLACK_CANCEL_GRACE_MS; // the caller calls it off before this
@@ -1723,7 +1724,7 @@ async function slackSendViaTab(tabId, draft, deadline, inPage) {
   if (answer.absent) return { ok: false, error: "Slack tab unreachable; nothing was sent" };
   const resp = answer.resp;
   if (!resp) return { ok: false, maybe_sent: true, error: "no answer from the Slack tab; check Slack before retrying" };
-  return { ok: !!resp.ok, error: resp.error || "", retry: !!resp.retry, maybe_sent: maybeSent(resp), unopened: !!resp.unopened,
+  return { ok: !!resp.ok, error: resp.error || "", retry: !!resp.retry, maybe_sent: maybeSent(resp), unopened: !!resp.unopened, away: !!resp.away,
     diag: resp.diag };
 }
 
@@ -1816,9 +1817,9 @@ async function sendOnSlackTab(draft, visit) {
   };
   const deadline = Date.now() + SLACK_SEND_TIMEOUT_MS; // finding the tab counts too
   const conv = draft.slack_conv_id || "";
-  // A conversation is navigated to when it isn't the one already open. For a thread the address can't say, since
-  // Slack drops it from there once opened, but the page can, and can usually open it: that takes it a moment, where
-  // loading Slack again takes 4 to 9 s, so it is only loaded when the page couldn't (a2955).
+  // The page knows what it is showing, and can usually open the conversation or thread as it stands: that takes it a
+  // moment, where loading Slack again takes 4 to 9 s and cuts off a read. So the address is only loaded when the page
+  // couldn't, or doesn't answer (a2955, a2964).
   const isThread = /^\d+\.\d+$/.test(draft.slack_channel || "");
   const ranked = await rankSlackTabs(draft.account, conv, isThread, draft.slack_channel || conv);
   Object.assign(diag, slackTabCounts(ranked));
@@ -1839,16 +1840,19 @@ async function sendOnSlackTab(draft, visit) {
   diag.teamFound = team ? 1 : 0;
   const target = slackDeepLink(team, draft);
   const openConv = ((priorUrl.match(/\/client\/[^/]+\/([A-Z0-9]+)/i) || [])[1] || "");
-  const inPage = !!target && isThread && !!look;
+  const inPage = !!target && !!look;
   let navigated = !!target && !inPage && (isThread || openConv !== conv);
-  // Going elsewhere would cut the read off. Not for a thread reply: a full read can take minutes, and the page that
-  // loads next takes up again what this one left unread (slack-api.js catchUp).
-  if (navigated && !isThread && look && look.reading) return hold("Slack is being read");
 
   const drive = async () => {
     if (inPage) {
       const answer = await slackSendViaTab(tab.id, draft, deadline, true);
       if (!answer.unopened || Date.now() > deadline) return answer;
+      // Loading would cut the read off. Not held for a thread reply: a full read can take minutes, and the page that
+      // loads next takes up again what this one left unread (slack-api.js catchUp).
+      if (!isThread && look.reading) {
+        diag.hold = SLACK_HOLDS["Slack is being read"];
+        return { ok: false, retry: true, error: "Slack is being read", diag: answer.diag };
+      }
       navigated = true;
     }
     if (navigated) {
@@ -1869,7 +1873,7 @@ async function sendOnSlackTab(draft, visit) {
     r = await Promise.race([sending, sleep(SLACK_CANCEL_GRACE_MS)])
       || { ok: false, maybe_sent: true, error: "Slack send timed out; check Slack before retrying" };
   }
-  if (navigated && priorUrl) visit.returning = returnSlackTab(tab.id, conv, priorUrl, r.ok);
+  if ((navigated || r.away) && priorUrl) visit.returning = returnSlackTab(tab.id, conv, priorUrl, r.ok);
   else if (inPage) visit.returning = sleep(SLACK_BACK_MS);
   return finish(r);
 }
