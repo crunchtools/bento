@@ -779,7 +779,10 @@ class MessagesMixin(_Base):
                 if existing is None and from_address == "self" and row_kind != "S":
                     spoke.add(thread_id)
                 settled = self._unread_without_the_read_locked(message, existing, view, marks.get(thread_id), thread_id)
-                if settled is not None:
+                # A self note only now recognised (its stored row was read, out of the inbox) surfaces unread like a
+                # received one (a2813/a2909), even when this read carries no unread flag of its own -- so the stored
+                # read flag must not hold it read (a3038). The self-note branch below owns that case.
+                if settled is not None and not (self_msg and surfaces):
                     unread = settled
                 elif self_msg:
                     unread = 1 if surfaces else int(existing["unread"]) if existing is not None else 0
