@@ -64,3 +64,7 @@ test("every source the manifest loads scripts into has a driver, and no driver n
   assert.deepEqual([...driverMatches].sort(), [...manifestMatches].sort(),
     "the driver table and the manifest's page-world content_scripts cover different hosts");
 });
+
+test("manifest may read Slack's file server, which lets no page read it (a2903)", () => {
+  assert.ok(manifest().host_permissions.includes("https://files.slack.com/*"));
+});

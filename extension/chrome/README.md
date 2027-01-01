@@ -10,7 +10,10 @@ Mostly it reads the page; Gmail's raw message source and Slack's read-only web
 API are fetched same-origin from the logged-in tab. Slack's session token is
 read from the web client's local storage for those calls and stays in the tab's
 memory. No cookie or token is ever sent to Bento, stored or logged; Bento gets
-only message fields (sender, subject, snippet, date, body text, and ids).
+only message fields (sender, subject, snippet, date, body text, and ids) and the
+files on a Slack message, which the extension fetches from files.slack.com. What
+it changes through Slack's API is limited in code to closing or reopening a DM
+and adding or removing your own reaction.
 
 ## Sync happens on its own
 

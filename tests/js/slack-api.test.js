@@ -397,6 +397,26 @@ test("light read: the newest page of each search, added to the inbox and never t
   assert.equal(slack.calls.length - asked, 3); // names, people and conversations are known by now
 });
 
+test("light read: a DM someone has just written in is read back once, with its files", async () => {
+  const ts = (Date.now() / 1000 - 60).toFixed(6);
+  const file = { id: "F0FILE1", name: "notes.txt", mimetype: "text/plain", size: 12, mode: "snippet",
+    url_private: "https://files.slack.com/files-pri/T0TEAM01-F0FILE1/notes.txt", permalink: "https://example.slack.com/files/U0ALEX/F0FILE1/notes.txt" };
+  const slack = loadApi(Object.assign({}, healthy, {
+    "search.messages": () => ({ messages: { matches: [{ ...DM_MATCH, ts }], paging: { pages: 1 } } }),
+    "conversations.history": () => ({ messages: [{ ts, user: "U0ALEX", text: "", files: [file,
+      { id: "F0DOC", name: "Plan", mimetype: "application/vnd.google-apps.document", is_external: true, url_private: "https://docs.google.com/x" },
+      { id: "F0GONE", mode: "tombstone" }] }] }),
+  }));
+  await slack.api.freshen();
+  await slack.api.freshen();
+  assert.equal(slack.calls.filter((m) => m === "conversations.history").length, 1); // nothing new the second time
+  const row = slack.rows().find((r) => r.files.length);
+  assert.deepEqual([row.source_thread_id, row.source_message_id], ["D0ABC123", ts]);
+  assert.deepEqual(row.files, [
+    { id: "F0FILE1", name: "notes.txt", mime: "text/plain", size: 12, link: file.permalink, url: file.url_private },
+    { id: "F0DOC", name: "Plan", mime: "application/vnd.google-apps.document", size: 0, link: "", url: "" }]);
+});
+
 // As the worker writes down a send: one entry each.
 const noteSent = (slack, sent) => { slack.browser.stored["bentoSlackSent:" + sent.cid + ":" + sent.at] = sent; };
 
@@ -566,7 +586,7 @@ test("setConversationOpen: a CHANNEL is NEVER closed", async () => {
   assert.ok(!slack.calls.includes("conversations.open"));
 });
 
-test("the wrapper still refuses a write that is not close/open", async () => {
+test("the wrapper still refuses any other write", async () => {
   const slack = loadApi({});
   await assert.rejects(
     slack.api.call("chat.postMessage", "xoxc-secret", { channel: "D0ABC123", text: "hi" }),
@@ -600,4 +620,90 @@ test("hasDraft: an answer it can't be sure of is never taken for no draft (a2904
   ]) assert.equal(await loadApi({ "drafts.list": answer }).api.hasDraft("D0ABC123", ""), null);
   const found = { drafts: [{}, { destinations: [{ channel_id: "D0ABC123" }] }], has_more: true };
   assert.equal(await loadApi({ "drafts.list": () => found }).api.hasDraft("D0ABC123", ""), true);
+});
+
+// ---- Reactions (a2903): put on and taken off through Slack's own API -------------------------------------
+
+const DM_AT = { channel: "D0ABC123", timestamp: "1735241234.001200" };
+const WANT = { account: "T0TEAM01", cid: DM_AT.channel, ts: DM_AT.timestamp, name: "tada", remove: false, replaces: [] };
+// Slack keeping one message's reactions: name -> who. ``log`` is what it was asked to change, in order.
+function reactingSlack(has = {}, more = {}) {
+  const log = [];
+  const on = (name) => (has[name] = has[name] || []);
+  const slack = loadApi({
+    "auth.test": () => ({ user_id: "U0ME" }),
+    "reactions.add": (p) => {
+      assert.deepEqual({ channel: p.channel, timestamp: p.timestamp }, DM_AT);
+      log.push("+" + p.name);
+      if (on(p.name).includes("U0ME")) throw new Error("already_reacted");
+      on(p.name).push("U0ME");
+    },
+    "reactions.remove": (p) => {
+      log.push("-" + p.name);
+      if (!on(p.name).includes("U0ME")) throw new Error("no_reaction");
+      has[p.name] = has[p.name].filter((u) => u !== "U0ME");
+    },
+    "reactions.get": () => ({ message: { reactions: Object.keys(has).filter((n) => has[n].length)
+      .map((name) => ({ name, users: has[name], count: has[name].length })) } }),
+    ...more,
+  });
+  const mine = () => Object.keys(has).filter((n) => has[n].includes("U0ME"));
+  return { slack, log, mine };
+}
+
+test("react: a change puts the new one on, then takes the old one off", async () => {
+  const { slack, log, mine } = reactingSlack({ "+1": ["U0ALEX", "U0ME"] });
+  await slack.api.react({ ...WANT, replaces: ["+1"] });
+  assert.deepEqual(log, ["+tada", "-+1"]);
+  assert.deepEqual(mine(), ["tada"]);
+});
+
+test("react: asking twice changes nothing, and a removal leaves everyone else's", async () => {
+  const { slack, mine } = reactingSlack({ tada: ["U0ME"], eyes: ["U0ALEX"] });
+  await slack.api.react({ ...WANT, replaces: ["eyes"] });
+  assert.deepEqual(mine(), ["tada"]);
+  await slack.api.react({ ...WANT, remove: true });
+  await slack.api.react({ ...WANT, remove: true });
+  assert.deepEqual(mine(), []);
+});
+
+test("react: his old one is found whatever its skin tone", async () => {
+  const { slack, mine } = reactingSlack({ "+1::skin-tone-3": ["U0ME"], "+1::skin-tone-5": ["U0ALEX"] });
+  await slack.api.react({ ...WANT, replaces: ["+1"] });
+  assert.deepEqual(mine(), ["tada"]);
+});
+
+test("react: when Slack refuses the new one he keeps the old one", async () => {
+  const { slack, log, mine } = reactingSlack({ "+1": ["U0ME"] }, { "reactions.add": () => { throw new Error("too_many_reactions"); } });
+  await assert.rejects(slack.api.react({ ...WANT, replaces: ["+1"] }), (e) => e.refused === true && e.code === "too_many_reactions");
+  assert.deepEqual([log, mine()], [[], ["+1"]]);
+});
+
+test("react: a change of mind lands after what it changes, and the next still goes after a failure", async () => {
+  const { slack, mine } = reactingSlack();
+  const first = slack.api.react({ ...WANT, name: "+1" });
+  const late = slack.api.react({ ...WANT, name: "eyes", deadline: 1 }); // the worker has stopped listening
+  const last = slack.api.react({ ...WANT, replaces: ["+1"] });
+  await first;
+  await assert.rejects(late, /too slow/);
+  await last;
+  assert.deepEqual(mine(), ["tada"]);
+});
+
+test("react: in the middle of a full read it goes at once, and the read still counts", async () => {
+  const { slack, mine } = reactingSlack({}, { "search.messages": oneMatch, "users.info": healthy["users.info"] });
+  const read = slack.api.backfill();
+  await slack.pass(2000);
+  const began = slack.browser.clock.now;
+  await slack.api.react(WANT);
+  assert.ok(slack.browser.clock.now - began < 1000, "waited " + (slack.browser.clock.now - began) + " ms");
+  assert.deepEqual(mine(), ["tada"]);
+  await read;
+  assert.equal(slack.truth()[0].complete, true);
+});
+
+test("react: told to slow down, it says so at once instead of waiting", async () => {
+  const { slack } = reactingSlack({}, { "reactions.add": () => ({ failed: 429 }) });
+  await assert.rejects(slack.api.react(WANT), (e) => /slow down/.test(e.message) && !e.refused);
+  assert.deepEqual(slack.calls.filter((m) => m === "reactions.add").length, 1);
 });

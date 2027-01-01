@@ -375,9 +375,10 @@
     if (!smid) return;
     const prev = m.reactions;
     m.reactions = remove ? bentoRemoveReaction(m.reactions, emoji)
-      : bentoAddReaction(m.reactions, emoji, m.source === "slack");
+      : bentoAddReaction(m.reactions, emoji, m.source === "slack" ? BENTO_REACTIONS.slack : null);
     renderDetailBody();
     postJSON("/api/messenger/react", { thread_id: currentThread.thread_id, source_message_id: smid, emoji: emoji, remove: remove })
+      .then(watchReaction)
       .catch(function (err) {
         console.warn("Bento: react failed", err);
         m.reactions = prev;
@@ -813,8 +814,16 @@
     if (m.files && m.files.length) {
       const files = el("div", "bento-msg__files");
       m.files.forEach(function (f) {
+        if (!f.url && f.link) { // Bento hasn't this Slack file's contents (yet, or it is too big or kept elsewhere)
+          const there = el("a", "bento-msg__file", f.name + " (opens in Slack)");
+          there.href = f.link;
+          there.target = "_blank";
+          there.rel = "noopener noreferrer";
+          files.appendChild(there);
+          return;
+        }
         if (!f.url) { // the message was too big for Bento to hold its files
-          files.appendChild(el("span", "bento-msg__file", f.name + " (too big for Bento; open in Gmail)"));
+          files.appendChild(el("span", "bento-msg__file", f.name + " (too big for Bento; open in " + (m.source === "slack" ? "Slack" : "Gmail") + ")"));
           return;
         }
         const link = el("a", "bento-msg__file", f.name);
@@ -1265,7 +1274,20 @@
       });
   }
 
+  // The actions on the open conversation that its site hasn't taken yet, above the messages so they stay in view.
+  function renderHeld() {
+    const box = document.getElementById("detail-held");
+    if (!box) return;
+    const descriptor = currentThread && (BENTO_SOURCES || {})[currentThread.source];
+    const label = (descriptor && descriptor.label) || "the site";
+    const lines = currentThread ? bentoHeldLines(heldActions, currentThread.thread_id, label) : [];
+    box.textContent = "";
+    lines.forEach(function (line) { box.appendChild(el("p", "bento-held__line", line)); });
+    box.hidden = !lines.length;
+  }
+
   function renderDetailBody() {
+    renderHeld();
     // The box is drawn anew below: he keeps typing where he was, whatever made the thread redraw.
     const typing = textArea && document.activeElement === textArea.input
       ? { tid: textArea.tid, from: textArea.input.selectionStart, to: textArea.input.selectionEnd } : null;

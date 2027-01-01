@@ -24,8 +24,9 @@
 // more than the DOM shows (Gmail's "view=om" raw source; Slack's web API for older DMs/threads), it
 // makes SAME-ORIGIN fetches from the logged-in tab, so the session cookie rides along as it does for
 // the page's own requests. Any token read for this (Slack's xoxc) stays in content-script memory --
-// never sent to Bento, stored, or logged -- and only read-only API methods are ever called; nothing
-// is ever posted or modified. Sending mail/messages stays on the explicit composer path.
+// never sent to Bento, stored, or logged -- and only the methods slack-api.js lists are ever called:
+// reads, closing or reopening a DM you archive in Bento, and the reactions you pick there. Sending
+// mail/messages stays on the explicit composer path.
 
 // --- Pure helpers (also exercised under node:test, where there is no browser) ------------------
 

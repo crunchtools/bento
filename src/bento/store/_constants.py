@@ -441,6 +441,8 @@ ACTION_UNDO_WINDOW = timedelta(seconds=8)
 # mail back into the inbox. It is only failed after this many holds or once it has waited this long.
 ACTION_MAX_RETRIES = 20
 ACTION_RETRY_WINDOW = timedelta(hours=1)
+#: How soon the extension comes for an action when it can. One left longer shows as waiting on its conversation.
+ACTION_PICKUP = timedelta(seconds=10)
 # Each successive transient hold waits twice as long as the last (2s, 4s, 8s, ...), capped here, so
 # the drain does not re-offer the action into the same not-ready tab on every cycle.
 ACTION_RETRY_BACKOFF_CAP = timedelta(minutes=5)
@@ -499,7 +501,7 @@ _THREAD_PAGE_ALL_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     + _SENDER_FACE_SQL
-    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + ", chip, photos, reply_to, media, sms, files, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
@@ -508,7 +510,7 @@ _THREAD_PAGE_NEWEST_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     + _SENDER_FACE_SQL
-    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + ", chip, photos, reply_to, media, sms, files, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
@@ -517,7 +519,7 @@ _THREAD_PAGE_BEFORE_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     + _SENDER_FACE_SQL
-    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + ", chip, photos, reply_to, media, sms, files, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? " + _CHAT_PREVIEW_HIDDEN + "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
     "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
     "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"

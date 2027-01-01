@@ -10,7 +10,7 @@ from urllib.parse import quote, unquote
 # The package namespace is the monkeypatch seam for summarize_message (tests patch
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
-from bento.eml import list_attachments
+from bento.eml import SAFE_IMAGE_MIME_TYPES, list_attachments
 from bento.newsletter import (
     NewsletterDigester,
     NewsletterMessage,
@@ -57,6 +57,8 @@ from ._helpers import (
 )
 
 if TYPE_CHECKING:
+    from bento.store import StoredMessage
+
     from ._protocol import AppProtocol
 
     _Base = AppProtocol
@@ -290,18 +292,12 @@ class ThreadsMixin(_Base):
                     "summary": m.summary,
                     "attachments": m.attachments,
                     # Each attached file by name, with the Bento url that opens it.
-                    "files": [
-                        {
-                            "name": f.name,
-                            "url": f"/api/attachment?id={quote(m.message_id, safe='')}&n={f.index}" if f.kept else "",
-                        }
-                        for f in (list_attachments(m.eml) if m.source == "gmail" else [])
-                    ],
+                    "files": self._files_json(m),
                     # Photos (Messages step 3): each stored media ref as a Bento-served url the reader
                     # renders inline. The bytes come from Bento's own /api/media, never a Google CDN.
                     "photos": [
                         {"id": p["id"], "mime": p.get("mime", ""), "url": "/api/media?id=" + quote(p["id"], safe="")}
-                        for p in m.photos
+                        for p in self._pictures(m)
                     ],
                     "newsletter": self._newsletter_state(detail.account, m.message_id, m.source, m.from_address, m.eml),
                     "labels": [_chip_json(label) for label in self._store.labels_for_message(m.message_id)],
@@ -309,6 +305,27 @@ class ThreadsMixin(_Base):
                 for m in detail.messages
             ],
         }
+
+    def _files_json(self, m: StoredMessage) -> list[dict[str, str]]:
+        """A message's files by name. ``url`` opens one in Bento, "" when Bento hasn't its contents; a Slack one then
+        still has its ``link`` to open it there."""
+        if m.source == "slack":
+            held = self._store.files_held([str(f["id"]) for f in m.files])
+            named = [(str(f["name"]), f["id"] in held, str(f["link"])) for f in m.files]
+        else:
+            named = [(f.name, f.kept, "") for f in (list_attachments(m.eml) if m.source == "gmail" else [])]
+        opens = f"/api/attachment?id={quote(m.message_id, safe='')}&n="
+        return [
+            {"name": name, "url": f"{opens}{n}" if kept else "", "link": link}
+            for n, (name, kept, link) in enumerate(named)
+        ]
+
+    def _pictures(self, m: StoredMessage) -> list[dict[str, str]]:
+        """The pictures to draw in a message: a Slack one's own image files at full size once Bento has them, else
+        what was read off the page."""
+        images = {str(f["id"]): str(f["mime"]) for f in m.files if f["mime"] in SAFE_IMAGE_MIME_TYPES}
+        held = self._store.files_held(list(images))
+        return [{"id": "slack-" + i, "mime": mime} for i, mime in images.items() if i in held] or list(m.photos)
 
     def _thread_summarize(self, path: str, origin: str | None) -> Response:
         """Generate (or return the cached) per-message summaries for an OPEN thread -- the Summary

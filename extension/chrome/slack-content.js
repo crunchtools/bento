@@ -707,7 +707,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
     return !!(account && ws && name && account !== ws && account !== name && account !== urlWs);
   }
 
-  // The one send in progress in this tab, and the one mark or reaction, so the worker can call them off.
+  // The one send in progress in this tab, and the one mark or archive, so the worker can call them off.
   var activeSend = null;
   var activeAct = null;
 
@@ -1026,69 +1026,6 @@ function bentoSlackMediaId(sourceMessageId, index) {
     });
   }
 
-  // Add or remove Scott's ``name`` reaction on the message ``ts``. Looks first, so asking twice never undoes
-  // it. An emoji already under the message is toggled by its own pill; a new one is picked in Slack's emoji
-  // picker by its exact name, never by the first search result.
-  function runSlackReact(want, deadline, respond) {
-    var diag = { messageFound: 0, toolbarShown: 0, pickerOpened: 0, reacted: 0 };
-    var stage = "open";
-    var chosen = null;
-
-    // The message as drawn: a thread's reply in the thread pane, any other in the conversation, or in the pane it was
-    // opened in when the conversation doesn't show it (an old one). In a tab that has never been shown Slack leaves the
-    // pane empty but draws the conversation. Once found, the same one is used while it lasts.
-    function messageBox() {
-      if (chosen && chosen.isConnected && tsStringOf(chosen) === want.ts) return chosen;
-      var pane = threadPaneEl();
-      var inThread = !!want.root && want.root !== want.ts;
-      var paneOpen = !!want.root && currentThreadRootTs() === want.root;
-      var inPane = null;
-      var inConversation = null;
-      document.querySelectorAll('[data-qa="message_container"]').forEach(function (b) {
-        if (tsStringOf(b) !== want.ts) return;
-        if (!(pane && pane.contains(b))) inConversation = inConversation || b;
-        else if (paneOpen) inPane = inPane || b;
-      });
-      var next = (!inThread && inConversation) || inPane;
-      if (next && stage === "hovered") stage = "open"; // Slack drew it anew: its toolbar needs the pointer again
-      chosen = next;
-      return next;
-    }
-
-    whenPageChanges(want.id, deadline, diag, respond, function (finish) {
-      if (!want.name) { finish(false, "Bento can't add that emoji in Slack"); return; }
-      if (conversationId() !== want.cid) return;
-      var box = messageBox();
-      if (!box) return;
-      diag.messageFound = 1;
-      var pill = null;
-      box.querySelectorAll('[data-qa="reactji"]').forEach(function (p) {
-        if (pillShortcode(p) === ":" + want.name + ":") pill = p;
-      });
-      var mine = !!pill && attr(pill, "aria-pressed") === "true";
-      if (mine === !want.remove) { diag.reacted = 1; finish(true, ""); return; }
-      if (stage === "clicked") return; // waiting for Slack to redraw the pill
-      if (pill) { stage = "clicked"; pill.click(); return; }
-      var search = q(document, '[data-qa="emoji_picker_input"]');
-      if (!search) {
-        var add = q(box, '[data-qa="add_reaction"]');
-        if (add) diag.toolbarShown = 1;
-        if (add && stage !== "picking") { stage = "picking"; add.click(); }
-        else if (!add && stage === "open" && hoverMessage(box)) stage = "hovered";
-        return;
-      }
-      diag.pickerOpened = 1;
-      if (stage !== "searched") {
-        stage = "searched";
-        // React only notices a value set through the input's own setter.
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(search, want.name);
-        search.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      var found = q(document, '[data-qa="emoji-picker"] [data-qa="emoji_list_item"][data-name="' + want.name + '"]');
-      if (found) { stage = "clicked"; found.click(); }
-    });
-  }
-
   // Mirror a Bento archive/unarchive of a DM or group DM by closing/opening the conversation in Slack
   // (slack-api.js's setConversationOpen -> conversations.close / conversations.open). Nothing in the DOM is
   // driven and the tab is never navigated -- it is a same-origin API write, confirmed by Slack's own answer.
@@ -1144,7 +1081,17 @@ function bentoSlackMediaId(sourceMessageId, index) {
       return true; // async response
     }
     if (message.type === "BENTO_SLACK_REACT") {
-      runSlackReact(message, message.deadline || Infinity, sendResponse);
+      // Through Slack's own API (slack-api.js's react). Like an archive it drives nothing in the page, so it waits
+      // for neither the tab nor whatever else is using it.
+      var api = window.BentoSlackApi;
+      if (!api || typeof api.react !== "function") {
+        sendResponse({ ok: false, retry: true, error: "Slack is still loading" });
+        return;
+      }
+      api.react(message).then(function () { sendResponse({ ok: true, error: "" }); }, function (err) {
+        var final = err.refused === true && err.code !== "ratelimited"; // asking again won't change it
+        sendResponse({ ok: false, retry: !final, error: String((err && err.message) || err).replace(/^Bento: /, "") });
+      });
       return true; // async response
     }
     if (message.type === "BENTO_SLACK_ARCHIVE") {

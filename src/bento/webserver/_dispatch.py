@@ -307,6 +307,7 @@ class AppBase(_Base):
             "/api/bodies/report": self._bodies_report,
             "/api/enumerate/report": self._enumerate_report,
             "/api/avatars/email-report": self._email_avatars_report,
+            "/api/slack-files": self._slack_file,
             "/api/brief": self._brief_generate,
             "/api/drafts": self._draft_create,
             "/api/sends/report": self._sends_report,

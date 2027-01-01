@@ -99,6 +99,9 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 1 when a Google Messages bubble went as plain SMS/MMS, which can't be quoted in a reply; 0 for RCS, for
     -- the list's preview row and for every other source. Added by migration.
     , sms INTEGER NOT NULL DEFAULT 0
+    -- JSON list of {id, name, mime, size, link}: the files on a Slack message. Their contents are in ``media``
+    -- under "slack-<id>" once fetched. '' when none. Added by migration.
+    , files TEXT NOT NULL DEFAULT ''
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a

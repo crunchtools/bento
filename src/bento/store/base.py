@@ -189,6 +189,8 @@ class StoreBase(_Base):
             )
         if "sms" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN sms INTEGER NOT NULL DEFAULT 0")
+        if "files" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN files TEXT NOT NULL DEFAULT ''")
         draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
         if "slack_conv_id" not in draft_cols:
             self._conn.execute("ALTER TABLE drafts ADD COLUMN slack_conv_id TEXT NOT NULL DEFAULT ''")

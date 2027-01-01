@@ -9,7 +9,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from bento.emoji import apply_own_reaction, is_single_emoji
+from bento.emoji import apply_own_reaction, is_single_emoji, own_reactions_replaced
 from bento.models import LINKEDIN_REACTIONS, MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
 from bento.sources import KNOWN_SOURCES, SOURCES
 
@@ -20,6 +20,7 @@ from ._constants import (
     ACTION_LABEL_PATHS,
     ACTION_MAX_ATTEMPTS,
     ACTION_MAX_RETRIES,
+    ACTION_PICKUP,
     ACTION_REPORT_TIMEOUT,
     ACTION_RETRY_WINDOW,
     GMAIL_LABEL_LEARN_MAX,
@@ -257,9 +258,9 @@ class ActionsMixin(_Base):
         holds the lock and commits."""
         action, thread_id = str(row["action"]), str(row["thread_id"])
         was = json.loads(row["undo"] or "{}")
-        if action == "react" and thread_id.startswith("messenger:"):
-            # Scott has one reaction on a message there, so the newest one asked for counts, whatever its emoji: an
-            # older one tried again after it would undo it (a2899). Elsewhere each emoji is a reaction of its own.
+        if action == "react" and thread_id.startswith(("messenger:", "slack:")):
+            # A newer reaction on the message replaces this one, whatever its emoji: the older one tried again after
+            # it would undo it (a2899). Elsewhere each emoji is a reaction of its own.
             newer = self._conn.execute(
                 "SELECT id, state, undo, prior FROM actions WHERE thread_id = ? AND id > ? AND action = 'react'"
                 " AND state IN ('queued', 'sent', 'done') AND result != 'superseded'"
@@ -704,10 +705,13 @@ class ActionsMixin(_Base):
             if msg is None:
                 return None  # no such message in this thread -> nothing to react to
             prior = str(msg["reactions"])
-            undo = {
-                "react": {"source_message_id": source_message_id, "emoji": emoji, "remove": bool(remove), **place},
-                "reactions_restore": {full_mid: prior},
-            }
+            shown = apply_own_reaction(prior, emoji, remove, source)
+            react = {"source_message_id": source_message_id, "emoji": emoji, "remove": bool(remove), **place}
+            restore = prior
+            if source == "slack":
+                replaces = [] if remove else own_reactions_replaced(prior, emoji, source)
+                react["replaces"], restore = self._replace_slack_reacts_locked(thread_id, react, replaces, prior, now)
+            undo = {"react": react, "reactions_restore": {full_mid: restore}}
             cur = self._conn.execute(
                 "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
                 " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -717,7 +721,7 @@ class ActionsMixin(_Base):
             self._conn.because(f"action {action_id}")
             self._conn.execute(
                 "UPDATE messages SET reactions = ? WHERE message_id = ? AND thread_id = ?",
-                (apply_own_reaction(prior, emoji, remove, source), full_mid, thread_id),
+                (shown, full_mid, thread_id),
             )
         return {
             "id": action_id,
@@ -729,6 +733,28 @@ class ActionsMixin(_Base):
             "remove": bool(remove),
             "state": state,
         }
+
+    def _replace_slack_reacts_locked(
+        self, thread_id: str, react: dict[str, Any], replaces: list[str], prior: str, now: str
+    ) -> tuple[list[str], str]:
+        """Have a new Slack reaction stand in for those on the same message that haven't landed. Those still waiting
+        are dropped. One on its way may or may not land, so like them it goes in what the new one takes off in Slack,
+        and so does whatever it was itself to take off. Returns those emoji, ``replaces`` included, and the reactions
+        to go back to should Slack refuse: what was there before the oldest one dropped. The caller holds the lock."""
+        waiting = self._conn.execute(
+            "SELECT id, state, undo FROM actions WHERE thread_id = ? AND action = 'react'"
+            " AND state IN ('queued', 'sent') AND json_extract(undo, '$.react.source_message_id') = ? ORDER BY id DESC",
+            (thread_id, react["source_message_id"]),
+        ).fetchall()
+        gone = list(replaces)
+        restore = prior
+        for row in waiting:
+            was = json.loads(row["undo"])
+            gone += [was["react"]["emoji"], *was["react"].get("replaces", [])]
+            if str(row["state"]) == "queued":
+                restore = next(iter(was["reactions_restore"].values()))
+                self._supersede_locked(int(row["id"]), now)
+        return [e for e in dict.fromkeys(gone) if e != react["emoji"]], restore
 
     def _slack_message_place_locked(self, thread_id: str, ts: str) -> dict[str, str] | None:
         """Where the extension finds one Slack message: its conversation, and the thread it is in ('' when it
@@ -929,13 +955,14 @@ class ActionsMixin(_Base):
             entry["source"] = "slack"
             entry["slack_conv_id"] = conv
 
-    def pending_actions(self, account: str) -> list[dict[str, Any]]:
+    def pending_actions(self, account: str, reacts: bool | None = None) -> list[dict[str, Any]]:
         """Queued actions for one account, marked 'sent' as they are handed out so the same
         action is not applied twice. Each carries the Gmail thread ids to action, and -- for item 6
         -- the @-triage labels to strip in Gmail (``remove_labels``) with the mirror's enabled/
         dry_run flags, so the extension logs-only until dry_run is turned off. A 'relabel' carries the
         label paths to add and remove in Gmail (``add_labels``/``remove_labels``, never dry-run) and
-        ``label_ids``: the Gmail ids already known for those paths in this account."""
+        ``label_ids``: the Gmail ids already known for those paths in this account. ``reacts`` True gives the
+        reactions alone and False all the rest: Slack's go out by themselves, so as not to wait for its page."""
         # Read the mirror config first (get_settings takes the lock) so we don't re-enter it below.
         settings = self.get_settings()
         mirror = settings.get("gmail_label_mirror") or {}
@@ -952,8 +979,8 @@ class ActionsMixin(_Base):
             rows = self._conn.execute(
                 "SELECT id, action, thread_id, gmail_thread_ids, undo, turn + 1 AS turn FROM actions"
                 " WHERE state = 'queued' AND account = ? AND (retry_after = '' OR retry_after <= ?)"
-                " ORDER BY id ASC",
-                (account, now),
+                " AND (? IS NULL OR (action = 'react') = ?) ORDER BY id ASC",
+                (account, now, reacts, reacts),
             ).fetchall()
             ids = [int(r["id"]) for r in rows]
             self._conn.executemany(
@@ -1030,11 +1057,12 @@ class ActionsMixin(_Base):
                 entry["source_message_id"] = str(react.get("source_message_id") or "")
                 entry["emoji"] = str(react.get("emoji") or "")
                 # remove=True un-reacts (clicks Scott's own checked emoji off); default add.
-                # The other two are Slack's: the conversation and thread the message is in.
+                # The rest is Slack's: the conversation and thread the message is in, and his own this replaces.
                 entry.update(
                     remove=bool(react.get("remove")),
                     slack_conv_id=str(react.get("slack_conv_id") or ""),
                     slack_root_ts=str(react.get("slack_root_ts") or ""),
+                    replaces=list(react.get("replaces") or []),
                 )
             # The Gmail ids already known for every label path the action adds or removes.
             entry["label_ids"] = {
@@ -1543,7 +1571,13 @@ class ActionsMixin(_Base):
                 "UPDATE actions SET state = ?, result = ?, attempts = ?, retry_after = '', updated_at = ? WHERE id = ?",
                 (state, result, attempts, now, action_id),
             )
-        return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
+        return {
+            "id": action_id,
+            "state": state,
+            "action": str(row["action"]),
+            "thread_id": str(row["thread_id"]),
+            "due": "",
+        }
 
     def hold_action_not_ready(
         self,
@@ -1620,7 +1654,13 @@ class ActionsMixin(_Base):
                 " held_since = ?, updated_at = ? WHERE id = ?",
                 (state, result, retries, retry_after, held_since, now, action_id),
             )
-        return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
+        return {
+            "id": action_id,
+            "state": state,
+            "action": str(row["action"]),
+            "thread_id": str(row["thread_id"]),
+            "due": retry_after,
+        }
 
     def _delete_removed_labels_locked(self, undo: dict[str, Any], keys: tuple[tuple[str, str], ...]) -> None:
         """Rollback helper: take back the reserved folder labels an action had added. Each
@@ -1709,6 +1749,38 @@ class ActionsMixin(_Base):
             }
             for r in rows
         ]
+
+    def held_actions(self) -> list[dict[str, Any]]:
+        """Actions the site should have by now and hasn't, oldest first, for the conversation each is on to say so.
+        Those that were tried carry the reason, and one being tried again right now is still held. Those nobody
+        came for in ACTION_PICKUP (no tab is open for the account, say) have none."""
+        late = (datetime.now(UTC) - ACTION_PICKUP).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action, thread_id, result, undo FROM actions WHERE state IN ('queued', 'sent')"
+                " AND (held_since != '' OR (turn = 0 AND created_at < ?1 AND retry_after < ?1)) ORDER BY id ASC",
+                (late,),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "action": str(r["action"]),
+                "thread_id": str(r["thread_id"]),
+                "reason": str(r["result"]),
+                "emoji": str((json.loads(r["undo"] or "{}").get("react") or {}).get("emoji") or ""),
+            }
+            for r in rows
+        ]
+
+    def slack_accounts_with_reacts(self) -> list[str]:
+        """The Slack workspaces with a reaction that may go out now."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT account FROM actions WHERE state = 'queued' AND action = 'react'"
+                " AND thread_id LIKE 'slack:%' AND (retry_after = '' OR retry_after <= ?)",
+                (datetime.now(UTC).isoformat(),),
+            ).fetchall()
+        return [str(r["account"]) for r in rows]
 
     def accounts_with_pending_actions(self) -> list[str]:
         """The distinct accounts that have at least one queued (not yet handed out) action, so

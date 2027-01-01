@@ -12,6 +12,7 @@
   // The server's time at the last failure poll, so the next one only surfaces new ones. Seeded at init
   // (nothing to catch up on at load).
   let actionFailureCursor = "";
+  let heldActions = []; // what the sites haven't taken yet, as last polled; the open conversation shows its own
   const toldActionFailures = new Set(); // ids already toasted: two polls can overlap on a busy server
 
   function isInboxView() {
@@ -549,7 +550,26 @@
     try {
       const res = await getJSON("/api/actions/failures");
       actionFailureCursor = (res && res.cursor) || "";
+      showHeld(res);
     } catch (err) { console.warn("Bento: seeding action failures failed", err); }
+  }
+
+  function showHeld(res) {
+    heldActions = (res && res.held) || [];
+    renderHeld();
+  }
+
+  // A reaction lands within seconds or is held, so look every 3 seconds for a while after one. The latest restarts
+  // the clock; once it is up the usual poll takes over.
+  const REACTION_WATCH_MS = 30000;
+  let reactionWatch = null;
+  function watchReaction() {
+    clearInterval(reactionWatch);
+    const until = Date.now() + REACTION_WATCH_MS;
+    reactionWatch = setInterval(function () {
+      if (Date.now() > until) clearInterval(reactionWatch);
+      else pollActionFailures();
+    }, 3000);
   }
 
   // Poll for actions the source refused (server already rolled Bento back); toast and refresh. Covers Gmail
@@ -559,6 +579,7 @@
     try {
       const res = await getJSON("/api/actions/failures?since=" + encodeURIComponent(actionFailureCursor));
       if (res && res.cursor) actionFailureCursor = res.cursor;
+      showHeld(res);
       const failures = ((res && res.failures) || []).filter(function (f) { return !toldActionFailures.has(f.id); });
       failures.forEach(function (f) { toldActionFailures.add(f.id); });
       if (failures.length) {

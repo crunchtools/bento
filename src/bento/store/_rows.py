@@ -20,6 +20,7 @@ from bento.eml import (
     ParsedEml,
     attachment_note,
     compose_eml,
+    files_from_json,
     media_from_json,
     parse_date_utc,
     parse_display_date_utc,
@@ -132,6 +133,8 @@ class StoredMessage:
     media: tuple[dict[str, str], ...] = ()
     #: Whether this went as plain SMS/MMS, so the reader greys the reply that quotes it.
     sms: bool = False
+    #: The files on a Slack message, as ``({"id","name","mime","size","link"}, ...)``.
+    files: tuple[dict[str, str | int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -653,6 +656,7 @@ def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
         reply_to=str(row["reply_to"]) if "reply_to" in row.keys() else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         media=_media_items(str(row["media"])) if "media" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         sms=bool(row["sms"]) if "sms" in row.keys() else False,  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        files=_file_items(str(row["files"])) if "files" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
     )
 
 
@@ -660,6 +664,14 @@ def _media_items(raw: str) -> tuple[dict[str, str], ...]:
     """The stored ``media`` JSON column, defensively: a bad or empty value is no media, never a raise."""
     try:
         return media_from_json(json.loads(raw)) if raw else ()
+    except ValueError:
+        return ()
+
+
+def _file_items(raw: str) -> tuple[dict[str, str | int], ...]:
+    """The stored ``files`` JSON column, defensively: a bad or empty value is no files, never a raise."""
+    try:
+        return files_from_json(json.loads(raw)) if raw else ()
     except ValueError:
         return ()
 

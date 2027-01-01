@@ -381,11 +381,13 @@ class ActionsMixin(_Base):
         return _json(200, {"reacted": summary}, origin)
 
     def _actions_pending(self, query: dict[str, list[str]]) -> Response:
-        """The extension pulls the queued actions for one account (marked 'sent' as handed out)."""
+        """The extension pulls the queued actions for one account (marked 'sent' as handed out). ``reacts=only``
+        gives the reactions alone, ``reacts=none`` all the rest."""
         account = _str_param(query, "account", "")
         if not account:
             return _json(400, {"error": "account is required"})
-        return _json(200, {"actions": self._store.pending_actions(account)})
+        reacts = {"only": True, "none": False}.get(_str_param(query, "reacts", ""))
+        return _json(200, {"actions": self._store.pending_actions(account, reacts=reacts)})
 
     def _wake_due_source_snoozes(self) -> int:
         """Unarchive at the source each non-Gmail thread whose snooze has come due and that a snooze
@@ -402,9 +404,11 @@ class ActionsMixin(_Base):
     def _actions_pending_accounts(self) -> Response:
         """The accounts that have queued actions, without marking any sent -- so the extension
         opens a background tab only for accounts that actually need mirroring. A snooze that has come
-        due is first unarchived at the source here (the extension's frequent poll)."""
+        due is first unarchived at the source here (the extension's frequent poll). ``slack_reacts`` names the
+        Slack workspaces with a reaction waiting, which goes out apart from the rest."""
         self._wake_due_source_snoozes()
-        return _json(200, {"accounts": self._store.accounts_with_pending_actions()})
+        accounts = self._store.accounts_with_pending_actions()
+        return _json(200, {"accounts": accounts, "slack_reacts": self._store.slack_accounts_with_reacts()})
 
     def _actions_report(self, origin: str | None, body: bytes) -> Response:
         """The extension reports the outcome of each mirrored action. A Messages mirror dry-run probe
@@ -456,7 +460,15 @@ class ActionsMixin(_Base):
                 summary = self._store.complete_action(raw_id, bool(item.get("ok")), err, gmail_labels, turn=turn)
             if summary is not None:
                 done += 1
+                self._wake_for_slack_reaction(summary)
         return _json(200, {"recorded": done}, origin)
+
+    def _wake_for_slack_reaction(self, summary: dict[str, Any]) -> None:
+        """Have a Slack reaction that didn't land tried again when it is due: nothing else looks at the queue for
+        minutes, and Scott expects it within seconds."""
+        waiting = summary["action"] == "react" and summary["state"] == "queued"
+        if waiting and summary["thread_id"].startswith("slack:"):
+            self._wake_for([summary.get("due", "")])
 
     def _bodies_pending(self, query: dict[str, list[str]]) -> Response:
         """One batch of Gmail messages needing a body, newest first, for the given account."""
@@ -618,8 +630,9 @@ class ActionsMixin(_Base):
 
     def _actions_failures(self, query: dict[str, list[str]]) -> Response:
         """Actions rolled back after a refusal since ``since`` (an ISO cursor), so the UI can toast them and
-        put the rows back. Without ``since``, returns just the current cursor to seed the poll."""
+        put the rows back. Without ``since``, returns just the current cursor to seed the poll. ``held`` is what the
+        sites haven't taken yet, always in full, for the conversations to show."""
         cursor = datetime.now(UTC).isoformat()
         since = _str_param(query, "since", "")
         failures = self._store.failed_actions_since(since) if since else []
-        return _json(200, {"failures": failures, "cursor": cursor})
+        return _json(200, {"failures": failures, "cursor": cursor, "held": self._store.held_actions()})

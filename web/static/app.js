@@ -414,8 +414,9 @@ function bentoReactionCount(entry) {
 // since Messenger allows one reaction per person per message -- drop his ``mine`` off any OTHER emoji and
 // decrement it, so the new reaction REPLACES the old one rather than piling up (a2795 C02). The harvested
 // bubble reconciles it on the next refresh. Pure; returns a new list, never mutating the input.
-// ``keepsMine``: Slack lets one person add several reactions, so his others stay.
-function bentoAddReaction(reactions, emoji, keepsMine) {
+// ``replaceable`` lists the emoji that give way, for Slack: one he put on there that Bento can't pick stays. Without
+// it they all do.
+function bentoAddReaction(reactions, emoji, replaceable) {
   const list = Array.isArray(reactions) ? reactions : [];
   if (!emoji) return list.slice();
   const out = [];
@@ -429,7 +430,7 @@ function bentoAddReaction(reactions, emoji, keepsMine) {
       found = true;
       if (!entry.mine) { entry.count = count + 1; entry.mine = true; }
       out.push(entry);
-    } else if (entry.mine && !keepsMine) {
+    } else if (entry.mine && (!replaceable || replaceable.indexOf(entry.emoji) !== -1)) {
       delete entry.mine;
       if (count - 1 <= 0) continue; // he was the only one on it -> drop the pill
       entry.count = count - 1;
@@ -465,6 +466,20 @@ function bentoRemoveReaction(reactions, emoji) {
     }
   }
   return out;
+}
+
+// What a conversation says of the actions its site hasn't taken yet (``held``, from /api/actions/failures): one line
+// each, naming the service by ``label``. "" for its reason means nobody has come for it, so no tab is open. Pure.
+const BENTO_HELD_WORDS = { archive: "archiving this", unarchive: "moving this back to the inbox", trash: "deleting this",
+  delete: "deleting this", spam: "reporting this", read: "marking this read", unread: "marking this unread",
+  mute: "muting this", unmute: "unmuting this", star: "starring this", unstar: "unstarring this",
+  relabel: "changing its labels", delabel: "changing its labels", snooze: "snoozing this", unsnooze: "waking this" };
+function bentoHeldLines(held, threadId, label) {
+  return (held || []).filter(function (a) { return a && a.thread_id === threadId; }).map(function (a) {
+    const what = a.action === "react" ? "your " + a.emoji + " reaction" : BENTO_HELD_WORDS[a.action] || "a change";
+    const why = String(a.reason || "").replace(/^waiting: /, "").replace(/\.$/, "") || "Open " + label + " in Chrome and it goes out";
+    return "Waiting for " + label + ": " + what + ". " + why.charAt(0).toUpperCase() + why.slice(1) + ".";
+  });
 }
 
 // Whether Scott himself reacted with ``emoji`` on a message -- true ONLY when that emoji's entry carries the
@@ -724,6 +739,7 @@ if (typeof module !== "undefined" && module.exports) {
     mediaTiles: bentoMediaTiles,
     isAttachmentLine: bentoIsAttachmentLine,
     addReaction: bentoAddReaction,
+    heldLines: bentoHeldLines,
     removeReaction: bentoRemoveReaction,
     reactionIsMine: bentoReactionIsMine,
     selfInitial: bentoSelfInitial,

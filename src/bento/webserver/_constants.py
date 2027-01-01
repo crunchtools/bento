@@ -54,6 +54,7 @@ _GATED_EXT_PATHS: frozenset[str] = frozenset(
         "/api/enumerate/report",
         "/api/avatars/email-pending",
         "/api/avatars/email-report",
+        "/api/slack-files",
     }
 )
 

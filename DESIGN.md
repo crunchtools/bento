@@ -302,7 +302,7 @@ Snooze and mute are Bento's own functions, not the messaging platform's.
 |---|---|
 | **Snooze / unsnooze** | In Bento for every source. Also in Gmail, the one source with a snooze of its own: a thread snoozed in Bento is snoozed in Gmail until the same time. |
 | **Archive / unarchive, read / unread** | In Bento and on the platform, wherever the platform has the control, so a phone and Bento agree. On Slack, archiving a DM or group DM closes it (conversations.close) and unarchive reopens it (conversations.open); a channel has no archive, so there it stays in Bento and is never left. |
-| **Send, reply, react** | On the platform. A source without all three is not fully supported. |
+| **Send, reply, react** | On the platform. A source without all three is not fully supported. Picking another reaction replaces your last one, on Slack too: there you can have several on a message, so one you added in Slack that Bento can't pick stays. |
 | **Mute** | Low priority, since snooze covers most of the need. If it is added it gets no button of its own: it is a checkbox in the Snooze dialog, lasts until unmuted, and ends when the snooze does. |
 
 Snooze does not fully replace mute. A new message wakes a snoozed conversation

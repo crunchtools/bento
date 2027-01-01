@@ -158,7 +158,7 @@ const SLACK_CANCEL_GRACE_MS = 1500;
 // message: wait this long before returning the tab to where it was. The return itself is capped too.
 const SLACK_SETTLE_MS = 2500;
 const SLACK_RETURN_TIMEOUT_MS = 10000;
-// A read/unread mark or a reaction, once the conversation is open.
+// A read/unread mark once the conversation is open, or a reaction.
 const SLACK_ACT_TIMEOUT_MS = 15000;
 // A Slack send that had to wait is tried again this soon, not at the next alarm. Under the 30s after which Chrome
 // may stop an idle worker.
@@ -178,6 +178,11 @@ const BODIES_REPORT_MAX_BYTES = 24 * 1024 * 1024;
 // and reported here. A per-address lookupByEmail is unavailable to this token type, so the harvest
 // is the only source.
 const EMAIL_AVATARS_REPORT_PATH = "/api/avatars/email-report";
+// The contents of a file on a Slack message, which an ingest answer asked for.
+const SLACK_FILES_PATH = "/api/slack-files";
+const SLACK_FILE_TIMEOUT_MS = 30000;
+const SLACK_FILE_TRIES = 3; // for one file, for as long as the worker lives
+const SLACK_FILE_MAX_BYTES = 8 * 1024 * 1024; // the server keeps no larger one
 // After a 429 or an empty run (fetches attempted, nothing came back), pause the backfill this long
 // so we never hammer Gmail under pushback. storage.session survives worker suspension.
 const BODIES_BACKOFF_MS = 30 * 60 * 1000;
@@ -1193,6 +1198,7 @@ chrome.runtime.onMessage.addListener(function (message) {
 
 // Mirror every account's queued actions into the tabs that can carry them out.
 async function drainActions() {
+  oneAtATime(drainSlackReacts);
   if (underWay.has(drainActionsOnce)) workerDiag("action-drain", { step: "busy" });
   return oneAtATime(drainActionsOnce);
 }
@@ -1772,21 +1778,22 @@ async function sendOnSlackTab(draft, visit) {
 const SLACK_REACTION_NAMES = { "\u{1F44D}": "+1", "\u2764": "heart", "\u{1F602}": "joy", "\u{1F389}": "tada",
   "\u{1F440}": "eyes", "\u2705": "white_check_mark" };
 
+const slackReactionName = (emoji) => SLACK_REACTION_NAMES[String(emoji).replace(/\ufe0f/g, "")];
+
 // Why a try was held, as the number the diagnostic carries.
 const SLACK_HOLDS = { "no open Slack tab": 1, "no answer from the Slack tab": 2, "Slack is in use": 3,
   "no Slack workspace open in the tab": 4, "Slack didn't finish loading": 5, "Slack went quiet": 6,
-  "Slack didn't take it in time": 7, "waiting: open the Slack tab in Chrome once": 8, "Slack is being read": 9,
+  "Slack didn't take it in time": 7, "Slack is being read": 9,
   "waiting: Slack only shows a conversation as unread once another one is open": 10 }; // "waiting: " is shown to Scott
 
-// Do in Slack one thing done in Bento: mark a DM or group DM read or unread, or add or remove a reaction.
-// All of them need the conversation open, so the tab is taken there and back. It is left alone when Slack
-// already agrees with a mark, and while Scott is using it (held, and tried again shortly).
+// Do in Slack one thing done in Bento to a DM or group DM: archive it, or mark it read or unread. A mark needs the
+// conversation open, so the tab is taken there and back. It is left alone when Slack already agrees with the mark,
+// and while Scott is using it (held, and tried again shortly).
 async function actOnSlackTab(action, visit) {
-  const reacting = action.action === "react";
   const archiving = action.action === "archive" || action.action === "unarchive";
   const read = action.action === "read";
-  const conv = reacting ? action.slack_conv_id : (action.slack_conv_id || slackConversationOf(action.thread_id));
-  const diag = { action: action.id, react: reacting ? 1 : 0, read: read ? 1 : 0, archive: archiving ? 1 : 0,
+  const conv = action.slack_conv_id || slackConversationOf(action.thread_id);
+  const diag = { action: action.id, read: read ? 1 : 0, archive: archiving ? 1 : 0,
     rowKnown: 0, agreed: 0, navIssued: 0, hold: 0, strayed: 0 };
   const finish = (r) => {
     workerDiag("slack-act", Object.assign(diag, r.diag));
@@ -1796,19 +1803,16 @@ async function actOnSlackTab(action, visit) {
     diag.hold = SLACK_HOLDS[reason];
     return finish({ ok: false, retry: true, error: reason });
   };
-  const inThread = reacting && !!action.slack_root_ts && action.slack_root_ts !== action.source_message_id;
-  const ranked = await rankSlackTabs(action.account, conv, reacting);
+  const ranked = await rankSlackTabs(action.account, conv, false);
   Object.assign(diag, slackTabCounts(ranked));
   if (!ranked.length) return hold("no open Slack tab");
   const { tab, look } = ranked[0];
   if (!look) return hold("no answer from the Slack tab");
-  const unseen = "waiting: open the Slack tab in Chrome once";
-  if (inThread && !look.sized) return hold(unseen);
   if (look.busy) return hold("Slack is in use");
   if (archiving) {
     // Archive mirror: conversations.close (archive) / conversations.open (unarchive) is a same-origin API write,
-    // so the tab is NOT navigated to the conversation (unlike a read mark or a reaction, which drive the open
-    // conversation's DOM). A channel never reaches here with a conversation id -- its thread id yields "" and its
+    // so the tab is NOT navigated to the conversation (unlike a read mark, which drives the open conversation's
+    // DOM). A channel never reaches here with a conversation id -- its thread id yields "" and its
     // archive stays Bento-local -- and slack-api.js re-checks the type at the source and refuses to close one.
     if (!conv) return finish({ ok: true, diag: { skipped: 1 } });
     const waitMs = SLACK_ACT_TIMEOUT_MS + SLACK_CANCEL_GRACE_MS;
@@ -1826,29 +1830,22 @@ async function actOnSlackTab(action, visit) {
   }
   diag.rowKnown = look.unread === null ? 0 : 1;
   // Slack draws the OPEN conversation as read whatever its real state, so only another one's row counts.
-  if (!reacting && !look.open && look.unread === !read) {
+  if (!look.open && look.unread === !read) {
     diag.agreed = 1;
     return finish({ ok: true });
   }
   const priorUrl = tab.url || "";
   let left = null;
   const leave = () => left || (left = returnSlackTab(tab.id, conv, priorUrl, true)); // once, whoever asks first
-  // A message to react to is opened as a thread, its own if it isn't in one: that shows it however old it is, and
-  // its conversation beside it, which is where the page reacts when the message is drawn there.
-  // Slack's link to a message in its conversation won't do, since Slack ignores it when its last view was To-dos.
-  const root = reacting ? action.slack_root_ts || action.source_message_id : "";
-  if (reacting || read || !look.open) {
-    const target = slackDeepLink(slackWorkspaceOf(priorUrl), { slack_conv_id: conv, slack_channel: root });
+  if (read || !look.open) {
+    const target = slackDeepLink(slackWorkspaceOf(priorUrl), { slack_conv_id: conv, slack_channel: "" });
     if (!target) return hold("no Slack workspace open in the tab");
     if (look.reading) return hold("Slack is being read"); // going elsewhere would cut the read off
     diag.navIssued = 1;
     if (!(await navigateTab(tab.id, target, SLACK_SEND_TIMEOUT_MS))) return hold("Slack didn't finish loading");
-    if (reacting || !look.open) visit.returning = visit.done.then(leave);
+    if (!look.open) visit.returning = visit.done.then(leave);
   }
-  const request = reacting
-    ? { type: "BENTO_SLACK_REACT", cid: conv, root: root, ts: action.source_message_id,
-      name: SLACK_REACTION_NAMES[String(action.emoji).replace(/\ufe0f/g, "")], remove: action.remove === true }
-    : { type: "BENTO_SLACK_MARK", cid: conv, read: read };
+  const request = { type: "BENTO_SLACK_MARK", cid: conv, read: read };
   // The clock is kept here: a page that stops changing never looks at its own. Called off at the deadline, it says how
   // far it got. Its own deadline, for when that never reaches it, is when this stops listening: nothing is clicked after.
   const waitMs = SLACK_ACT_TIMEOUT_MS + SLACK_CANCEL_GRACE_MS;
@@ -1872,7 +1869,52 @@ async function actOnSlackTab(action, visit) {
   if (resp) Object.assign(diag, resp.diag);
   diag.strayed = (await tabUrl(tab.id)).indexOf("/" + conv) === -1 ? 1 : 0; // Slack opened something else
   if (!resp) return hold("Slack went quiet");
-  return hold(reacting && !look.sized ? unseen : "Slack didn't take it in time");
+  return hold("Slack didn't take it in time");
+}
+
+// Put one reaction on a Slack message, or take it off. Any tab that answers will do, even one being read or used or
+// never shown: Slack is asked directly (slack-api.js), and nothing in the page moves.
+async function reactInSlack(action) {
+  const diag = { action: action.id, react: 1, remove: action.remove ? 1 : 0, replaces: (action.replaces || []).length, hold: 0 };
+  const finish = (r) => {
+    workerDiag("slack-act", diag);
+    return { id: action.id, ok: r.ok === true, retry: !!r.retry, error: r.error || "" };
+  };
+  const hold = (reason) => {
+    diag.hold = SLACK_HOLDS[reason];
+    return finish({ retry: true, error: reason });
+  };
+  const name = slackReactionName(action.emoji);
+  if (!name) return finish({ error: "Bento can't add that emoji in Slack" });
+  const ranked = await rankSlackTabs(action.account, action.slack_conv_id, false);
+  Object.assign(diag, slackTabCounts(ranked));
+  if (!ranked.length) return hold("no open Slack tab");
+  if (!ranked[0].look) return hold("no answer from the Slack tab");
+  const { resp } = await messageTab(ranked[0].tab.id, { type: "BENTO_SLACK_REACT", account: action.account,
+    cid: action.slack_conv_id, ts: action.source_message_id, name: name, remove: action.remove === true,
+    replaces: (action.replaces || []).map(slackReactionName).filter(Boolean),
+    deadline: Date.now() + SLACK_ACT_TIMEOUT_MS }, SLACK_ACT_TIMEOUT_MS);
+  return resp ? finish(resp) : hold("Slack went quiet");
+}
+
+// Slack's reactions, in a line of their own: the rest of the queue can wait minutes on a tab, and these needn't.
+async function drainSlackReacts() {
+  let accounts;
+  try {
+    const res = await bentoFetch(ACTIONS_PENDING_ACCOUNTS_PATH);
+    if (!res.ok) return;
+    accounts = (await res.json()).slack_reacts || [];
+  } catch (err) {
+    console.warn("Bento: could not ask for the Slack reactions", err);
+    return;
+  }
+  for (const account of accounts) {
+    if (!(await openSlackTabs(account)).length) continue; // they stay queued in Bento until there is one
+    for (const action of await pendingSlackActions(account, "only")) {
+      const result = await reactInSlack(Object.assign({ account: account }, action));
+      await reportActionResults(stampTurns([result], [action]));
+    }
+  }
 }
 
 // What a Slack page says of a conversation, asked until its sidebar shows it unread or ``looks`` have been had: a page
@@ -1887,7 +1929,7 @@ async function slackShowsUnread(tabId, conv, looks) {
   return look;
 }
 
-// Sends, marks and reactions all drive the one Slack tab, so they take turns, and a turn lasts until the tab is back
+// Sends and marks drive the one Slack tab, so they take turns, and a turn lasts until the tab is back
 // where it was (``visit.returning``): starting sooner would have it pulled out from under the next one.
 // The caller gets its answer without waiting for that. ``visit.done`` settles once the answer is known.
 let slackTurn = Promise.resolve();
@@ -1912,20 +1954,22 @@ function slackConversationOf(threadId) {
   return (String(threadId || "").match(/^slack:([A-Z0-9]+)$/) || [])[1] || "";
 }
 
-// Drain one Slack account's marks and reactions. Nothing is fetched without a Slack tab open, so they
+// What is queued for one Slack account: its reactions ("only") or all the rest ("none").
+async function pendingSlackActions(address, reacts) {
+  try {
+    const res = await bentoFetch(ACTIONS_PENDING_PATH + "?account=" + encodeURIComponent(address) + "&reacts=" + reacts);
+    return res.ok ? (await res.json()).actions || [] : [];
+  } catch (err) {
+    console.warn("Bento: could not read the Slack actions", err);
+    return [];
+  }
+}
+
+// Drain one Slack account's archives and marks. Nothing is fetched without a Slack tab open, so they
 // stay queued in Bento until there is one.
 async function drainSlackActions(address) {
   if (!(await openSlackTabs(address)).length) return;
-  let actions = [];
-  try {
-    const res = await bentoFetch(ACTIONS_PENDING_PATH + "?account=" + encodeURIComponent(address));
-    if (!res.ok) return;
-    actions = (await res.json()).actions || [];
-  } catch (err) {
-    console.warn("Bento: could not read the Slack actions", err);
-    return;
-  }
-  for (const action of actions) {
+  for (const action of await pendingSlackActions(address, "none")) {
     const result = await onSlackTab((visit) => actOnSlackTab(Object.assign({ account: address }, action), visit));
     await reportActionResults(stampTurns([result], [action]));
   }
@@ -2516,6 +2560,47 @@ function requestScrape(manual) {
   });
 }
 
+// Fetch the contents of the Slack files Bento asked for (``wanted``, their ids) out of a batch it has just stored, and
+// hand them over. Only the worker can: files.slack.com lets no page read it, and takes the signed-in session's cookie.
+// One at a time. The address comes from Slack's own API and only files.slack.com is ever asked; the log has counts only.
+let slackFileLine = Promise.resolve();
+const slackFileTries = new Map(); // file id -> how often it has failed
+function fetchSlackFiles(rows, wanted) {
+  const files = rows.flatMap((row) => (Array.isArray(row.files) ? row.files : []).map((f) => ({ ...f, message: row.source_message_id })))
+    .filter((f) => wanted.includes(f.id) && f.url && (slackFileTries.get(f.id) || 0) < SLACK_FILE_TRIES);
+  if (!files.length) return slackFileLine;
+  slackFileLine = slackFileLine.then(async () => {
+    let stored = 0;
+    for (const file of files) {
+      try {
+        const res = await bentoFetch(SLACK_FILES_PATH, { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: file.message, id: file.id, data: await slackFileContents(file) }) });
+        if (!res.ok || !(await res.json()).stored) throw new Error("Bento didn't keep it");
+        stored += 1;
+      } catch (err) {
+        slackFileTries.set(file.id, (slackFileTries.get(file.id) || 0) + 1);
+        console.warn("Bento: a Slack file could not be fetched", err);
+      }
+    }
+    workerDiag("slack-files", { asked: files.length, stored: stored });
+  });
+  return slackFileLine;
+}
+
+// One Slack file's contents in base64. Signed out, Slack answers with its sign-in page instead of the file.
+async function slackFileContents(file) {
+  if (new URL(file.url).origin !== "https://files.slack.com") throw new Error("not a Slack file");
+  const res = await fetch(file.url, { credentials: "include", signal: AbortSignal.timeout(SLACK_FILE_TIMEOUT_MS) });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const page = /^text\/html/i.test(res.headers.get("content-type") || "") && !/^text\/html/i.test(file.mime || "");
+  if (page || new URL(res.url).origin !== "https://files.slack.com") throw new Error("Slack answered with a page");
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length > SLACK_FILE_MAX_BYTES) throw new Error("too big");
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+
 // A content script has scraped a batch: POST it to Bento.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_BATCH") return;
@@ -2549,6 +2634,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         result && typeof result.new === "number" ? result.new : 0;
       // Quiet feedback for automatic syncs: flash the count on the badge.
       sendResponse({ ok: true, stored: stored });
+      fetchSlackFiles(payload.messages, (result && result.files_wanted) || []);
       showBadge(String(stored), BADGE_OK_COLOR);
       setTimeout(function () {
         chrome.action.setBadgeText({ text: "" });

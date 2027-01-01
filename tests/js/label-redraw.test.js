@@ -60,6 +60,7 @@ function page({ has = [], search = false, open = true } = {}) {
     postJSON: (url, body) => new Promise((resolve, reject) => {
       seen.posts.push({ url, body, land: resolve, refuse: () => reject(new Error("HTTP 500")) });
     }),
+    renderHeld: () => undefined,
     console: { warn() {} }, encodeURIComponent, Date, setTimeout, clearTimeout,
   };
   const ctx = vm.createContext(sandbox);

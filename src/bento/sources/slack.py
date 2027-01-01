@@ -28,7 +28,7 @@ SLACK = SourceDescriptor(
         "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
         "reply": "native",
         "react": "native",
-        "open_attachments": "native",  # images in the open conversation, captured to /api/media (S14)
+        "open_attachments": "native",  # the API names them, the extension fetches the contents (a2903)
         "spam": "n/a",
         "delete": "n/a",
         "mute": "n/a",

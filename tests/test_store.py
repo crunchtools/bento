@@ -4735,17 +4735,114 @@ def test_a_slack_reaction_that_could_not_land_is_refused(store: Store) -> None:
     assert store.pending_actions("workspace") == []
 
 
-def test_slack_reactions_add_up_and_a_refused_one_is_taken_back(store: Store) -> None:
+def _slack_react(store: Store, emoji: str, remove: bool = False) -> dict[str, Any]:
+    summary = store.queue_messenger_react("slack:D1", "1735241234.001200", emoji, remove=remove)
+    assert summary is not None
+    return summary
+
+
+def test_a_slack_reaction_changed_before_it_went_out_sends_only_the_last(store: Store) -> None:
+    ts = "1735241234.001200"
+    _slack_reactable(store, "D1", ts, reactions='[{"emoji":":eyes:","count":1,"mine":true}]', reactions_read=True)
+    _slack_react(store, "👍")
+    _slack_react(store, "🎉")
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["🎉"]
+    [entry] = store.pending_actions("workspace")
+    # The 👀 Slack still has comes off too, though it was the 👍 that replaced it.
+    assert (entry["emoji"], sorted(entry["replaces"])) == ("🎉", sorted(["👍", "👀"]))
+    for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals
+        store.complete_action(entry["id"], ok=False, error="refused")
+        store.pending_actions("workspace")
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀"]  # Slack never saw the 👍
+
+
+def test_a_slack_reaction_on_its_way_is_replaced_once_it_lands_or_not(store: Store) -> None:
     ts = "1735241234.001200"
     _slack_reactable(store, "D1", ts)
-    store.queue_messenger_react("slack:D1", ts, "👀")
-    second = store.queue_messenger_react("slack:D1", ts, "✅")
-    assert second is not None
-    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀", "✅"]  # both his: Slack allows several
-    for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals
-        store.pending_actions("workspace")
-        store.complete_action(second["id"], ok=False, error="refused")
-    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀"]
+    first = _slack_react(store, "👍")
+    store.pending_actions("workspace")
+    second = _slack_react(store, "🎉")
+    held = store.hold_action_not_ready(first["id"], "Slack went quiet")
+    assert held is not None and held["state"] == "done"  # given up for the newer one, never sent after it
+    [entry] = store.pending_actions("workspace")
+    assert (entry["id"], entry["replaces"]) == (second["id"], ["👍"])
+
+
+def test_a_slack_reaction_taken_back_before_it_went_out_still_takes_off_what_it_replaced(store: Store) -> None:
+    ts = "1735241234.001200"
+    _slack_reactable(store, "D1", ts, reactions='[{"emoji":":eyes:","count":1,"mine":true}]', reactions_read=True)
+    _slack_react(store, "👍")
+    _slack_react(store, "👍", remove=True)
+    assert _slack_reactions(store, ts) == []
+    [entry] = store.pending_actions("workspace")
+    assert (entry["emoji"], entry["remove"], entry["replaces"]) == ("👍", True, ["👀"])
+
+
+def test_a_slack_reaction_leaves_others_and_his_own_custom_one_alone(store: Store) -> None:
+    ts = "1735241234.001200"
+    stored = '[{"emoji":":eyes:","count":1},{"emoji":":party-parrot:","count":1,"mine":true}]'
+    _slack_reactable(store, "D1", ts, reactions=stored, reactions_read=True)
+    _slack_react(store, "✅")
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀", ":party-parrot:", "✅"]
+    [entry] = store.pending_actions("workspace")
+    assert entry["replaces"] == []
+
+
+def test_a_read_from_before_a_slack_reaction_changed_does_not_bring_the_old_one_back(store: Store) -> None:
+    ts = "1735241234.001200"
+    before = '[{"emoji":":eyes:","count":1,"mine":true}]'
+    _slack_reactable(store, "D1", ts, reactions=before, reactions_read=True)
+    _slack_react(store, "✅")
+    _slack_reactable(store, "D1", ts, reactions=before, reactions_read=True)
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["✅"]
+
+
+def test_slack_reactions_are_handed_out_apart_from_the_rest(store: Store) -> None:
+    ts = "1735241234.001200"
+    _slack_reactable(store, "D1", ts)
+    reaction = _slack_react(store, "👍")
+    read = store.perform_action("unread", "slack:D1")
+    assert read is not None and read["state"] == "queued"
+    assert store.slack_accounts_with_reacts() == ["workspace"]
+    assert [a["id"] for a in store.pending_actions("workspace", reacts=False)] == [read["id"]]
+    assert [a["id"] for a in store.pending_actions("workspace", reacts=True)] == [reaction["id"]]
+    assert store.slack_accounts_with_reacts() == []
+
+
+def test_a_held_action_is_listed_with_its_reason_until_it_lands(store: Store) -> None:
+    _slack_reactable(store, "D1", "1735241234.001200")
+    reaction = _slack_react(store, "👍")
+    assert store.held_actions() == []  # just asked for
+    with store._tx():
+        store._conn.execute("UPDATE actions SET created_at = '2026-01-01T00:00:00+00:00'")
+    assert [(h["id"], h["reason"]) for h in store.held_actions()] == [(reaction["id"], "")]  # nobody came for it
+    store.pending_actions("workspace")
+    held = store.hold_action_not_ready(reaction["id"], "no open Slack tab")
+    assert held is not None and held["due"] > ""
+    listed = {"id": reaction["id"], "action": "react", "thread_id": "slack:D1", "reason": "no open Slack tab"}
+    assert store.held_actions() == [{**listed, "emoji": "👍"}]
+    with store._tx():
+        store._conn.execute("UPDATE actions SET retry_after = ''")
+    store.pending_actions("workspace")
+    assert [h["id"] for h in store.held_actions()] == [reaction["id"]]  # being tried again
+    store.complete_action(reaction["id"], ok=True)
+    assert store.held_actions() == []
+
+
+def test_slack_recipients_offer_his_own_dm_by_his_name(store: Store) -> None:
+    def said(tid: str, ts: str, account: str = "workspace", **extra: Any) -> None:
+        message = IngestMessage(source="slack", source_message_id=ts, source_thread_id=tid, chip="DM", **extra)
+        store.upsert_messages(account, [message])
+
+    said("DME", "1735241234.000100", from_name="Scott McCarty", from_address="self", to="me")
+    said("DME", "1735241235.000100", from_name="", from_address="self", to="me")
+    said("DJO", "1735241236.000100", from_name="Scott McCarty", from_address="self", to="Jo Park")
+    said("DTO", "1735241237.000100", from_name="Tom Reed", to="me")  # only Tom has written: not a note to himself
+    offered = {r["name"]: r["thread_id"] for r in store.recipients("slack", account="workspace")}
+    assert offered == {"Scott McCarty (you)": "slack:DME", "Jo Park": "slack:DJO"}
+    assert [r["thread_id"] for r in store.recipients("slack", account="workspace", q="scott")] == ["slack:DME"]
+    said("DNN", "1735241238.000100", account="other", from_address="self", to="me")  # his name isn't known there
+    assert store.recipients("slack", account="other") == [{"name": "Me (you)", "thread_id": "slack:DNN"}]
 
 
 def test_slack_says_whose_reaction_it_is(store: Store) -> None:

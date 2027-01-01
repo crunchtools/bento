@@ -1291,14 +1291,18 @@ class InboxMixin(_Base):
 
     def _slack_recipients(self, account: str = "", limit: int = 2000) -> list[dict[str, object]]:
         """Known Slack conversations for the compose picker, each {name, thread_id}. A channel's name
-        is its ``#name`` chip; a DM / group DM's name is its counterparts (the to_line), never self.
+        is its ``#name`` chip; a DM / group DM's name is its counterparts (the to_line), and Scott's DM with himself
+        is his own name and "(you)", as Slack lists it: only there is a line of his own addressed to him.
         Only top-level conversations (``slack:<conv>``, no root-ts dot) are offered -- a channel-thread
         is not a new-message target. Filtered to ``account`` (a workspace) when given (empty = any)."""
+        me = self.self_identity().get("name", "")
         with self._lock:
             rows = self._conn.execute(
                 "SELECT m.thread_id AS tid, MAX(m.chip) AS chip,"
                 " (SELECT c.to_line FROM messages c WHERE c.thread_id = m.thread_id AND c.source = 'slack'"
-                "    AND TRIM(c.to_line) <> '' ORDER BY c.rowid DESC LIMIT 1) AS to_line"
+                "    AND TRIM(c.to_line) <> '' ORDER BY c.rowid DESC LIMIT 1) AS to_line,"
+                " (SELECT c.from_name FROM messages c WHERE c.thread_id = m.thread_id AND c.from_address = 'self'"
+                "    AND LOWER(TRIM(c.to_line)) = 'me' ORDER BY c.from_name = '', c.rowid DESC LIMIT 1) AS self_name"
                 " FROM messages m WHERE m.source = 'slack' AND m.thread_id NOT LIKE '%.%'"
                 " AND (? = '' OR m.account = ?)"
                 " GROUP BY m.thread_id"
@@ -1310,6 +1314,8 @@ class InboxMixin(_Base):
             chip = str(row["chip"] or "")
             if chip.startswith("#"):
                 name = chip  # a channel: the chip IS the name
+            elif row["self_name"] is not None:
+                name = (str(row["self_name"]).strip() or me or "Me") + " (you)"
             else:
                 others = [p.strip() for p in str(row["to_line"] or "").split(",")]
                 name = ", ".join(p for p in others if p and p.casefold() != "me")
@@ -1599,7 +1605,7 @@ class InboxMixin(_Base):
         if parsed["has_attachment"]:
             clauses += (
                 " AND m.thread_id IN (SELECT thread_id FROM messages"
-                " WHERE eml LIKE '%Content-Disposition: attachment%')"
+                " WHERE files <> '' OR eml LIKE '%Content-Disposition: attachment%')"
             )
         if parsed["after"]:
             clauses += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"

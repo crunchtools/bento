@@ -604,6 +604,13 @@ body { margin: 0; }
   flex: 0 0 auto;
 }
 .bento-panel__labels:empty { display: none; }
+/* Actions the open conversation's site hasn't taken yet, one line each, between the header and the messages. */
+.bento-held {
+  padding: 0.5rem var(--pf-t--global--spacer--md, 1rem);
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #c7c7c7);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+}
 
 /* Gmail-style detail header: the action row holds the message toolbar full-width (back arrow +
  * actions + "N of M"); the subject block sits below it, above the scrolling messages. */

@@ -120,6 +120,9 @@ class IngestMessage:
     #: What a Messenger bubble carries besides text: ``({"kind", "url", "title"}, ...)`` with kind one of
     #: ``MEDIA_KINDS``; only a shared link has a url. ``()`` when none.
     media: tuple[dict[str, str], ...] = ()
+    #: The files Slack says are on a message: ``({"id", "name", "mime", "size", "link"}, ...)``, ``link`` being where
+    #: Slack shows the file. Their contents come later, by id (see store.media). ``()`` when none.
+    files: tuple[dict[str, str | int], ...] = ()
     #: The ``source_message_id`` this same bubble carried while Messenger was still sending it; the store
     #: drops a row kept under it. Not stored; a transient ingest hint. "" when there was none.
     supersedes: str = ""
@@ -194,6 +197,7 @@ class IngestMessage:
             e2ee=bool(raw.get("e2ee")),
             reply_to=text("reply_to"),
             media=media_from_json(raw.get("media")),
+            files=files_from_json(raw.get("files")) if source == "slack" else (),
             supersedes=text("supersedes"),
             sms=bool(raw.get("sms")),
             reactions_read=bool(raw.get("reactions_read")),
@@ -239,6 +243,27 @@ def media_from_json(value: object) -> tuple[dict[str, str], ...]:
         safe = isinstance(url, str) and len(url) <= MEDIA_MAX_URL and url.lower().startswith(("http://", "https://"))
         words = title[:300] if isinstance(title, str) else ""
         out.append({"kind": item["kind"], "url": str(url) if safe else "", "title": words})
+    return tuple(out)
+
+
+def files_from_json(value: object) -> tuple[dict[str, str | int], ...]:
+    """A Slack message's ``files`` from an ingest batch or the stored column, coerced to clean ``{id, name, mime,
+    size, link}`` entries. Drops one without a Slack file id, blanks a link that isn't Slack's own, and never
+    raises."""
+    out: list[dict[str, str | int]] = []
+    for item in value[:MEDIA_MAX_PER_MESSAGE] if isinstance(value, list) else []:
+        if not isinstance(item, dict) or not re.fullmatch(r"F[A-Z0-9]{2,30}", str(item.get("id"))):
+            continue
+        name, mime, size, link = (item.get(key) for key in ("name", "mime", "size", "link"))
+        out.append(
+            {
+                "id": str(item["id"]),
+                "name": (name.strip()[:300] if isinstance(name, str) else "") or "file",
+                "mime": mime[:100] if isinstance(mime, str) else "",
+                "size": size if type(size) is int and size > 0 else 0,
+                "link": link if isinstance(link, str) and re.match(r"https://[a-z0-9.-]+\.slack\.com/", link) else "",
+            }
+        )
     return tuple(out)
 
 

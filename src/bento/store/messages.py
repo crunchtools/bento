@@ -331,6 +331,7 @@ class MessagesMixin(_Base):
         changes, so a later reconcile bug can be undone surgically."""
         threads: set[str] = set()
         spoke: set[str] = set()  # threads where a message of Scott's own is stored for the first time in this batch
+        filed: set[str] = set()  # threads where a stored message turned out to carry files -> re-sent likewise
         departed: set[str] = set()  # threads a re-threaded message LEFT this batch -> re-sent on the next delta
         new_count = 0
         # Scott's own profile name (from his sent Gmail), read before the lock since self_identity() takes it.
@@ -464,7 +465,7 @@ class MessagesMixin(_Base):
                     "SELECT thread_id, from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox, unread,"
                     " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
-                    " expected_count, received_at, photos, request, e2ee, reply_to, media"
+                    " expected_count, received_at, photos, request, e2ee, reply_to, media, files"
                     " FROM messages WHERE message_id = ?",
                     (message_id,),
                 ).fetchone()
@@ -678,6 +679,12 @@ class MessagesMixin(_Base):
                 # A bubble read before its card drew names the kind alone; that never replaces a stored link.
                 if existing is not None and not any(item["url"] or item["title"] for item in message.media):
                     media = str(existing["media"] or "") or media
+                # Files are kept the same way: the page's own scrape and a search may not name them.
+                files = json.dumps(message.files, ensure_ascii=False) if message.files else ""
+                if existing is not None and files != str(existing["files"]):
+                    if files:
+                        filed.add(thread_id)
+                    files = files or str(existing["files"])
                 self._conn.execute(
                     """
                     INSERT INTO messages (
@@ -685,8 +692,8 @@ class MessagesMixin(_Base):
                         to_line, subject, date_raw, snippet, body_text, body_html,
                         eml, received_at, ts_utc, in_inbox, inbox_reason, inbox_changed_at, unread,
                         reactions, chip, permalink, avatar_url, expected_count, photos, request, e2ee, reply_to,
-                        media, sms
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        media, sms, files
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(message_id) DO UPDATE SET
                         thread_id=excluded.thread_id, source=excluded.source,
                         account=excluded.account,
@@ -709,7 +716,8 @@ class MessagesMixin(_Base):
                         e2ee=excluded.e2ee,
                         reply_to=excluded.reply_to,
                         media=excluded.media,
-                        sms=excluded.sms
+                        sms=excluded.sms,
+                        files=excluded.files
                     """,
                     (
                         message_id,
@@ -742,6 +750,7 @@ class MessagesMixin(_Base):
                         reply_to,
                         media,
                         int(message.sms),
+                        files,
                     ),
                 )
                 # Most of a scrape is messages Bento already holds unchanged: their index row stands.
@@ -792,8 +801,8 @@ class MessagesMixin(_Base):
             # are in `threads` and already re-sent with a fresh row), so a client drops the departed row from
             # that thread's cached detail rather than keeping the contaminated copy; a thread emptied by the move
             # is tombstoned instead (a2795).
-            for left in departed - threads:
-                self._mark_thread_departed_locked(left, account)
+            for changed in (departed - threads) | filed:
+                self._mark_thread_departed_locked(changed, account)
             # A thread that just received a message is alive again: drop any tombstone so the feed stops
             # reporting it gone (a re-homed message resurrecting its target, or a re-ingest after a repair).
             self._conn.executemany("DELETE FROM thread_tombstones WHERE thread_id = ?", [(t,) for t in threads])
@@ -854,7 +863,9 @@ class MessagesMixin(_Base):
             undo = json.loads(row["undo"] or "{}")
             react = undo.get("react") or {}
             for message_id in undo.get("reactions_restore") or {}:
-                clicks.setdefault(message_id, []).append((str(react.get("emoji")), bool(react.get("remove"))))
+                clicked = clicks.setdefault(message_id, [])
+                clicked.append((str(react.get("emoji")), bool(react.get("remove"))))
+                clicked += [(str(emoji), True) for emoji in react.get("replaces") or []]
         return clicks
 
     def _unread_locked(

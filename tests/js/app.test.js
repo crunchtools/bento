@@ -5,7 +5,7 @@
 const { test, mock } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, reactionReactors, isSingleEmoji, _setSources } = require("../../web/static/app.js");
+const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, heldLines, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, reactionReactors, isSingleEmoji, _setSources } = require("../../web/static/app.js");
 
 // The source declarations as GET /api/sources serves them (bento.sources), loaded once so every control
 // reads the capability table instead of a source name (spec 003 §3.7, S10/D1). Only the fields the web
@@ -427,6 +427,7 @@ const { textSendsToShow, textSendBubble, queueText } = require("../../web/static
 // draw their icon + wording from, so the real BENTO_ACTIONS is what the reader toolbar renders here (a2885).
 const { BENTO_ACTIONS, BENTO_BULK_ORDER } = require("../../web/static/app-helpers.js");
 global.BENTO_ACTIONS = BENTO_ACTIONS;
+global.watchReaction = () => undefined; // app-actions.js
 const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
 
 test("reader toolbar renders the shared BENTO_ACTIONS set (a2885: one source of truth with the list bulk toolbar)", () => {
@@ -856,6 +857,17 @@ test("thread card (Gmail): each attached file is a named link that opens in a ne
     files.map((f) => [f.name, f.url, "_blank"]));
 });
 
+test("thread card (Slack): a file Bento has opens here, and one it hasn't opens in Slack", () => {
+  const link = "https://acme.slack.com/files/U1/F2/big.zip";
+  const files = [{ name: "notes.txt", url: "/api/attachment?id=slack%3A1.2&n=0", link: "https://acme.slack.com/files/U1/F1/notes.txt" },
+    { name: "big.zip", url: "", link }, { name: "gone.bin", url: "", link: "" }];
+  const card = renderMessageCard({ source: "slack", from_name: "Bo", message_id: "slack:1.2", files }, true, false);
+  const shown = [];
+  (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") shown.push(c); walk(c); }); })(card);
+  assert.deepEqual(shown.map((n) => [n.textContent, n.href]), [["notes.txt", files[0].url],
+    ["big.zip (opens in Slack)", link], ["gone.bin (too big for Bento; open in Slack)", ""]]);
+});
+
 test("thread card (Gmail): a file Bento couldn't hold is named, and says where it is instead of opening empty", () => {
   const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", files: [{ name: "film.mov", url: "" }] }, true, false);
   const shown = [];
@@ -1071,9 +1083,25 @@ test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", ()
   assert.equal(gmailThreadUrl({ thread_id: "" }), "");
 });
 
-test("addReaction: on Slack his other reactions stay, as Slack allows several", () => {
-  assert.deepEqual(addReaction([{ emoji: "\u{1F440}", count: 1, mine: true }], "\u2705", true),
-    [{ emoji: "\u{1F440}", count: 1, mine: true }, { emoji: "\u2705", count: 1, mine: true }]);
+test("addReaction: on Slack a pick replaces what Bento can pick, not one he put on there", () => {
+  const his = [{ emoji: "\u{1F440}", count: 1, mine: true }, { emoji: ":party-parrot:", count: 1, mine: true }];
+  assert.deepEqual(addReaction(his, "\u2705", ["\u{1F440}", "\u2705"]),
+    [{ emoji: ":party-parrot:", count: 1, mine: true }, { emoji: "\u2705", count: 1, mine: true }]);
+});
+
+test("heldLines: the open conversation's own, each naming the service, what waits and why", () => {
+  const held = [
+    { action: "react", thread_id: "slack:D1", emoji: "\u{1F389}", reason: "no answer from the Slack tab" },
+    { action: "unread", thread_id: "slack:D1", emoji: "", reason: "waiting: Slack only shows a conversation as unread once another one is open" },
+    { action: "archive", thread_id: "slack:D1", emoji: "", reason: "" },
+    { action: "read", thread_id: "slack:D2", emoji: "", reason: "" },
+  ];
+  assert.deepEqual(heldLines(held, "slack:D1", "Slack"), [
+    "Waiting for Slack: your \u{1F389} reaction. No answer from the Slack tab.",
+    "Waiting for Slack: marking this unread. Slack only shows a conversation as unread once another one is open.",
+    "Waiting for Slack: archiving this. Open Slack in Chrome and it goes out.",
+  ]);
+  assert.deepEqual(heldLines(undefined, "slack:D1", "Slack"), []);
 });
 
 test("addReaction: marks the emoji mine and replaces my previous reaction (one per person), never mutates (a2795 C02)", () => {

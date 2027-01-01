@@ -960,80 +960,34 @@ test("look: signed-in is true with a workspace token, false without, null when t
 
 // --- reactions ------------------------------------------------------------------------------------------
 
-function pillNode(name, mine, clicks) {
-  const pill = new Node({ tag: "button", "data-qa": "reactji", class: "c-reaction", "aria-pressed": mine ? "true" : "false" },
-    [new Node({ tag: "img", class: "c-emoji", "data-stringify-emoji": name })]);
-  pill.click = () => { clicks.push("pill"); pill.attrs["aria-pressed"] = pill.attrs["aria-pressed"] === "true" ? "false" : "true"; };
-  return pill;
-}
-// A message Slack can react on: hover draws the toolbar, its button the picker, a search the emoji (with a
-// near-miss first), and picking one adds Scott's pill.
-function reactableMessage(page, clicks, pills) {
-  const content = new Node({ "data-qa": "message_content" });
-  const bar = new Node({ class: "c-reaction_bar" }, pills || []);
-  const el = page.root.append(new Node({ "data-qa": "message_container", "data-ts": ROOT }, [content, bar]));
-  const add = new Node({ "data-qa": "add_reaction" });
-  content.dispatchEvent = (e) => { if (e.type === "mouseover") el.append(add); };
-  add.click = () => {
-    const search = new FakeInput({ "data-qa": "emoji_picker_input" });
-    const picker = page.root.append(new Node({ "data-qa": "emoji-picker" }, [search]));
-    search.dispatchEvent = () => ["tada1", search.value].forEach((name) => {
-      const item = picker.append(new Node({ "data-qa": "emoji_list_item", "data-name": name }));
-      item.click = () => { clicks.push(name); picker.remove(); bar.append(pillNode(":" + name + ":", true, clicks)); };
-    });
-  };
-  return el;
-}
-const react = (page, want) => {
-  const got = { reply: null };
-  page.listen(Object.assign({ type: "BENTO_SLACK_REACT", cid: DM, root: "", ts: ROOT, name: "tada", remove: false }, want),
-    (r) => { got.reply = r; });
-  for (let i = 0; i < 6; i++) page.mutate(() => {});
-  return got.reply;
-};
-
-test("react: a new emoji is picked by its exact name, once", () => {
-  const page = slackPage({ conv: DM });
-  const clicks = [];
-  reactableMessage(page, clicks);
-  assert.equal(react(page).ok, true);
-  assert.deepEqual(clicks, ["tada"]);
-  assert.equal(page.observers.size, 0);
+const reactThrough = (react) => new Promise((resolve) => {
+  const page = slackPage({ api: { reading: () => false, allTeams: () => [], react } });
+  page.listen({ type: "BENTO_SLACK_REACT", cid: DM, ts: ROOT, name: "tada", replaces: [] }, resolve);
 });
 
-test("react: an emoji someone else used is joined, and his own removed, by its pill", () => {
-  for (const [mine, remove] of [[false, false], [true, true]]) {
-    const page = slackPage({ conv: DM });
-    const clicks = [];
-    reactableMessage(page, clicks, [pillNode(":tada::skin-tone-3:", mine, clicks)]);
-    assert.equal(react(page, { remove }).ok, true);
-    assert.deepEqual(clicks, ["pill"]);
-  }
+test("react: Slack's answer is passed on; only its own no is final", async () => {
+  const refuse = (code, refused) => async () => { throw Object.assign(new Error("Bento: Slack reactions.add: " + code), { code, refused }); };
+  assert.deepEqual(plain(await reactThrough(async () => undefined)), { ok: true, error: "" });
+  const final = plain(await reactThrough(refuse("message_not_found", true)));
+  assert.deepEqual(final, { ok: false, retry: false, error: "Slack reactions.add: message_not_found" });
+  assert.equal((await reactThrough(refuse("ratelimited", true))).retry, true);
+  assert.equal((await reactThrough(refuse("timed out"))).retry, true);
 });
 
-test("react: already as asked is left alone, so asking twice never undoes it", () => {
-  const clicks = [];
-  const has = slackPage({ conv: DM });
-  reactableMessage(has, clicks, [pillNode(":tada:", true, clicks)]);
-  assert.equal(react(has).ok, true);
-  const hasNot = slackPage({ conv: DM });
-  reactableMessage(hasNot, clicks, [pillNode(":tada:", false, clicks)]); // someone else's stays
-  assert.equal(react(hasNot, { remove: true }).ok, true);
-  assert.deepEqual(clicks, []);
+test("react: waits for a page whose Slack API hasn't loaded", () => {
+  let reply = null;
+  slackPage({}).listen({ type: "BENTO_SLACK_REACT", cid: DM, ts: ROOT, name: "tada" }, (r) => { reply = r; });
+  assert.deepEqual(plain(reply), { ok: false, retry: true, error: "Slack is still loading" });
 });
 
-test("react: nothing is touched on another conversation, another thread, or with an unknown emoji", () => {
-  const clicks = [];
-  const elsewhere = slackPage(); // showing CHAN
-  reactableMessage(elsewhere, clicks);
-  assert.equal(react(elsewhere), null);
-  const wrongThread = slackPage({ conv: DM, threadRoot: "1735240000.000100" });
-  reactableMessage(wrongThread, clicks);
-  assert.equal(react(wrongThread, { root: "1735240000.000900" }), null);
-  const unknown = slackPage({ conv: DM });
-  reactableMessage(unknown, clicks);
-  assert.equal(react(unknown, { name: undefined }).ok, false);
-  assert.deepEqual(clicks, []);
+test("mark: called off, it says how far it got and never clicks again", () => {
+  const page = unshownPage();
+  const replies = [];
+  page.listen({ type: "BENTO_SLACK_MARK", id: 5, cid: DM, read: false }, (r) => replies.push(plain(r)));
+  page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 4 }); // another job's
+  assert.equal(replies.length, 0);
+  page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 5 });
+  assert.deepEqual([replies.length, replies[0].ok, replies[0].calledOff, page.observers.size], [1, false, true, 0]);
 });
 
 // A tab that has never been shown, as read from one (a2805): the conversation is drawn, but the thread pane holds only
@@ -1043,93 +997,6 @@ function unshownPage(opts) {
   page.root.append(new Node({ "data-qa": "threads_flexpane" }, [new Node({ "data-qa": "flexpane_body" }, [new Node({})])]));
   return page;
 }
-
-test("react: in a tab never shown, a message that isn't in a thread is reached in its conversation", () => {
-  const page = unshownPage();
-  const clicks = [];
-  reactableMessage(page, clicks);
-  assert.equal(react(page, { root: ROOT }).ok, true);
-  assert.deepEqual(clicks, ["tada"]);
-});
-
-test("react: the conversation's copy is used over the pane's, and the pane's when there is no other", () => {
-  const paneCopy = (page, clicks) => {
-    const el = reactableMessage(page, clicks);
-    el.remove();
-    page.root.append(new Node({ "data-qa": "threads_flexpane" })).append(el);
-  };
-  for (const both of [true, false]) {
-    const page = slackPage({ conv: DM });
-    const [inPane, inConversation] = [[], []];
-    paneCopy(page, inPane);
-    if (both) reactableMessage(page, inConversation);
-    assert.equal(react(page, { root: ROOT }).ok, true);
-    assert.deepEqual([inPane, inConversation], both ? [[], ["tada"]] : [["tada"], []]);
-  }
-});
-
-test("react: a thread's reply is never looked for outside its thread", () => {
-  const page = unshownPage();
-  const clicks = [];
-  reactableMessage(page, clicks); // also shown in the conversation
-  assert.equal(react(page, { root: "1735240000.000100" }), null);
-  assert.deepEqual(clicks, []);
-});
-
-test("react: an emoji picker that never opens is told apart from a toolbar that never came", () => {
-  for (const toolbar of [true, false]) {
-    const page = unshownPage();
-    const el = reactableMessage(page, []);
-    if (!toolbar) el.children[0].dispatchEvent = () => {};
-    const got = { reply: null };
-    page.listen({ type: "BENTO_SLACK_REACT", id: 5, cid: DM, root: ROOT, ts: ROOT, name: "tada" }, (r) => { got.reply = r; });
-    const add = el.querySelector('[data-qa="add_reaction"]');
-    if (add) add.click = () => {};
-    for (let i = 0; i < 6; i++) page.mutate(() => {});
-    page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 5 });
-    assert.deepEqual(plain(got.reply.diag), { messageFound: 1, toolbarShown: toolbar ? 1 : 0, pickerOpened: 0, reacted: 0 });
-  }
-});
-
-test("react: a message Slack draws anew is pointed at again", () => {
-  const page = slackPage({ conv: DM });
-  const clicks = [];
-  const first = reactableMessage(page, clicks);
-  first.children[0].dispatchEvent = () => {}; // its toolbar never comes
-  const got = { reply: null };
-  page.listen({ type: "BENTO_SLACK_REACT", id: 5, cid: DM, root: ROOT, ts: ROOT, name: "tada" }, (r) => { got.reply = r; });
-  page.mutate(() => { first.remove(); reactableMessage(page, clicks); });
-  for (let i = 0; i < 6; i++) page.mutate(() => {});
-  assert.equal(got.reply.ok, true);
-  assert.deepEqual(clicks, ["tada"]);
-});
-
-test("calling off an action leaves a send with the same number running, and the other way round", () => {
-  for (const job of ["send", "act"]) {
-    const page = slackPage({ conv: DM });
-    const send = page.send({ slack_channel: ROOT }); // waits for a thread that isn't open; draft 1
-    const act = { reply: null };
-    page.listen({ type: "BENTO_SLACK_REACT", id: 1, cid: DM, root: ROOT, ts: ROOT, name: "tada" }, (r) => { act.reply = r; });
-    page.tell({ type: "BENTO_CANCEL_SLACK", job, id: 1 });
-    assert.deepEqual([send.reply === null, act.reply === null], [job === "act", job === "send"]);
-  }
-});
-
-test("react and mark: called off, it says how far it got and never clicks again", () => {
-  for (const type of ["BENTO_SLACK_REACT", "BENTO_SLACK_MARK"]) {
-    const page = unshownPage();
-    const clicks = [];
-    const replies = [];
-    page.listen({ type, id: 5, cid: DM, root: ROOT, ts: ROOT, name: "tada", read: false }, (r) => replies.push(plain(r)));
-    page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 4 }); // another job's
-    assert.equal(replies.length, 0);
-    page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 5 });
-    assert.deepEqual([replies.length, replies[0].ok, replies[0].calledOff, page.observers.size], [1, false, true, 0]);
-    reactableMessage(page, clicks); // Slack draws it at last
-    for (let i = 0; i < 6; i++) page.mutate(() => {});
-    assert.deepEqual([clicks, replies.length], [[], 1]);
-  }
-});
 
 test("send: a thread reply in a tab never shown types nothing, least of all in the conversation's composer", () => {
   const page = unshownPage({ conv: CHAN });
@@ -1142,8 +1009,11 @@ test("send: a thread reply in a tab never shown types nothing, least of all in t
 
 test("scrape: reactions say which are Scott's, and that they are all of them", () => {
   const page = slackPage({ conv: DM });
-  reactableMessage(page, [], [pillNode(":tada:", true, []), pillNode(":eyes:", false, [])])
-    .append(new Node({ "data-qa": "message_sender_name", text: "Alex Rivera" }));
+  const pill = (name, mine) => new Node({ tag: "button", "data-qa": "reactji", class: "c-reaction", "aria-pressed": mine ? "true" : "false" },
+    [new Node({ tag: "img", class: "c-emoji", "data-stringify-emoji": name })]);
+  page.root.append(new Node({ "data-qa": "message_container", "data-ts": ROOT }, [
+    new Node({ "data-qa": "message_sender_name", text: "Alex Rivera" }), new Node({ "data-qa": "message_content" }),
+    new Node({ class: "c-reaction_bar" }, [pill(":tada:", true), pill(":eyes:", false)])]));
   const message = plain(page.scrape().messages[0]);
   assert.deepEqual(message.reactions, [{ emoji: ":tada:", count: 1, mine: true }, { emoji: ":eyes:", count: 1 }]);
   assert.equal(message.reactions_read, true);
