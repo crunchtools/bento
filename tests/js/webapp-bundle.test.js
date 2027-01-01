@@ -41,7 +41,7 @@ test("a failed send is announced within seconds of being known, once, and the wa
   const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
   const code = source.slice(source.indexOf("let sendFailureCursor"), source.indexOf("const SEND_WATCH_MS"))
     + source.slice(source.indexOf("const SEND_WATCH_MS")).split("\n  }\n")[0] + "\n  }\nwatchSend();";
-  const seen = { toasts: [], asked: 0, stopped: 0 };
+  const seen = { toasts: [], asked: 0, stopped: 0, reloaded: false };
   let now = 0;
   let tick;
   let failures = [];
@@ -52,6 +52,7 @@ test("a failed send is announced within seconds of being known, once, and the wa
     getJSON: async () => { seen.asked += 1; return { cursor: "c", failures: failures.splice(0) }; },
     markPendingSendFailed: () => undefined,
     showToast: (text) => seen.toasts.push(text),
+    loadDrafts: () => { seen.reloaded = true; }, // pollSendFailures reloads the Drafts row so a failed send comes back
   }), { filename: "app-actions.js" });
   const settle = () => new Promise((r) => setImmediate(r));
   now = 100000; // the extension was busy with another send first
@@ -60,6 +61,7 @@ test("a failed send is announced within seconds of being known, once, and the wa
   tick(); // still waiting on the first answer: not asked again
   await settle();
   assert.deepEqual([seen.asked, seen.toasts], [1, ["Couldn't send: nothing was sent"]]);
+  assert.ok(seen.reloaded, "a failed send reloads the drafts so the failed one comes back in the page (a3047)");
   now = 121000;
   tick();
   assert.deepEqual([seen.asked, seen.stopped], [1, 1]);
@@ -80,6 +82,7 @@ test("a send that may already have gone is toasted 'Check first', with an Open b
     getJSON: async () => ({ cursor: "c", failures: failures.splice(0) }),
     markPendingSendFailed: () => undefined,
     openDraftById: () => undefined,
+    loadDrafts: () => undefined, // the Drafts-row reload; asserted in the announce test, a no-op here
     bentoSendTrouble: sendTrouble,
     showToast: (text, variant, action) => seen.toasts.push({ text: text, label: action && action.label }),
   }), { filename: "app-actions.js" });
@@ -115,6 +118,7 @@ test("a chat reply that fails while its bubble is showing: the button says what 
     [false, "Not sent: no answer from the tab", "Retry", {}],
   ]) {
     const posts = [];
+    let reloaded = false;
     const detailContent = node("div");
     const page = vm.createContext({
       console, encodeURIComponent, el: node, detailContent, messageAvatar: () => node("div"), showToast: () => undefined,
@@ -122,12 +126,14 @@ test("a chat reply that fails while its bubble is showing: the button says what 
       bentoSendTrouble: sendTrouble, bentoPendingToShow: pendingToShow,
       getJSON: async () => ({ cursor: "c", failures: [{ id: 5, source: "messenger", result: "no answer from the tab", maybe_sent: maybe }] }),
       postJSON: async (url, body) => { posts.push([url, { ...body }]); return { token: "t" }; },
+      loadDrafts: () => { reloaded = true; }, // pollSendFailures reloads drafts so the failed reply comes back
     });
     vm.runInContext(code + `
       function renderDetailBody() { detailContent.children = []; drawPending("messenger", currentThread.messages, detailContent); }
       showSendingReply({ id: 5, thread_id: "messenger:9", body: "on my way" });`, page, { filename: "app-thread.js" });
     assert.ok(words(detailContent).includes("Sending…"));
     await vm.runInContext("pollSendFailures()", page);
+    assert.ok(reloaded, "pollSendFailures reloads drafts so the failed reply comes back (a3047)");
     assert.ok(words(detailContent).includes(tag), tag);
     const [button] = all(detailContent).filter((n) => n.tag === "button");
     assert.deepEqual(words(button), [label]);
