@@ -360,7 +360,8 @@ CREATE TABLE IF NOT EXISTS drafts (
     body            TEXT NOT NULL DEFAULT '',
     -- The source_message_id of the specific bubble a chat reply targets (Messenger "Reply to" a bubble,
     -- a2795 M04); '' for a plain reply into the thread. The extension drives Messenger's own Reply on that
-    -- bubble so the sent message quotes it. Added to existing dbs by the migration.
+    -- bubble so the sent message quotes it. For a Gmail Reply all, the message it answers. Added to existing dbs by
+    -- the migration.
     reply_to_message_id TEXT NOT NULL DEFAULT '',
     state           TEXT NOT NULL DEFAULT 'draft',  -- draft | queued | sending | sent | failed
     send_token      TEXT NOT NULL DEFAULT '',   -- one-time arm token; send_draft requires it

@@ -21,8 +21,9 @@ const DRAFT = { id: 1, kind: "reply", source: "gmail", account: "me@example.com"
 // nothing. ``worker`` is Bento's: it "answers", "refuses" when asked about pressing Send, or is "gone". ``look`` is
 // when Scott opens the tab: once the reply box is "open", or as Bento asks to "press"; with ``types`` he types there.
 // ``edit`` is the body changing at that last moment. ``slow`` stops the page's own timers, as in a long-hidden tab.
-// ``again`` asks for the same message a second time while the first is under way.
-function standIn({ thread, defaults, open, stuck, unpasted, links = "opens", swap, fixedSubject, unlisted, dead, controls, deaf, worker = "answers", look, types, edit, slow }) {
+// ``again`` asks for the same message a second time while the first is under way. ``messages`` are the conversation's
+// [{id, text}], folded but for the latest until "Expand all"; each has its own Reply, whose box quotes it.
+function standIn({ thread, defaults, messages = [], open, stuck, unpasted, links = "opens", swap, fixedSubject, unlisted, dead, controls, deaf, worker = "answers", look, types, edit, slow }) {
   if (dead || deaf || unlisted === "never") { // Bento waits these out: let the page's clock run ten times as fast
     const [now, later, began] = [Date.now, window.setTimeout, Date.now()];
     Date.now = () => began + (now() - began) * 10;
@@ -115,7 +116,18 @@ function standIn({ thread, defaults, open, stuck, unpasted, links = "opens", swa
     if (open) window.compose(open);
     else window.controls();
   });
+  const unfold = (shown) => shown.forEach(({ id, text }) => {
+    const message = make(`<div data-legacy-message-id="${id}"><button aria-label="Reply">\u21a9</button><p>${text}</p></div>`);
+    message.querySelector("button").addEventListener("click", () => window.compose({ subject: "Re: Plans", body: "\n> " + text, ...defaults }));
+    main.append(message);
+  });
   window.controls = () => {
+    if (messages.length && !main.querySelector("[data-legacy-message-id]")) {
+      const all = make('<button aria-label="Expand all"></button>');
+      all.addEventListener("click", () => { all.remove(); unfold(messages.slice(0, -1)); });
+      main.append(all);
+      unfold(messages.slice(-1));
+    }
     for (const drawn of controls || ["Reply", "Reply all", "Forward"].map((kind) => `<span class="ams">${kind}</span>`)) {
       const control = make(drawn);
       const kind = control.textContent;
@@ -347,6 +359,23 @@ test("the reply button is found by its words wherever Gmail draws it, and never 
     [{ kind: "reply_all", cc: "bob@example.com" }, { controls: ['<span class="ams">Reply</span>'] }, /no reply_all control found \(controls: Reply\)/],
     [{}, { controls: buttons("Antworten") }, /no reply control found \(controls: none of 2 buttons\)/],
   ], (out, _page, why) => notSent(out, why));
+});
+
+test("Reply all right after his own answer to one person goes to everyone, and doesn't quote that answer (a2956)", async ({ context }) => {
+  const draft = { kind: "reply_all", cc: "bob@example.com, cy@example.com", reply_to_message_id: "a1" };
+  const messages = [{ id: "a1", text: "Lunch, all?" }, { id: "a2", text: "Just to you, Ann" }];
+  const controls = ["Reply", "Forward"].map((name) => `<span class="ams">${name}</span>`); // what Gmail draws there
+  await together(context, [
+    [draft, { messages, controls }],
+    [{ ...draft, gmail_copy: false, gmail_copy_held: HELD }, { messages, controls, open: OPEN, saved: SAVED }], // an older copy made way
+  ], (out) => {
+    expect([out.result.ok, out.sent.map((m) => [m.to, m.cc])]).toEqual([true, [[["ann@example.com"], ["bob@example.com", "cy@example.com"]]]]);
+    expect(out.sent[0].body).toContain("Lunch, all?");
+    expect(out.sent[0].body).not.toContain("Just to you");
+  });
+  // The message it answers is not in the conversation: nothing is guessed.
+  await together(context, [[{ ...draft, reply_to_message_id: "a9" }, { messages, controls }, /no reply_all control found/]],
+    (out, _page, why) => notSent(out, why));
 });
 
 test("a refused message leaves nothing of Bento's in Gmail, and nobody else's draft is touched", async ({ page, context }) => {

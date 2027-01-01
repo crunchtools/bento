@@ -2983,6 +2983,76 @@ def test_a_gmail_reply_starts_with_the_people_gmail_would_pick(
     assert (draft["to"], draft["cc"], draft["recipients_unread"]) == (to, cc, False)
 
 
+_TO_GROUP = "From: ann@example.com\r\nTo: you@example.com, kim@example.com\r\n"
+_TO_ANN = "From: you@example.com\r\nTo: ann@example.com\r\n"
+_TO_YOU = "From: ann@example.com\r\nTo: you@example.com\r\n"
+
+
+@pytest.mark.parametrize(
+    ("thread", "to", "cc", "answers"),
+    [
+        ([_TO_GROUP, _TO_ANN], "ann@example.com", "kim@example.com", "a1"),
+        (
+            [_TO_GROUP, _TO_ANN, "From: you@example.com\r\nTo: bob@example.com\r\n"],
+            "ann@example.com",
+            "kim@example.com",
+            "a1",
+        ),
+        # His own group mail is the one to answer, and the latest, when it is.
+        (
+            ["From: you@example.com\r\nTo: ann@example.com, kim@example.com\r\n", _TO_ANN],
+            "ann@example.com, kim@example.com",
+            "",
+            "a1",
+        ),
+        ([_TO_ANN, _TO_GROUP], "ann@example.com", "kim@example.com", "a2"),
+        # What Ann wrote to him alone stays between them, as does a conversation that never had a group.
+        ([_TO_GROUP, _TO_YOU], "ann@example.com", "", "a2"),
+        ([_TO_GROUP, _TO_YOU, _TO_ANN], "ann@example.com", "", "a3"),
+        ([_TO_YOU, "From: you@example.com\r\nTo: bob@example.com\r\n"], "bob@example.com", "", "a2"),
+    ],
+)
+def test_reply_all_after_his_own_answer_to_one_person_still_goes_to_the_group(
+    app: BentoApp, thread: list[str], to: str, cc: str, answers: str
+) -> None:
+    app._store.upsert_messages(
+        "you@example.com",
+        [
+            webserver.IngestMessage(
+                subject="Plans",
+                source_message_id=f"a{n}",
+                source_thread_id="a1",
+                eml=f"{headers}Date: Fri, 01 Jan 2027 06:0{n}:00 +0000\r\nSubject: Plans\r\n\r\nhi",
+            )
+            for n, headers in enumerate(thread, 1)
+        ],
+    )
+    body = json.dumps({"kind": "reply_all", "thread_id": "gmail:a1"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert (draft["to"], draft["cc"], draft["reply_to_message_id"]) == (to, cc, answers)
+    assert draft["recipients_unread"] is False
+
+
+def test_reply_all_past_his_own_answer_says_when_the_group_is_not_read(app: BentoApp) -> None:
+    group = webserver.IngestMessage(
+        from_address="ann@example.com",
+        subject="Plans",
+        source_message_id="a1",
+        source_thread_id="a1",
+        date="Fri, 01 Jan 2027 06:01:00 +0000",
+    )
+    own = webserver.IngestMessage(
+        subject="Plans",
+        source_message_id="a2",
+        source_thread_id="a1",
+        eml=f"{_TO_ANN}Date: Fri, 01 Jan 2027 06:02:00 +0000\r\nSubject: Plans\r\n\r\nhi",
+    )
+    app._store.upsert_messages("you@example.com", [group, own])
+    body = json.dumps({"kind": "reply_all", "thread_id": "gmail:a1"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert (draft["reply_to_message_id"], draft["recipients_unread"]) == ("a1", True)
+
+
 def test_reply_all_says_when_bento_has_not_read_who_else_got_the_mail(app: BentoApp) -> None:
     message = webserver.IngestMessage(
         from_address="ann@example.com", subject="Plans", source_message_id="m1", source_thread_id="t1"

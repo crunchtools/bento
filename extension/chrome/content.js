@@ -2165,7 +2165,7 @@ var BENTO_ACTION_LABELS = {
   // Open the compose the draft needs: resolves {body} with its body element, or {why} it couldn't.
   // A new message opens with its people already in it (see pressMailto), or empty from Gmail's Compose button
   // if Gmail ignores that; a reply opens the thread (by clicking its list row, not the dead hash route) and
-  // presses Reply / Reply all / Forward on its latest message.
+  // presses Reply / Reply all / Forward on its latest message, or Reply on the one it answers (see pressReply).
   function openCompose(draft, before) {
     if (draft.kind === "compose") {
       var filled = pressMailto(bentoMailtoLink(draft));
@@ -2217,8 +2217,27 @@ var BENTO_ACTION_LABELS = {
     return taken;
   }
 
-  // Press the Reply, Reply all or Forward ``control`` and wait for its box.
+  // The Reply button Gmail draws on one message, or null while that message is folded away. Gmail's setting for what
+  // that button does can make it Reply all.
+  function messageReply(hex) {
+    return q(document, '[data-legacy-message-id="' + hex + '"] :is([aria-label="Reply"],[aria-label="Reply all"])');
+  }
+
+  // Press the Reply, Reply all or Forward ``control`` and wait for its box. Gmail has no Reply all when the latest
+  // message went to one person, like Scott's own private answer, and its Reply would quote that message to everyone.
+  // So then press Reply on the message the draft answers, unfolding the conversation if need be; fillCompose puts
+  // everyone in (a2956).
   function pressReply(draft, control) {
+    var hex = draft.kind === "reply_all" ? draft.reply_to_message_id : "";
+    if (control || !/^[0-9a-f]+$/i.test(hex || "")) return pressControl(draft, control);
+    var unfold = q(document, '[aria-label="Expand all"],[data-tooltip="Expand all"]');
+    if (!messageReply(hex) && unfold) press(unfold);
+    return waitFor(function () { return messageReply(hex); }, 5000).then(function (el) {
+      return pressControl(draft, el && { el: el });
+    });
+  }
+
+  function pressControl(draft, control) {
     if (!control) return { why: "no " + draft.kind + " control found (controls: " + replyControlsSeen() + ")" };
     press(control.el);
     return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {

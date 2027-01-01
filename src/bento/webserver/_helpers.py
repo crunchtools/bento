@@ -376,10 +376,26 @@ def _recipients_json(eml: str, to_line: str) -> dict[str, list[dict[str, str]]]:
     }
 
 
-def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> dict[str, str]:
-    """To and Cc for a reply to a Gmail message, as Gmail itself fills them in: the sender (or the Reply-To they
+def _reply_all_to(messages: list[StoredMessage], account: str) -> StoredMessage:
+    """The message a Gmail Reply all answers: the latest, unless that is his own to one person, like a private answer
+    to whoever wrote to the group. Then it is the group's message before it, or Reply all would reach one person."""
+    for message in reversed(messages):
+        sent = [person["address"] for people in _recipients_json(message.eml, message.to).values() for person in people]
+        everyone = {address.casefold() for address in [message.from_address, *sent]} - {account.casefold()}
+        if len(everyone) > 1 or not sent:  # with nobody read, the editor says the list may be short
+            return message
+        if message.from_address.casefold() != account.casefold():
+            break
+    return messages[-1]
+
+
+def _reply_recipients(messages: list[StoredMessage], account: str, everyone: bool) -> dict[str, str]:
+    """To and Cc for a reply in a Gmail conversation, as Gmail itself fills them in: the sender (or the Reply-To they
     asked for), and for Reply all everyone else on the message in Cc. A reply to one's own mail goes on to the
-    people it went to. A reply goes to exactly these people, so nobody may be missing."""
+    people it went to. A reply goes to exactly these people, so nobody may be missing. Reply all also names the
+    message it answers, since Gmail has no Reply all under one that went to one person, and says when Bento hasn't
+    read who that message went to."""
+    message = _reply_all_to(messages, account) if everyone else messages[-1]
 
     def addresses(*pairs: list[dict[str, str]]) -> list[str]:
         return list(dict.fromkeys(p["address"] for people in pairs for p in people if "@" in p["address"]))
@@ -393,7 +409,9 @@ def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> d
     skip = {address.casefold() for address in [*to, account]}
     rest = addresses(sent["cc"]) if mine else addresses(sent["to"], sent["cc"])
     cc = [address for address in rest if address.casefold() not in skip] if everyone else []
-    return {"to": ", ".join(to), "cc": ", ".join(cc)}
+    unread = {} if any(sent.values()) else {"recipients_unread": "yes"}
+    answers = {"reply_to_message_id": message.message_id.removeprefix("gmail:"), **unread} if everyone else {}
+    return {"to": ", ".join(to), "cc": ", ".join(cc), **answers}
 
 
 def _account_json(account: Account, settings: dict[str, object]) -> dict[str, object]:
