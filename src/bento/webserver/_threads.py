@@ -638,16 +638,15 @@ class ThreadsMixin(_Base):
         """A forward on a chat source: a compose into the conversation the user picked (``forward_to``),
         carrying the source message's text under a "Forwarded from <label>" line. One send path, no
         native forward dialog -- so LinkedIn forwards like the rest, as a new message into the picked
-        conversation. The label is the source conversation's title, or who is in it; the body is ``message_id``'s,
-        or the latest message's. With no ``forward_to`` it is a new message on that account, and the editor's To
-        picks."""
+        conversation. The label is the source conversation's name, never its title, which can quote another
+        message (a2940); the body is ``message_id``'s, or the latest message's. With no ``forward_to`` it is a
+        new message on that account, and the editor's To picks."""
         src = self._store.get_thread(source_thread_id)
         found = [m for m in src.messages if message_id in ("", m.message_id)] if src is not None else []
         if src is None or not found or found[-1].body_text.strip() in ("", NO_BODY):
             return _json(400, {"error": "nothing to forward"}, origin)
         source = src.source
-        label = src.title.strip() or ", ".join(p for p in src.participants if p != "me") or "a conversation"
-        body = f"Forwarded from {label}\n\n{found[-1].body_text}"
+        body = f"Forwarded from {src.chat_name or 'a conversation'}\n\n{found[-1].body_text}"
         if not forward_to:
             draft = self._store.create_draft(account=src.account, source=source, kind="compose", body=body)
             return _json(200, draft, origin)

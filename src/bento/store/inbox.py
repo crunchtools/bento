@@ -1742,6 +1742,7 @@ class InboxMixin(_Base):
             # Gmail: the thread's subject -- the root's, or the first message that carries one.
             title = next((str(r["subject"]) for r in rows if str(r["subject"]).strip()), str(rows[0]["subject"]))
         participants: tuple[str, ...] = ()
+        chat_name = ""
         if str(latest["source"]) in ("slack", "messages", "messenger", "linkedin"):
             # Slack: the conversation (channel, or who the DM is with) then its line, so the header
             # says where this is, plus everyone who posted.
@@ -1760,6 +1761,9 @@ class InboxMixin(_Base):
                 chip = f"DM with {others[0]}"
             elif chip == "Group DM" and others:
                 chip = f"Group DM: {', '.join(others)}"
+            # LinkedIn's other chips ("InMail", "Other") name nobody, so there it is the people.
+            named = chip.startswith(("#", "DM with ", "Group DM: "))
+            chat_name = chip if named else ", ".join(others)
             line = (title.strip().splitlines() or [""])[0]
             if len(line) > _SLACK_TITLE_LINE_CHARS:
                 line = line[:_SLACK_TITLE_LINE_CHARS].rstrip() + "…"
@@ -1772,6 +1776,7 @@ class InboxMixin(_Base):
             conv, participants = _messenger_title_and_participants(rows)
             if conv:
                 title = conv
+                chat_name = conv if conv != "me" else chat_name
             # Self-chat (his note-to-self): no non-self bubble AND at least one self-addressed bubble -- one
             # Scott sent to himself, whose recipient is forced to "me" at ingest (messages.py self_addressed).
             # That stored stamp, NOT a name match, is the signal: the live self-chat's rows carry no name equal
@@ -1799,6 +1804,7 @@ class InboxMixin(_Base):
             e2ee=bool(thread_e2ee),
             self_chat=self_chat,
             unread=bool(thread_unread),
+            chat_name=chat_name,
         )
 
     def _thread_page_rows(self, thread_id: str, limit: int | None, before: str | None) -> tuple[list[sqlite3.Row], str]:

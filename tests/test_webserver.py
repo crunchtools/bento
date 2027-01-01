@@ -2276,6 +2276,50 @@ def test_chat_forward_opens_as_a_new_message_with_the_chosen_text(app: BentoApp)
     assert forward("messenger:M7")[0] == 400  # not in this conversation
 
 
+@pytest.mark.parametrize(
+    ("source", "chip", "to", "heading"),
+    [
+        ("slack", "DM", "Ann", "DM with Ann"),
+        ("slack", "Group DM", "Ann, Bob, me", "Group DM: Ann, Bob"),
+        ("slack", "#general", "", "#general"),
+        ("messages", "DM", "Ann", "DM with Ann"),
+        ("messages", "Group DM", "Ann, Bob", "Group DM: Ann, Bob"),
+        ("linkedin", "DM", "Ann", "DM with Ann"),
+        ("linkedin", "InMail", "Ann", "Ann"),
+        ("messenger", "DM", "Ann Lee", "Ann Lee"),
+        ("messenger", "DM", "", "DM with Ann"),  # the chat's name was never read
+    ],
+)
+def test_a_chat_forward_never_quotes_another_message(
+    app: BentoApp, source: str, chip: str, to: str, heading: str
+) -> None:
+    # a2940: the heading used the chat's display title, which ends in its latest line (a channel's first line), so a
+    # message he did not forward went out with the one he did.
+    for account in app._store.list_accounts("pending"):
+        app._store.update_account(account.id, enabled=True, status="approved")
+    app._store.upsert_account(source, source)
+    texts = ("the first words", "the chosen words", "the latest words")
+    lines = [
+        IngestMessage(
+            source=source,
+            source_message_id=f"M{n}",
+            source_thread_id="C9",
+            from_name="Ann",
+            to=to,
+            chip=chip,
+            subject=text,
+            body_text=text,
+            ts=1_700_000_000.0 + n,
+        )
+        for n, text in enumerate(texts)
+    ]
+    app._store.upsert_messages(source, lines)
+    for n, text in enumerate(texts):
+        asked = {"kind": "forward", "thread_id": f"{source}:C9", "message_id": f"{source}:M{n}"}
+        draft = json.loads(app.handle("POST", "/api/drafts", None, json.dumps(asked).encode()).body)
+        assert draft["body"] == f"Forwarded from {heading}\n\n{text}"
+
+
 def test_a_mail_forward_shows_the_message_gmail_will_add(app: BentoApp) -> None:
     # a2914: the editor was empty, so nothing said what would go. It is shown apart from the body, since Gmail adds it
     # as it sends and a copy in the body would go twice.

@@ -171,6 +171,9 @@ class ThreadDetail:
     #: Whether any message in the thread is unread, as on the list row, so the toolbar can offer Mark read
     #: on a thread opened from outside the loaded list (search, a direct link).
     unread: bool = False
+    #: A chat's name alone: its channel, or who it is with. Unlike ``title`` it never holds a message's words, so it
+    #: is what may go out to other people (a2940). "" for Gmail, and for a chat naming nobody but Scott.
+    chat_name: str = ""
 
 
 @dataclass(frozen=True)

@@ -1882,6 +1882,15 @@ test("flow 30: what he types in a Messenger chat survives messages arriving, a r
   await page.locator("#editor-discard").click();
 });
 
+// The heading quoted the chat's latest message, so words he never chose went out with the forward (a2940).
+test("flow 30b: forwarding an older Slack message carries that message and no other", async ({ page }) => {
+  await page.goto("/#thread/" + encodeURIComponent("slack:D0ABC456"));
+  await page.locator("#detail-content .bento-msg", { hasText: "ping on the thing" }).getByRole("button", { name: "Forward" }).click();
+  await expect(page.locator("#editor-body")).toHaveValue(/^Forwarded from DM with Jparrish\n\nping on the thing/);
+  await expect(page.locator("#editor-body")).not.toHaveValue(/on it, sending/);
+  await page.locator("#editor-discard").click();
+});
+
 // Opening Reply left the keyboard on the page, where "e" archives and "#" deletes (a2914).
 test("flow 31: what he types after Reply lands in the message, and never archives or deletes", async ({ page }) => {
   const actions = [];
