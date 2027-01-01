@@ -10,16 +10,9 @@ alone doesn't trigger a run.
 Enhanced cases), how a run is done, how it is recorded, and how it is scored. Read
 it first.
 
-Each platform file holds only that platform's click-and-see scripts for those
-cases:
-
-| Platform | Scripts |
-|---|---|
-| Gmail | [gmail.md](gmail.md) |
-| Slack | [slack.md](slack.md) |
-| Google Messages | [messages.md](messages.md) |
-| Messenger | [messenger.md](messenger.md) |
-| LinkedIn | [linkedin.md](linkedin.md) |
+The script is in FRAMEWORK.md, one copy for all five platforms (Gmail, Slack,
+Google Messages, Messenger, LinkedIn). There are deliberately no per-platform
+scripts: five copies drift.
 
 Runs are recorded under [`runs/`](runs/), one file per platform per run
 (`YYYY-MM-DD-<platform>.md`). The launch bar is Basic 10/10 on all five platforms;
