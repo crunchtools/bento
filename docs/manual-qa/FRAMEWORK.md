@@ -287,7 +287,7 @@ and needs Scott's approval (below).
 | Slack | thread reply / message in the conversation | DM and group DM: closed in the sidebar; a channel is never left | Scott names one | owner + test contact | own tabs |
 | Google Messages | quote-reply / message in the conversation | Google Messages archive | Scott names a number never texted | owner + test contact | one tab only, the owner's, never reloaded |
 | Messenger | quote-reply / message in the conversation | Messenger archive | Scott names one | owner + test contact | own tabs |
-| LinkedIn | quote-reply / message in the conversation | LinkedIn archive | Brian Stinson (approved). For non-destructive steps (archive/unarchive, read/unread, labels, search, open), use the conversation with Eric Curtin, which has many sends and receives; never send to Eric (Scott, 2027-01-01) | owner + test contact | own tabs |
+| LinkedIn | quote-reply / message in the conversation | LinkedIn archive | The owner's second LinkedIn account, connected to his main one (Scott, 2027-01-01); Brian Stinson (approved) as fallback. For non-destructive steps (archive/unarchive, read/unread, labels, search, open), use the conversation with Eric Curtin, which has many sends and receives; never send to Eric (Scott, 2027-01-01) | owner + test contact | own tabs |
 
 ## Recording a run
 
@@ -348,7 +348,7 @@ every run that uses it. Nothing else is excused.
 |---|---|---|---|
 | Gmail | B7 | Gmail can't change or remove a sent reaction, so B7 on Gmail tests adding one only: react to the contact's message in Bento; passes when that emoji shows once on the message in Bento at once and in Gmail within seconds. No change step. | Scott, 2027-01-01 |
 | Gmail | B7 | Gmail greys reactions on group messages, so Bento greys React there with the reason. B7 runs on a one-to-one message. | Scott, 2027-01-01 |
-| LinkedIn | B1 | LinkedIn can't message yourself, and the stand-in for the contact's message is one the owner sent, which arrives already read. B1 passes when it shows once, in the right conversation and at the right time; the unread check is not applicable. | Scott (platform limits are exceptions), 2027-01-01 |
+| LinkedIn | B1 | Applies only when the run uses a stand-in instead of the owner's second account: LinkedIn can't message yourself, and the stand-in for the contact's message is one the owner sent, which arrives already read. B1 passes when it shows once, in the right conversation and at the right time; the unread check is not applicable. | Scott (platform limits are exceptions), 2027-01-01 |
 | Messenger | B5 step 1 | No deletes (Scott, 2027-01-01). B5 step 1 uses Compose to the owner's existing self-conversation as the new-conversation target. | Scott, 2027-01-01 |
 | Slack | B2 | On a self-conversation Slack draws an unread mark only after a page reload. B2 passes when the change shows in Slack after a reload. | Scott (platform limits are exceptions), 2027-01-01 |
 | Slack | B3 | Archiving a Slack channel changes Bento only; Slack has no per-user archive for a channel. Passes when Bento archives and unarchives it. | Scott, 2027-01-01 |
