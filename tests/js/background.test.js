@@ -980,8 +980,9 @@ function loadSweepWorker(slackSent, slackAsleep) {
   const noop = () => undefined;
   const listener = { addListener: noop };
   const SLACK_MATCH = "https://app.slack.com/*";
+  const handlers = [];
   const chrome = {
-    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    runtime: { onMessage: { addListener: (fn) => handlers.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop },
     alarms: { get: noop, create: noop, onAlarm: listener },
     action: { onClicked: listener, setBadgeText: noop, setBadgeBackgroundColor: noop, setTitle: noop },
     scripting: { executeScript: (_opts, cb) => cb && cb() },
@@ -1007,6 +1008,7 @@ function loadSweepWorker(slackSent, slackAsleep) {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  context.batch = (...args) => handlers.forEach((fn) => fn(...args));
   return context;
 }
 
@@ -1031,6 +1033,60 @@ test("syncInboxes(false): a quick sweep leaves Slack alone", async () => {
   const worker = loadSweepWorker(slackSent);
   await worker.syncInboxes(false);
   assert.ok(!slackSent.includes("BENTO_SLACK_BACKFILL"), "a quick sweep must not poke the Slack backfill");
+});
+
+// A worker that only counts its quick inbox reads, on a clock the test moves. ``last`` is how long ago it read Gmail.
+function loadReadingWorker(last) {
+  const worker = loadSweepWorker([]);
+  const clock = { now: 1e12, timers: [], reads: [] };
+  worker.Date = { now: () => clock.now };
+  worker.chrome.storage.session.get = () => Promise.resolve({ bentoLastQuickSweep: 1e12 - last });
+  worker.setTimeout = (fn, ms) => { const timer = { fn, at: clock.now + ms }; clock.timers.push(timer); return timer; };
+  worker.clearTimeout = (timer) => { clock.timers = clock.timers.filter((t) => t !== timer); };
+  worker.syncInboxes = async (full) => { clock.reads.push({ full, after: (clock.now - 1e12) / 1000 }); };
+  clock.pass = (seconds) => {
+    clock.now += seconds * 1000;
+    const due = clock.timers.filter((t) => t.at <= clock.now);
+    clock.timers = clock.timers.filter((t) => t.at > clock.now);
+    due.forEach((t) => t.fn());
+  };
+  // A Gmail tab hands over a message Bento didn't have.
+  clock.newMail = async () => {
+    worker.bentoFetch = async () => ({ status: 200, ok: true, json: async () => ({ stored: 1, new: 1 }) });
+    worker.batch({ type: "BENTO_BATCH", source: "gmail", messages: [{}] }, {}, () => undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  return { worker, clock };
+}
+
+test("new mail is read within 20 seconds of the last read of Gmail, a burst of it once (a2938)", async () => {
+  const { clock } = loadReadingWorker(1000);
+  await clock.newMail();
+  await clock.newMail();
+  for (let i = 0; i < 60; i += 1) clock.pass(1);
+  assert.deepEqual(clock.reads, [{ full: false, after: 19 }]);
+});
+
+test("new mail brings a waiting Refresh forward, and a Refresh never puts new mail off (a2938)", async () => {
+  const { worker, clock } = loadReadingWorker(1000);
+  await worker.requestQuickSweep(60 * 1000); // a Refresh alone keeps to once a minute
+  clock.pass(10);
+  await clock.newMail();
+  await worker.requestQuickSweep(60 * 1000);
+  for (let i = 0; i < 80; i += 1) clock.pass(1);
+  assert.deepEqual(clock.reads, [{ full: false, after: 19 }]);
+});
+
+test("mail that comes while Gmail is being read is read for afterwards, not forgotten (a2938)", async () => {
+  const worker = loadSweepWorker([]);
+  const asked = [];
+  worker.requestQuickSweep = (floor) => { asked.push(floor); };
+  const running = worker.syncInboxes(false);
+  await worker.syncInboxes(false);
+  await running;
+  assert.deepEqual(asked, [20 * 1000]);
+  await worker.syncInboxes(false);
+  assert.equal(asked.length, 1, "nothing came meanwhile, so nothing more is read");
 });
 
 // A worker whose send endpoints answer from `accounts` and `sendsByAccount`, records the results

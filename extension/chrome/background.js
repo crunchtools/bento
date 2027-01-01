@@ -193,17 +193,22 @@ const DAY_MS = 86400000;
 const SLACK_BACKFILL_MIN_INTERVAL_MS = 30 * 60 * 1000;
 // Gmail's inbox is read with one request from an open Gmail tab (content.js -> gmail-sync.js). The
 // full read (which may also take mail OUT of Bento's inbox) runs every 30 minutes; the add-only quick
-// read runs on new mail, on a Bento Refresh and every 5 minutes, never more than once a minute.
+// read runs on new mail, on a Bento Refresh and every 5 minutes, never more than once a minute, or once in
+// 20 seconds for new mail: Scott sees that within a minute, and under 30 seconds Chrome doesn't stop the
+// waiting worker (a2938).
 const SWEEP_MIN_INTERVAL_MS = 30 * 60 * 1000;
 const QUICK_SWEEP_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const QUICK_SWEEP_DEBOUNCE_MS = 4000;
 const QUICK_SWEEP_FLOOR_MS = 60 * 1000;
+const NEW_MAIL_FLOOR_MS = 20 * 1000;
 // Rows per /api/ingest post when handing Bento an inbox read.
 const INGEST_CHUNK = 200;
 
 let syncingInbox = false;
-// A full read asked for while one was running: run it when that one finishes, never drop it.
+// A full read asked for while one was running: run it when that one finishes, never drop it. The same for a quick
+// read for new mail, which the one running may have been too early to see (a2938).
 let pendingFullSweep = false;
+let pendingQuickSweep = false;
 
 // The lookback cutoff (epoch ms) from the server's sync_window_days, or 0 for "all mail".
 async function sweepCutoffMs() {
@@ -647,6 +652,7 @@ async function syncInboxes(full) {
   if (syncingInbox) {
     workerDiag("gmail-inbox", { step: "busy", full: full });
     if (full) pendingFullSweep = true;
+    else pendingQuickSweep = true;
     return;
   }
   syncingInbox = true;
@@ -723,9 +729,13 @@ async function syncInboxes(full) {
     workerDiag("gmail-inbox", { full: full, ok: false, error: String(err) });
   } finally {
     syncingInbox = false;
+    const quick = pendingQuickSweep;
+    pendingQuickSweep = false;
     if (pendingFullSweep) {
       pendingFullSweep = false;
       syncInboxes(true);
+    } else if (quick) {
+      requestQuickSweep(NEW_MAIL_FLOOR_MS);
     }
   }
 }
@@ -798,24 +808,6 @@ async function maybeSlackBackfillOnAlarm() {
   if (await runSlackBackfill()) await chrome.storage.session.set({ bentoLastSlackBackfill: Date.now() });
 }
 
-// The quick add-only read, never more than once a minute.
-async function runQuickSweep() {
-  const { bentoLastQuickSweep = 0 } = await chrome.storage.session.get("bentoLastQuickSweep");
-  const wait = bentoLastQuickSweep + QUICK_SWEEP_FLOOR_MS - Date.now();
-  if (wait > 0) {
-    // Too soon after the last read: run it once the floor passes rather than dropping it, or mail
-    // that arrived just after a read waits for the 5-minute alarm.
-    if (!quickSweepDebounce) {
-      quickSweepDebounce = setTimeout(() => {
-        quickSweepDebounce = null;
-        runQuickSweep();
-      }, wait);
-    }
-    return;
-  }
-  syncInboxes(false);
-}
-
 // The 5-minute alarm fires the quick read unless a read ran within the interval.
 async function maybeQuickSweepOnAlarm() {
   const { bentoLastQuickSweep = 0, bentoLastSweep = 0 } = await chrome.storage.session.get([
@@ -825,17 +817,22 @@ async function maybeQuickSweepOnAlarm() {
   const now = Date.now();
   if (now - bentoLastQuickSweep < QUICK_SWEEP_MIN_INTERVAL_MS) return;
   if (now - bentoLastSweep < QUICK_SWEEP_MIN_INTERVAL_MS) return;
-  runQuickSweep();
+  syncInboxes(false);
 }
 
-// New mail and Bento Refresh ask for a quick read, debounced so a burst coalesces into one.
-let quickSweepDebounce = null;
-function requestQuickSweep() {
-  if (quickSweepDebounce) return;
-  quickSweepDebounce = setTimeout(() => {
-    quickSweepDebounce = null;
-    runQuickSweep();
-  }, QUICK_SWEEP_DEBOUNCE_MS);
+// New mail and Bento Refresh ask for a quick read. It waits a moment, so a burst coalesces into one, and until
+// ``floorMs`` after the last read. One already waiting is brought forward, never put off.
+let quickSweep = null; // {timer, due}
+async function requestQuickSweep(floorMs) {
+  const { bentoLastQuickSweep = 0 } = await chrome.storage.session.get("bentoLastQuickSweep");
+  const now = Date.now();
+  const due = Math.max(now + QUICK_SWEEP_DEBOUNCE_MS, bentoLastQuickSweep + floorMs);
+  if (quickSweep && quickSweep.due <= due) return;
+  if (quickSweep) clearTimeout(quickSweep.timer);
+  quickSweep = { due: due, timer: setTimeout(() => {
+    quickSweep = null;
+    syncInboxes(false);
+  }, due - now) };
 }
 
 // --- Action mirroring ------------------------------------------------------------------
@@ -2665,7 +2662,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       // once (membership is never taken from the tab's view itself). Gate on NEW messages, not stored:
       // a tab re-sends rows whose snippet or relative date changed, and those need no read.
       if (newRows > 0 && message.source === "gmail") {
-        requestQuickSweep();
+        requestQuickSweep(NEW_MAIL_FLOOR_MS);
       }
     })
     .catch(function (err) {
@@ -2952,7 +2949,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   drainSearches(); // a search Scott submitted arrives as this same poke-driven refresh
   drainPeople();
   drainGmailDrafts();
-  requestQuickSweep();
+  requestQuickSweep(QUICK_SWEEP_FLOOR_MS);
   sendResponse({ ok: true });
   return false;
 });
@@ -2963,7 +2960,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_TRIGGER_SWEEP") return;
   if (message.full === false) {
-    requestQuickSweep();
+    requestQuickSweep(QUICK_SWEEP_FLOOR_MS);
   } else {
     syncInboxes(true); // the full read; queues behind one in progress rather than dropping
   }

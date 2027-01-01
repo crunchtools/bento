@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -96,6 +97,17 @@ _MESSENGER_RECIPIENTS_HARD_CAP = 5000
 #: than the inbox sweep interval so a continuously-shown thread never flaps; a thread genuinely archived in
 #: Gmail stops being re-vouched by the view, ages past this, and the search may then remove it.
 _INBOX_VIEW_VOUCH = timedelta(hours=6)
+
+#: A Gmail message id is the millisecond Gmail filed it, above this many bits of its own.
+_GMAIL_ID_LOW_BITS = 20
+
+
+def gmail_filed_at(message_id: str) -> datetime | None:
+    """When Gmail filed a message, by Gmail's own clock. None for an id that isn't Gmail's."""
+    hex_id = message_id.removeprefix("gmail:")
+    if not re.fullmatch(r"[0-9a-f]{14,16}", hex_id):
+        return None
+    return datetime.fromtimestamp((int(hex_id, 16) >> _GMAIL_ID_LOW_BITS) / 1000, UTC)
 
 
 def _messenger_title_and_participants(rows: Sequence[Any]) -> tuple[str, tuple[str, ...]]:
@@ -572,6 +584,8 @@ class InboxMixin(_Base):
                 " WHERE account = ? AND source = 'gmail' AND in_inbox = 0"
                 " AND inbox_reason IN ('user:archive', 'user:trash')"
                 " AND inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')"
+                # Newer mail brought this one back: archived again, that mail would leave Gmail's inbox (a2938).
+                " AND thread_id NOT IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
                 f" AND {recent_ts()} >= ?"
                 " GROUP BY thread_id",
                 (account, floor),
@@ -617,6 +631,37 @@ class InboxMixin(_Base):
                 )
                 repushed += 1
         return repushed, restored
+
+    def _mail_since_removal_locked(self, message_ids: set[str], threads: set[str]) -> set[str]:
+        """Those of ``message_ids`` that came into one of these Gmail ``threads`` after Scott archived, deleted or
+        reported it, so the change never touched them and Gmail's inbox read is right about them (a2938). None while
+        a change is still on its way: it takes every message there when it goes out. After that, a message is later
+        if Gmail filed it after the press and didn't show it when the change was made. For a change that reported no
+        messages, only one filed after the report counts. The caller holds the lock."""
+        later: set[str] = set()
+        for thread_id in sorted(threads):
+            since = datetime.min.replace(tzinfo=UTC)
+            taken: set[str] = set()
+            removals = self._conn.execute(
+                "SELECT id, state, created_at, updated_at FROM actions WHERE thread_id = ?"
+                " AND action IN ('archive', 'trash', 'spam') AND state IN ('queued', 'sent', 'done')",
+                (thread_id,),
+            ).fetchall()
+            if any(str(row["state"]) != "done" for row in removals):
+                continue
+            for row in removals:
+                shown = self._conn.execute(
+                    "SELECT labels_before FROM action_attempts WHERE action_id = ? AND labels_before != ''",
+                    (row["id"],),
+                ).fetchall()
+                taken.update(f"gmail:{hex_id}" for tried in shown for hex_id in json.loads(tried["labels_before"]))
+                since = max(since, datetime.fromisoformat(str(row["created_at" if shown else "updated_at"])))
+            for row in self._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", (thread_id,)):
+                message_id = str(row["message_id"])
+                filed = gmail_filed_at(message_id)
+                if message_id in message_ids and message_id not in taken and filed is not None and filed > since:
+                    later.add(message_id)
+        return later
 
     def set_inbox_truth(  # noqa: PLR0913 -- orthogonal truth-pass dimensions (floor/remove/unfloored_adds), each distinct
         self,
@@ -677,7 +722,8 @@ class InboxMixin(_Base):
                 # archive is older than the lag window and Bento is no longer trying to make it stick, a
                 # thread Gmail KEEPS listing has beaten Bento's stale archive -- let Gmail win and re-add
                 # it (a2800). ``leaving`` below also stops a message of a just-archived thread Bento had
-                # not seen yet, which arrives as a new row with no 'user:' reason.
+                # not seen yet, which arrives as a new row with no 'user:' reason. Mail that reached Gmail
+                # after the archive is not part of it, and comes in at once (``later``, a2938).
                 archive_guard = (
                     " AND (inbox_reason IS NULL OR inbox_reason NOT LIKE 'user:%'"
                     " OR inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
@@ -685,6 +731,7 @@ class InboxMixin(_Base):
             # Only a non-local archive (Gmail) must be made to stick at the source, so only there does an
             # in-flight archive/trash/spam hold a just-archived row out of a truth re-add.
             leaving = self._mid_change_locked("archive", "trash", "spam") if not archive_is_local else set()
+            later = self._mail_since_removal_locked(seen, leaving)
             # A DOM-scraped chat (Messages/Messenger/LinkedIn) posts its WHOLE drawn conversation list as
             # the seen set, so a conversation still listed is in the inbox however old it is -- the age
             # floor must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL
@@ -700,8 +747,12 @@ class InboxMixin(_Base):
                 + (f" AND {recent_ts()} >= ?" if add_floored else "")
                 + archive_guard
                 + " AND message_id IN (SELECT mid FROM _inbox_truth)"
-                " AND thread_id NOT IN (SELECT value FROM json_each(?))",
-                [now, account, source, *([floor] if add_floored else []), json.dumps(sorted(leaving))],
+                " AND (thread_id NOT IN (SELECT value FROM json_each(?))"
+                " OR message_id IN (SELECT value FROM json_each(?)))",
+                [
+                    *(now, account, source, *([floor] if add_floored else [])),
+                    *(json.dumps(sorted(leaving)), json.dumps(sorted(later))),
+                ],
             ).rowcount
             if place.dom_list:
                 # A chat back in the inbox is archived no more. Left on it, the old stamp would hide the chat for good
