@@ -135,7 +135,7 @@ async function openPage(quirks = {}) {
   Object.assign(floatBox.on, { focus: () => { page.active = floatBox; }, keydown: wrong("Enter") });
   const bubble = (m) => {
     const id = m.entityUrn;
-    const his = page.reactions[id] || "";
+    const his = page.reactions[id] || []; // the emoji he has reacted with; several, as Slack and LinkedIn allow
     const item = el("div." + ["msg-s-event-listitem"].concat(m.sender.hostIdentityUrn.endsWith(ME) ? [] : "msg-s-event-listitem--other").join("."),
       { "data-event-urn": id }, [el("p.msg-s-event-listitem__body", {}, [m.body.text])], { mouseover: () => { page.hovered = id; } });
     if (m.card) item.add(postCard(m.card));
@@ -145,19 +145,22 @@ async function openPage(quirks = {}) {
     (m.images || []).forEach((src) => { const img = el("img.msg-s-event-listitem__image"); img.src = src; item.add(img); });
     if (m.avatar) { const img = el("img"); img.src = m.avatar; item.add(el("a.msg-s-event-listitem__link", {}, [img])); }
     const li = el("li", {}, [item]);
-    const toggle = (emoji) => () => { if (quirks.undone) later(3000, () => { page.reactions[id] = ""; }); if (!quirks.noReact) page.reactions[id] = page.reactions[id] === emoji ? "" : emoji; };
+    const toggle = (emoji) => () => {
+      if (quirks.undone) later(3000, () => { page.reactions[id] = []; });
+      if (quirks.noReact) return;
+      const have = page.reactions[id] || (page.reactions[id] = []);
+      const at = have.indexOf(emoji);
+      if (at >= 0) have.splice(at, 1); else have.push(emoji); // toggle this one alone; the others stay
+    };
     // Others' reaction seeded for a read-only test (a2878): { emoji, names, mine? }. The pill names the
     // reactors in the button's accessible name, exactly as LinkedIn draws it; nothing here is clicked.
     const seeded = page.reactors[id];
-    if (his || seeded) {
-      const emoji = his || seeded.emoji;
-      const names = (seeded && seeded.names) || [];
-      const mineCls = (his || (seeded && seeded.mine)) ? ".x__pill--viewer-reacted" : "";
-      const label = names.length ? emoji + " " + names.join(", ") : "";
-      li.add(el("ul.msg-reactions-reaction-summary-presenter__container", {}, [
-        el("li.x__pill-container", {}, [el("button.x__pill" + mineCls, label ? { "aria-label": label } : {},
-          [emoji + " " + (names.length || 1)], { click: toggle(emoji) })])]));
-    }
+    const pill = (emoji, names, mine) => el("li.x__pill-container", {}, [
+      el("button.x__pill" + (mine ? ".x__pill--viewer-reacted" : ""), names.length ? { "aria-label": emoji + " " + names.join(", ") } : {},
+        [emoji + " " + (names.length || 1)], { click: toggle(emoji) })]);
+    const pills = his.map((emoji) => pill(emoji, [], true)); // one pill per reaction of his
+    if (seeded && !his.length) pills.push(pill(seeded.emoji, seeded.names || [], !!seeded.mine));
+    if (pills.length) li.add(el("ul.msg-reactions-reaction-summary-presenter__container", {}, pills));
     if (page.hovered === id) {
       li.add(el("button", {}, ["👏"], { click: toggle("👏") }));
       li.add(el("button.msg-reactions__entry-point", { "aria-label": "Open Emoji Keyboard", "aria-controls": "reaction-keyboard", "aria-expanded": String(page.keyboardOn === id) }, [], { click: () => {
@@ -731,7 +734,29 @@ test("a second reaction from the keyboard goes on the message it is for, not the
   const [hello, hi] = page.threads["2-ann=="].map((m) => m.entityUrn);
   assert.equal((await page.run(act("react", { source_message_id: page.smid("2-ann==", "Hello there"), emoji: "👍" }))).ok, true);
   assert.equal((await page.run(act("react", { source_message_id: page.smid("2-ann==", "Hi Ann"), emoji: "😂" }))).ok, true);
-  assert.deepEqual([page.reactions[hello], page.reactions[hi], page.wrong], ["👍", "😂", undefined]);
+  assert.deepEqual([page.reactions[hello], page.reactions[hi], page.wrong], [["👍"], ["😂"], undefined]);
+});
+
+test("a new reaction replaces his last one like Slack: new on first, then the old off (a2915)", async () => {
+  const page = await openPage();
+  const hello = page.threads["2-ann=="][0].entityUrn;
+  const smid = page.smid("2-ann==", "Hello there");
+  assert.equal((await page.run(act("react", { source_message_id: smid, emoji: "👍" }))).ok, true);
+  // Picking ❤ replaces the 👍: ❤ goes on, then 👍 comes off, so he ends with ❤ alone.
+  assert.equal((await page.run(act("react", { source_message_id: smid, emoji: "❤", replaces: ["👍"] }))).ok, true);
+  assert.deepEqual(page.reactions[hello].map((e) => e.replace("\uFE0F", "")), ["❤"]);
+  // A rerun of the same replace is harmless: ❤ is already on and 👍 already off.
+  assert.equal((await page.run(act("react", { source_message_id: smid, emoji: "❤", replaces: ["👍"] }))).ok, true);
+  assert.deepEqual(page.reactions[hello].map((e) => e.replace("\uFE0F", "")), ["❤"]);
+});
+
+test("a replacement LinkedIn won't show leaves the old reaction on (a2915)", async () => {
+  const page = await openPage({ noReact: true });
+  const hello = page.threads["2-ann=="][0].entityUrn;
+  page.reactions[hello] = ["👍"]; // his from before; noReact means no click takes on the new ❤
+  const smid = page.smid("2-ann==", "Hello there");
+  assert.equal((await page.run(act("react", { source_message_id: smid, emoji: "❤", replaces: ["👍"] }))).ok, false);
+  assert.deepEqual(page.reactions[hello], ["👍"]); // the old one is untouched, not lost with the new
 });
 
 test("a reaction pill that names its reactors stores the names, read-only (a2878)", async () => {

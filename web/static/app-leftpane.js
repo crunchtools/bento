@@ -337,7 +337,9 @@
     }
     renderSidebar();
     if (!draftsView.hidden) renderDraftsList();
-    if (currentThread && restoreFailedSends(currentThread.thread_id)) renderDetailBody();
+    if (!currentThread) return;
+    restoreUnsent(currentThread.thread_id);
+    if (restoreFailedSends(currentThread.thread_id)) renderDetailBody();
   }
 
   // Why a draft is listed, in Scott's words.
@@ -378,7 +380,7 @@
         }));
       } else if (d.state === "draft") {
         actions.appendChild(draftButton("Discard", function () {
-          return deleteDraft(d.id);
+          return deleteDraft(d.id).then(function (gone) { if (gone) forgetUnsent(d.id); });
         }));
       }
       li.appendChild(actions);

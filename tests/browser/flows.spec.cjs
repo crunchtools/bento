@@ -1740,3 +1740,47 @@ test("flow 29: a folder is never greyed just because its unread badge is zero (a
   // The muted "empty folder" treatment is gone entirely: no folder row is greyed by a zero badge.
   await expect(page.locator(".bento-folder--empty")).toHaveCount(0);
 });
+
+// Messages arriving used to put an empty box over the one he was typing in (a2915). Last, because it brings a chat
+// to the top of the inbox, where flows above expect mail.
+test("flow 30: what he types in a Messenger chat survives messages arriving, a reload, and one landing mid-click", async ({ page }) => {
+  await page.goto("/#thread/" + encodeURIComponent("messenger:7001"));
+  const input = page.locator(".bento-chatcompose__input");
+  const quote = page.locator(".bento-chatcompose__replybar");
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  const arrives = async (text) => {
+    const ts = Date.now() / 1000;
+    const resp = await page.request.post("/api/ingest?v=" + v, { data: { account: "messenger", source: "messenger", messages: [{
+      source_message_id: "M7001_" + Math.round(ts * 1000), source_thread_id: "7001", from_name: "Ann", from_address: "friend", body_text: text, ts }] } });
+    expect((await resp.json()).stored).toBe(1);
+    await expect(page.locator("#detail-content .bento-msg", { hasText: text })).toHaveCount(1, { timeout: 60_000 });
+  };
+  await page.getByRole("button", { name: "Reply", exact: true }).first().click();
+  await expect(input).toBeFocused();
+  await input.pressSequentially("see you Friday");
+  for (let i = 0; i < 6; i += 1) await page.keyboard.press("ArrowLeft");
+  await arrives("first while typing");
+  await page.keyboard.type("on "); // no click back into the box: the cursor never left it
+  await expect(input).toHaveValue("see you on Friday");
+  await expect(quote).toContainText("Replying to");
+  const drafts = async () => (await (await page.request.get("/api/drafts")).json()).drafts
+    .filter((d) => d.thread_id === "messenger:7001").map((d) => [d.body, d.state, !!d.reply_to_message_id]);
+  await expect.poll(drafts).toEqual([["see you on Friday", "draft", true]]);
+
+  await page.reload();
+  await expect(input).toHaveValue("see you on Friday");
+  await expect(quote).toContainText("Replying to");
+  await page.getByRole("button", { name: "Send", exact: true }).hover();
+  await page.mouse.down();
+  await arrives("second, mid-click");
+  await page.getByRole("button", { name: "Send", exact: true }).hover();
+  await page.mouse.up();
+  await expect(page.locator("#detail-content .bento-msg--pending")).toContainText("see you on Friday");
+  await expect(input).toHaveValue("");
+  await expect.poll(drafts).toEqual([["see you on Friday", "queued", true]]);
+
+  await page.locator("#detail-content .bento-msg", { hasText: "first while typing" }).getByRole("button", { name: "Forward" }).click();
+  await expect(page.locator("#editor-body")).toHaveValue(/^Forwarded from .+\n\nfirst while typing/);
+  await expect(page.locator("#editor-to")).toBeVisible();
+  await page.locator("#editor-discard").click();
+});

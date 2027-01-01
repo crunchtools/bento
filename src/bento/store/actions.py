@@ -258,9 +258,9 @@ class ActionsMixin(_Base):
         holds the lock and commits."""
         action, thread_id = str(row["action"]), str(row["thread_id"])
         was = json.loads(row["undo"] or "{}")
-        if action == "react" and thread_id.startswith(("messenger:", "slack:")):
+        if action == "react" and thread_id.startswith(("messenger:", "slack:", "linkedin:")):
             # A newer reaction on the message replaces this one, whatever its emoji: the older one tried again after
-            # it would undo it (a2899). Elsewhere each emoji is a reaction of its own.
+            # it would undo it (a2899, a2915). Elsewhere each emoji is a reaction of its own.
             newer = self._conn.execute(
                 "SELECT id, state, undo, prior FROM actions WHERE thread_id = ? AND id > ? AND action = 'react'"
                 " AND state IN ('queued', 'sent', 'done') AND result != 'superseded'"
@@ -709,9 +709,9 @@ class ActionsMixin(_Base):
             shown = apply_own_reaction(prior, emoji, remove, source)
             react = {"source_message_id": source_message_id, "emoji": emoji, "remove": bool(remove), **place}
             restore = prior
-            if source == "slack":
+            if source in ("slack", "linkedin"):
                 replaces = [] if remove else own_reactions_replaced(prior, emoji, source)
-                react["replaces"], restore = self._replace_slack_reacts_locked(thread_id, react, replaces, prior, now)
+                react["replaces"], restore = self._replace_reacts_locked(thread_id, react, replaces, prior, now)
             undo = {"react": react, "reactions_restore": {full_mid: restore}}
             cur = self._conn.execute(
                 "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
@@ -735,13 +735,14 @@ class ActionsMixin(_Base):
             "state": state,
         }
 
-    def _replace_slack_reacts_locked(
+    def _replace_reacts_locked(
         self, thread_id: str, react: dict[str, Any], replaces: list[str], prior: str, now: str
     ) -> tuple[list[str], str]:
-        """Have a new Slack reaction stand in for those on the same message that haven't landed. Those still waiting
-        are dropped. One on its way may or may not land, so like them it goes in what the new one takes off in Slack,
-        and so does whatever it was itself to take off. Returns those emoji, ``replaces`` included, and the reactions
-        to go back to should Slack refuse: what was there before the oldest one dropped. The caller holds the lock."""
+        """Have a new Slack or LinkedIn reaction stand in for those on the same message that haven't landed. Those
+        still waiting are dropped. One on its way may or may not land, so like them it goes in what the new one takes
+        off at the source, and so does whatever it was itself to take off. Returns those emoji, ``replaces`` included,
+        and the reactions to go back to should the source refuse: what was there before the oldest one dropped. The
+        caller holds the lock."""
         waiting = self._conn.execute(
             "SELECT id, state, undo FROM actions WHERE thread_id = ? AND action = 'react'"
             " AND state IN ('queued', 'sent') AND json_extract(undo, '$.react.source_message_id') = ? ORDER BY id DESC",

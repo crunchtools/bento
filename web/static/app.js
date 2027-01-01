@@ -409,13 +409,18 @@ function bentoReactionCount(entry) {
   return n > 0 ? n : 1;
 }
 
+// Whether two emoji are the same one: a site may write ❤ with or without the mark (U+FE0F) that asks for colour. Pure.
+function bentoSameEmoji(a, b) {
+  return String(a || "").replace(/\ufe0f/g, "") === String(b || "").replace(/\ufe0f/g, "");
+}
+
 // Add Scott's just-picked reaction to a message's reactions list optimistically, mirroring the store's
 // apply_own_reaction: mark that emoji his own (count 1 when new, bumped when it was only others'), AND --
 // since Messenger allows one reaction per person per message -- drop his ``mine`` off any OTHER emoji and
 // decrement it, so the new reaction REPLACES the old one rather than piling up (a2795 C02). The harvested
 // bubble reconciles it on the next refresh. Pure; returns a new list, never mutating the input.
-// ``replaceable`` lists the emoji that give way, for Slack: one he put on there that Bento can't pick stays. Without
-// it they all do.
+// ``replaceable`` lists the emoji that give way, for Slack and LinkedIn: one he put on there that Bento can't pick
+// stays. Without it they all do.
 function bentoAddReaction(reactions, emoji, replaceable) {
   const list = Array.isArray(reactions) ? reactions : [];
   if (!emoji) return list.slice();
@@ -426,11 +431,11 @@ function bentoAddReaction(reactions, emoji, replaceable) {
     if (!r || !r.emoji) { if (r) out.push(r); continue; }
     const entry = Object.assign({}, r);
     const count = bentoReactionCount(entry);
-    if (entry.emoji === emoji) {
+    if (bentoSameEmoji(entry.emoji, emoji)) {
       found = true;
       if (!entry.mine) { entry.count = count + 1; entry.mine = true; }
       out.push(entry);
-    } else if (entry.mine && (!replaceable || replaceable.indexOf(entry.emoji) !== -1)) {
+    } else if (entry.mine && (!replaceable || replaceable.some(function (e) { return bentoSameEmoji(e, entry.emoji); }))) {
       delete entry.mine;
       if (count - 1 <= 0) continue; // he was the only one on it -> drop the pill
       entry.count = count - 1;
@@ -454,7 +459,7 @@ function bentoRemoveReaction(reactions, emoji) {
   for (let i = 0; i < list.length; i++) {
     const r = list[i];
     if (!r) continue;
-    if (r.emoji === emoji) {
+    if (bentoSameEmoji(r.emoji, emoji)) {
       const count = bentoReactionCount(r);
       if (count - 1 <= 0) continue; // only one -> drop the pill
       const entry = Object.assign({}, r);
@@ -504,7 +509,7 @@ function bentoHeldLines(held, threadId, label) {
 // checked state before it clicks, so this is the optimistic guess.
 function bentoReactionIsMine(reactions, emoji) {
   if (!emoji || !Array.isArray(reactions)) return false;
-  return reactions.some(function (r) { return r && r.emoji === emoji && r.mine; });
+  return reactions.some(function (r) { return r && bentoSameEmoji(r.emoji, emoji) && r.mine; });
 }
 
 // Why Bento can't do ``control`` ("reply" or "react") on this message, or "" when it can or its source has no

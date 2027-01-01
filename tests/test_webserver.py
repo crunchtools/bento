@@ -12,10 +12,12 @@ import time
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from bento import webserver
+from bento.eml import IngestMessage
 from bento.store import DEFAULT_SETTINGS, SourceLabel, Store
 from bento.sync import SyncResult
 from bento.webserver import BentoApp
@@ -2162,6 +2164,42 @@ def test_chat_forward_composes_into_the_picked_conversation(app: BentoApp) -> No
     assert draft["slack_channel"] == "D0TGT222"
     assert draft["body"].startswith("Forwarded from ")
     assert "the original words" in draft["body"]
+
+
+def test_chat_forward_opens_as_a_new_message_with_the_chosen_text(app: BentoApp) -> None:
+    # From the button on a message: nobody is picked yet, so it goes nowhere until the editor's To names someone.
+    for account in app._store.list_accounts("pending"):
+        app._store.update_account(account.id, enabled=True, status="approved")
+    app._store.upsert_account("messenger", "messenger")
+    lines = [
+        IngestMessage(
+            source="messenger",
+            source_message_id=f"M{n}",
+            source_thread_id="9",
+            from_name="Ann",
+            to="Ann",
+            body_text=text,
+        )
+        for n, text in enumerate(("first words", "second words", ""))
+    ]
+    app._store.upsert_messages("messenger", lines)
+
+    def forward(message_id: str) -> tuple[int, dict[str, Any]]:
+        asked = {"kind": "forward", "thread_id": "messenger:9", "message_id": message_id}
+        answer = app.handle("POST", "/api/drafts", None, json.dumps(asked).encode())
+        return answer.status, json.loads(answer.body)
+
+    status, draft = forward("messenger:M0")
+    assert (status, draft["kind"], draft["source"], draft["account"], draft["thread_id"]) == (
+        200,
+        "compose",
+        "messenger",
+        "messenger",
+        "",
+    )
+    assert draft["body"] == "Forwarded from Ann\n\nfirst words"
+    assert forward("messenger:M2")[0] == 400  # no text in it
+    assert forward("messenger:M7")[0] == 400  # not in this conversation
 
 
 def test_chat_forward_without_a_source_message_is_refused(app: BentoApp) -> None:

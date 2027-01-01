@@ -168,6 +168,36 @@ def test_apply_own_reaction_never_raises_on_junk() -> None:
     assert emoji.apply_own_reaction("", "", remove=False) == ""
 
 
+# ---- own_reactions_replaced (which of his give way to a new pick, a2795 C02 / a2915) --------------
+
+
+def test_own_reactions_replaced_one_per_message_sources_give_up_any() -> None:
+    # Messenger/Messages/Gmail hold one reaction per person: whatever he had gives way to the new pick.
+    stored = json.dumps([{"emoji": "😆", "count": 1, "mine": True}])
+    assert emoji.own_reactions_replaced(stored, "👍", "messenger") == ["😆"]
+    assert emoji.own_reactions_replaced(stored, "😆", "messenger") == []  # re-pick of the same: nothing replaced
+
+
+def test_own_reactions_replaced_slack_and_linkedin_only_what_bento_offers() -> None:
+    # Slack and LinkedIn let him hold several; only the ones Bento offers give way, a source-only one stays.
+    stored = json.dumps([{"emoji": "👍", "count": 1, "mine": True}, {"emoji": "🔥", "count": 1, "mine": True}])
+    assert emoji.own_reactions_replaced(stored, "❤️", "slack") == ["👍"]  # 🔥 isn't offered, so it stays
+    assert emoji.own_reactions_replaced(stored, "❤", "linkedin") == ["👍"]
+
+
+def test_own_reactions_replaced_matches_the_heart_bare() -> None:
+    # A heart scraped from the page carries U+FE0F; it is recognised as the offered bare ❤ either way round.
+    stored_with = json.dumps([{"emoji": "❤️", "count": 1, "mine": True}])
+    assert emoji.own_reactions_replaced(stored_with, "👍", "linkedin") == ["❤️"]
+    # Re-picking the same heart in its bare form replaces nothing: it is the one he already has.
+    assert emoji.own_reactions_replaced(stored_with, "❤", "linkedin") == []
+
+
+def test_apply_own_reaction_remove_matches_a_scraped_heart_with_its_selector() -> None:
+    # Removing bare ❤ clears a stored ❤️ (with U+FE0F): the two are one reaction (a2915).
+    assert emoji.apply_own_reaction('[{"emoji": "❤️", "count": 1, "mine": true}]', "❤", remove=True) == ""
+
+
 # ---- preserve_own_reactions (carry the 'mine' flag across a scrape overwrite, a2795 C02) ----------
 
 
@@ -219,3 +249,10 @@ def test_is_single_emoji_accepts_one_grapheme_and_rejects_the_rest() -> None:
     assert not emoji.is_single_emoji(5)
     assert not emoji.is_single_emoji(["😀"])
     assert not emoji.is_single_emoji(None)
+
+
+def test_a_read_that_shows_his_new_heart_is_not_older_than_his_click() -> None:
+    stored = '[{"emoji":"\u2764","count":1,"mine":true}]'  # as Bento's menu writes it
+    shown = '[{"emoji":"\u2764\ufe0f","count":1}]'  # as LinkedIn's page does
+    assert not emoji.predates_own_reaction(shown, stored, "\u2764", remove=False)
+    assert emoji.predates_own_reaction(shown, "", "\u2764", remove=True)

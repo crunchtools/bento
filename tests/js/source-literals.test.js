@@ -51,7 +51,7 @@ const ALLOWED = {
     'threadSource === "messages"',
     // (A) feature: the Gmail-only newsletter unsubscribe toggle.
     'm.source === "gmail" && m.newsletter',
-    // (B) runtime: Slack reactions allow several per person (keepsMine); Slack permalink/channel from the thread.
+    // (B) runtime: the Slack permalink/channel from the thread.
     'm.source === "slack"', 'threadSource === "slack"',
     // (C) reply-widget: which composer the footer shows, and which bubble a reply targets inline.
     'if (source === "messenger" || source === "linkedin")', '} else if (source === "messages") {',
@@ -79,7 +79,7 @@ const ALLOWED = {
   ],
   "app-texts.js": [
     // (C) widget: the text box acts only on its own Google Messages draft.
-    'd.source !== "messages" || !d.thread_id',
+    'd.source === "messages" && d.thread_id && !takeBackUnsent',
   ],
   "app-settings-detail.js": [
     // (A) the untouched Gmail @-triage label mirror block (Red Hat Gmail only).

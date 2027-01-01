@@ -13,11 +13,6 @@
   // edited or dismissed.
   const bubbledDrafts = new Set();
 
-  // The bubble a Messenger direct reply targets: {smid, snippet} (a2795 M04), or null for a plain reply. Set
-  // by a message card's Reply; shows a "Replying to <snippet>" bar over the inline composer, drives Messenger's
-  // own Reply on that bubble, and is cleared on send, cancel, or leaving the thread.
-  let replyTarget = null;
-
   function setViewMode(mode) {
     // Switching tabs within the same thread keeps the scroll position and which messages are
     // expanded (Prime's spec); a fresh thread open (renderedThreadId differs) takes the defaults.
@@ -375,7 +370,7 @@
     if (!smid) return;
     const prev = m.reactions;
     m.reactions = remove ? bentoRemoveReaction(m.reactions, emoji)
-      : bentoAddReaction(m.reactions, emoji, m.source === "slack" ? BENTO_REACTIONS.slack : null);
+      : bentoAddReaction(m.reactions, emoji, BENTO_REACTIONS_KEPT.indexOf(m.source) >= 0 ? BENTO_REACTIONS[m.source] : null);
     renderDetailBody();
     postJSON("/api/messenger/react", { thread_id: currentThread.thread_id, source_message_id: smid, emoji: emoji, remove: remove })
       .then(watchReaction)
@@ -576,6 +571,9 @@
     slack: ["👍", "❤️", "😂", "🎉", "👀", "✅"],
     linkedin: ["👍", "❤", "👏", "😂", "😮", "😊"],
   };
+  // Where he can have several on one message: another pick takes the place of these only, and one he put on there that
+  // Bento can't pick stays.
+  const BENTO_REACTIONS_KEPT = ["slack", "linkedin"];
 
   // Whether Bento can offer a react picker for this source: a fixed quick set (the chat sources) or a free
   // single-emoji input where the source takes any emoji (Gmail, reaction_set "any"). A source declaring react
@@ -770,15 +768,19 @@
       right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
         if (!currentThread) return;
         if (m.source === "messenger" || m.source === "messages" || m.source === "linkedin") {
-          replyTarget = { tid: currentThread.thread_id,
-            smid: bareMessageId(m),
-            snippet: (m.snippet || (m.body_text || "").slice(0, 80) || "").trim() };
-          renderDetailBody();
-          focusChatComposer();
+          replyInBox(currentThread.thread_id, { smid: bareMessageId(m), snippet: messageSnippet(m) });
         } else {
           openEditor("reply", currentThread.thread_id);
         }
       }));
+    }
+    // Forward on a chat: a new message with this one's text, to whoever he picks (B6, a2915). Mail has it under the thread.
+    if (isChat && bentoCapability(m.source, "new_message").tier !== "n/a") {
+      right.appendChild(!/^\s*(\(no body captured\)\s*)?$/.test(m.body_text || "") // the server's word for no text at all
+        ? cardIcon(svgIcon("forward"), "Forward", function () {
+          if (currentThread) openEditor("forward", currentThread.thread_id, m.message_id);
+        })
+        : greyedIcon("forward", "Forward", "This message has no text to forward"));
     }
     right.appendChild(greyedIcon("more", "More", "Bento has no other actions for a single message"));
     head.appendChild(right);
@@ -1289,16 +1291,16 @@
 
   function renderDetailBody() {
     renderHeld();
-    // The box is drawn anew below: he keeps typing where he was, whatever made the thread redraw.
-    const typing = textArea && document.activeElement === textArea.input
-      ? { tid: textArea.tid, from: textArea.input.selectionStart, to: textArea.input.selectionEnd } : null;
-    detailContent.textContent = "";
+    // The box he types in stays on the page, and the rest is drawn anew above it (a2915).
+    const box = messageBoxToKeep();
+    Array.from(detailContent.childNodes).forEach(function (node) { if (node !== box) node.remove(); });
     detailFrames = [];
     if (!currentThread) return;
 
+    const body = document.createDocumentFragment();
     const messages = currentThread.messages || [];
     if (messages.length === 0) {
-      detailContent.appendChild(el("p", "bento-note", "This thread has no messages."));
+      detailContent.insertBefore(el("p", "bento-note", "This thread has no messages."), box);
       return;
     }
 
@@ -1310,38 +1312,39 @@
     const summaryMode = viewMode === "summary";
     // Long threads load the newest page; a "Load older" control at the top pages the rest in on
     // demand (older messages collapsed, like Gmail), keeping the reader's scroll position put.
-    if (currentThread.older_cursor) detailContent.appendChild(loadOlderControl());
+    if (currentThread.older_cursor) body.appendChild(loadOlderControl());
     const lastIndex = messages.length - 1;
     messages.forEach(function (m, i) {
-      detailContent.appendChild(renderMessageCard(m, i === lastIndex, summaryMode));
+      body.appendChild(renderMessageCard(m, i === lastIndex, summaryMode));
     });
 
     // Footer. Messenger and LinkedIn get an INLINE chat composer at the bottom of the thread, plus any
     // optimistic pending bubbles not yet reconciled with a harvested one (a2795 live-QE #14/#1, a2820). Gmail
     // and Slack keep the email-shaped Reply/Forward pills (Slack still posts via its own tab through the
-    // overlay, and shows the same bubble until the message comes back: a2805). Google Messages has its own message box (app-texts.js).
+    // overlay, and shows the same bubble until the message comes back: a2805). Google Messages has its own (app-texts.js).
     const source = (messages[0] && messages[0].source) || currentThread.source;
     if (source === "messenger" || source === "linkedin") {
       restoreFailedSends(currentThread.thread_id);
-      drawPending(source, messages);
-      detailContent.appendChild(chatComposer());
+      drawPending(source, messages, body);
+      if (!box) body.appendChild(chatComposer(currentThread.thread_id));
     } else if (source === "messages") {
-      detailContent.appendChild(textComposer(currentThread.thread_id, messages));
-      if (typing && typing.tid === currentThread.thread_id) {
-        textArea.input.focus();
-        textArea.input.setSelectionRange(typing.from, typing.to);
-      }
+      if (!box) body.appendChild(textComposer(currentThread.thread_id));
+      const tid = currentThread.thread_id;
+      textSends[tid] = textSendsToShow(textSends[tid] || [], messages); // those that have arrived are done with
+      drawTextSends(tid);
     } else if (bentoCapability(source, "reply").tier !== "n/a") {
-      drawPending(source, messages); // a Slack reply on its way
-      detailContent.appendChild(bottomReplyPills(source));
+      drawPending(source, messages, body); // a Slack reply on its way
+      body.appendChild(bottomReplyPills(source));
     }
+    detailContent.insertBefore(body, box);
+    if (box) messageBox.redraw();
   }
 
   // The open thread's sends that aren't among its messages yet, drawn after them; the others are done with.
-  function drawPending(source, messages) {
+  function drawPending(source, messages, body) {
     const stillPending = bentoPendingToShow(pendingByThread[currentThread.thread_id] || [], messages);
     pendingByThread[currentThread.thread_id] = stillPending;
-    stillPending.forEach(function (p) { detailContent.appendChild(pendingBubble(p, source)); });
+    stillPending.forEach(function (p) { body.appendChild(pendingBubble(p, source)); });
   }
 
   // A reply sent from the full editor, shown in its thread at once (a2805).
@@ -1349,6 +1352,7 @@
     const entry = { id: "pending:draft-" + draft.id, draftId: draft.id, body: draft.body, ts: Date.now() / 1000 };
     const others = (pendingByThread[draft.thread_id] || []).filter(function (p) { return p.draftId !== draft.id; });
     pendingByThread[draft.thread_id] = others.concat(entry); // sent again after a failure: one bubble, not two
+    bubbledDrafts.add(draft.id);
     if (!currentThread || currentThread.thread_id !== draft.thread_id) return;
     renderDetailBody();
     detailContent.scrollTop = detailContent.scrollHeight;
@@ -1446,83 +1450,6 @@
       showToast("Still couldn't send that message.", "danger");
       renderDetailBody();
     });
-  }
-
-  // The inline chat composer at the bottom of a Messenger/Slack thread: a growing textarea and Send. Enter
-  // sends, Shift+Enter makes a newline. On send it shows the text at once as a pending bubble, then drives the
-  // draft send; a failure marks that bubble "Not sent". (a2795 live-QE #14.)
-  // Focus the inline composer's textarea (after a message's Reply set a target, a2795 M04).
-  function focusChatComposer() {
-    const ta = detailContent && detailContent.querySelector(".bento-chatcompose__input, .bento-textbox__input");
-    if (ta && typeof ta.focus === "function") ta.focus();
-  }
-
-  // Put the "Replying to <snippet>" bar in a composer when a bubble is targeted (a2795 M04): shows the quoted
-  // bubble and an × to cancel back to a plain thread reply. Only shown for the thread the target belongs to.
-  function addReplyBar(wrap, tid) {
-    if (replyTarget && replyTarget.tid === tid) {
-      const replyBar = el("div", "bento-chatcompose__replybar");
-      replyBar.appendChild(el("span", "bento-chatcompose__replylabel", "Replying to"));
-      replyBar.appendChild(el("span", "bento-chatcompose__replysnippet", replyTarget.snippet || "message"));
-      const cancel = el("button", "bento-chatcompose__replycancel");
-      cancel.type = "button";
-      cancel.setAttribute("aria-label", "Cancel reply");
-      cancel.appendChild(el("span", "bento-icon", "×"));
-      cancel.addEventListener("click", function () { replyTarget = null; renderDetailBody(); });
-      replyBar.appendChild(cancel);
-      wrap.appendChild(replyBar);
-    }
-  }
-
-  // The bubble this send replies to, if one is targeted in this thread. Taking it clears the bar.
-  function takeReplyTarget(tid) {
-    const target = (replyTarget && replyTarget.tid === tid) ? replyTarget : null;
-    if (target) replyTarget = null;
-    return target;
-  }
-
-  function chatComposer() {
-    const wrap = el("div", "bento-chatcompose");
-    const tid = currentThread && currentThread.thread_id;
-    addReplyBar(wrap, tid);
-    const inputRow = el("div", "bento-chatcompose__row");
-    const ta = el("textarea", "bento-chatcompose__input");
-    ta.rows = 1;
-    ta.placeholder = "Message…";
-    const send = el("button", "pf-v6-c-button pf-m-primary bento-chatcompose__send");
-    send.type = "button";
-    send.appendChild(el("span", "pf-v6-c-button__text", "Send"));
-    function submit() {
-      const text = ta.value.trim();
-      if (!text || !tid) return;
-      ta.value = "";
-      const target = takeReplyTarget(tid);
-      const entry = { id: "pending:" + Date.now(), body: text, ts: Date.now() / 1000 };
-      (pendingByThread[tid] = pendingByThread[tid] || []).push(entry);
-      renderDetailBody();
-      detailContent.scrollTop = detailContent.scrollHeight;
-      sendChatReply(tid, text, target && target.smid).then(function (draftId) {
-        // Keep the draft id on the pending bubble: a delivery failure that comes back later (pollSendFailures)
-        // is matched to this bubble by it, and Retry/Edit act on it (a2795 M19).
-        entry.draftId = draftId;
-        bubbledDrafts.add(draftId);
-      }, function (err) {
-        console.warn("Bento: chat send failed", err);
-        entry.failed = true;
-        entry.draftId = err && err.draftId;
-        if (entry.draftId) bubbledDrafts.add(entry.draftId);
-        showToast("Couldn't send that message.", "danger");
-        renderDetailBody();
-      });
-    }
-    send.addEventListener("click", submit);
-    ta.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
-    });
-    inputRow.appendChild(ta);
-    inputRow.appendChild(send);
-    wrap.appendChild(inputRow);
-    return wrap;
   }
 
   // The Summary tab's body for ONE message: a summary of this message plus a one-line note of its

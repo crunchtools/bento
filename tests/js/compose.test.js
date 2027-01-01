@@ -260,7 +260,7 @@ test("a failed text to a new number opens in the editor again; one in a conversa
   const page = editor(byUrl);
   const opened = [];
   let draft;
-  Object.assign(page.page, { openThread: (id) => opened.push(id), getJSON: () => Promise.resolve(draft), noteEditor: () => opened.push("editor") });
+  Object.assign(page.page, { openThread: (id) => opened.push(id), getJSON: () => Promise.resolve(draft), noteEditor: () => opened.push("editor"), takeBackUnsent: () => false });
   vm.runInContext("openEditorWith = async function () { noteEditor(); }", page.page);
   for (draft of [{ source: "messages", thread_id: "messages:k" }, { source: "messages", thread_id: "messages:new:13305550123" }]) {
     await vm.runInContext("openDraftById(1)", page.page);

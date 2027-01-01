@@ -101,8 +101,8 @@ function excerpt(file, from, to) {
 
 test("a chat reply that fails while its bubble is showing: the button says what pressing it means (a2828)", async () => {
   // The page's own bubble, failure poll and resend, from the reply being sent to the button being pressed.
-  const code = "const pendingByThread = {};\n"
-    + excerpt("app-thread.js", "  // The open thread's sends that aren't among", "  // The inline chat composer at the bottom")
+  const code = "const pendingByThread = {};\nconst bubbledDrafts = new Set();\n"
+    + excerpt("app-thread.js", "  // The open thread's sends that aren't among", "  // The Summary tab's body for ONE message")
     + excerpt("app-compose.js", "  async function retryChatDraft(", "  // Delete a failed chat draft")
     + excerpt("app-actions.js", "  let sendFailureCursor", "  // A send that fails is known to have failed");
   const node = (tag, className, textContent) => ({ tag, className, textContent, children: [],
@@ -124,7 +124,7 @@ test("a chat reply that fails while its bubble is showing: the button says what 
       postJSON: async (url, body) => { posts.push([url, { ...body }]); return { token: "t" }; },
     });
     vm.runInContext(code + `
-      function renderDetailBody() { detailContent.children = []; drawPending("messenger", currentThread.messages); }
+      function renderDetailBody() { detailContent.children = []; drawPending("messenger", currentThread.messages, detailContent); }
       showSendingReply({ id: 5, thread_id: "messenger:9", body: "on my way" });`, page, { filename: "app-thread.js" });
     assert.ok(words(detailContent).includes("Sending…"));
     await vm.runInContext("pollSendFailures()", page);

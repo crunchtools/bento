@@ -304,3 +304,32 @@ def test_a_trash_saved_by_an_older_bento_still_rolls_back(app: BentoApp) -> None
         assert store.pending_actions(_ME)
         store.complete_action(action, ok=False, error="refused")
     assert _where(app, _MAIL) == {"allinboxes"}
+
+
+def test_a_messenger_chat_back_in_its_list_leaves_trash(app: BentoApp) -> None:
+    """Messenger has no Trash, but an older Bento left its label on a chat's messages. A full read of the chat list, or
+    a new message, brings the chat back to one place, the inbox."""
+    thread = "messenger:77"
+    app._store.upsert_account("messenger", "messenger")
+    for account in app._store.list_accounts("pending"):
+        app._store.update_account(account.id, enabled=True, status="approved")
+    for back in ("list read", "message"):
+        _arrives(app, thread, "Mold", -60, from_address="self", from_name="me", chip="")
+        _set(app, "UPDATE messages SET in_inbox = 0, archived_at = '2026-12-30T00:00:00+00:00'")
+        _set(
+            app,
+            "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+            " SELECT 'messenger:Mold', id FROM labels WHERE path = 'Trash'",
+        )
+        assert _where(app, thread) == {"trash"}
+        if back == "list read":
+            _set(
+                app,
+                "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids, undo, state, created_at,"
+                " updated_at) VALUES ('web', 'delete', ?, 'messenger', '[]', '{}', 'done', '2026-12-30', '2026-12-30')",
+                (thread,),
+            )
+            assert app._store.bring_back_places("messenger", "messenger", {thread}, "messenger:inbox") == [thread]
+        else:
+            _arrives(app, thread, "L77", 0, from_address="self", from_name="me", chip="")  # its row in the chat list
+        assert _where(app, thread) == {"allinboxes"}, back

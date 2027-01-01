@@ -10,7 +10,7 @@ from urllib.parse import quote, unquote
 # The package namespace is the monkeypatch seam for summarize_message (tests patch
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
-from bento.eml import SAFE_IMAGE_MIME_TYPES, list_attachments
+from bento.eml import NO_BODY, SAFE_IMAGE_MIME_TYPES, list_attachments
 from bento.newsletter import (
     NewsletterDigester,
     NewsletterMessage,
@@ -625,21 +625,29 @@ class ThreadsMixin(_Base):
             fields["subject"] = base_subject if base_subject.lower().startswith("fwd:") else f"Fwd: {base_subject}"
         return fields
 
-    def _chat_forward(self, origin: str | None, source: str, source_thread_id: str, forward_to: str) -> Response:
+    def _chat_forward(self, origin: str | None, source_thread_id: str, message_id: str, forward_to: str) -> Response:
         """A forward on a chat source: a compose into the conversation the user picked (``forward_to``),
         carrying the source message's text under a "Forwarded from <label>" line. One send path, no
         native forward dialog -- so LinkedIn forwards like the rest, as a new message into the picked
-        conversation. The label is the source conversation's title; the body is its latest message."""
+        conversation. The label is the source conversation's title, or who is in it; the body is ``message_id``'s,
+        or the latest message's. With no ``forward_to`` it is a new message on that account, and the editor's To
+        picks."""
         src = self._store.get_thread(source_thread_id)
-        if src is None or not src.messages:
+        found = [m for m in src.messages if message_id in ("", m.message_id)] if src is not None else []
+        if src is None or not found or found[-1].body_text.strip() in ("", NO_BODY):
             return _json(400, {"error": "nothing to forward"}, origin)
+        source = src.source
+        label = src.title.strip() or ", ".join(p for p in src.participants if p != "me") or "a conversation"
+        body = f"Forwarded from {label}\n\n{found[-1].body_text}"
+        if not forward_to:
+            draft = self._store.create_draft(account=src.account, source=source, kind="compose", body=body)
+            return _json(200, draft, origin)
         # The forward target is a picked conversation, exactly like a requires_picker compose: a well-formed
         # but stale or forged forward_to names nothing Bento holds, so refuse at create rather than store a
         # draft that composes into the void (the send path's picker guard only covers kind="compose"; a
         # forward draft would otherwise slip past it -- gatehouse #137).
         if self._store.get_thread(forward_to) is None:
             return _json(400, {"error": "pick a conversation Bento already knows"}, origin)
-        text = src.messages[-1].body_text
         pre = self._draft_prefill("compose", forward_to)
         account = pre.get("account") or (self._store.enabled_account_addresses()[:1] or [""])[0]
         draft = self._store.create_draft(
@@ -649,7 +657,7 @@ class ThreadsMixin(_Base):
             thread_id=forward_to,
             slack_channel=pre.get("slack_channel", ""),
             slack_conv_id=pre.get("slack_conv_id", ""),
-            body=f"Forwarded from {src.title}\n\n{text}",
+            body=body,
         )
         return _json(200, draft, origin)
 
@@ -680,12 +688,11 @@ class ThreadsMixin(_Base):
         # source (and so routed and guarded as read-only), never defaulted to 'gmail' (a2807).
         acct = self._store.get_account(account)
         source = pick("source", "") or derived or (acct.kind if acct is not None else "gmail")
-        # A forward on a chat source is a new message into the conversation the user picked (forward_to),
-        # prefilled with the source message's text. Bento composes it down the one send path; no driver
-        # calls the platform's own forward. Gmail keeps its native in-thread forward (handled below).
-        forward_to = pick("forward_to")
-        if kind == "forward" and source != "gmail" and forward_to:
-            return self._chat_forward(origin, source, thread_id, forward_to)
+        # A forward on a chat source is a new message into the conversation the user picked (forward_to), or picks
+        # next in the editor, prefilled with the source message's text. Bento composes it down the one send path; no
+        # driver calls the platform's own forward. Gmail keeps its native in-thread forward (handled below).
+        if kind == "forward" and source != "gmail":
+            return self._chat_forward(origin, thread_id, pick("message_id"), pick("forward_to"))
         # A compose whose source picks its recipient from known conversations (requires_picker) must
         # name the resolved conversation; without one it could never be a valid send, so refuse it when
         # the source was chosen explicitly. An account-kind compose still opens as a scratch draft so the

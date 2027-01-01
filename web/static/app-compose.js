@@ -8,7 +8,8 @@
   // the Send button, which arms a one-time token and posts it to the single send path.
 
   let currentDraft = null;
-  let editorSaveTimer = null;
+  let editorSaveTimer = null; // set while the editor holds words the server doesn't have yet
+  const EDITOR_RETRY_MS = 5000;
   // True from the moment a compose/reply is requested until its overlay is actually shown (or the open
   // failed). The editor opens asynchronously (create the draft, then show), and during that gap editorView
   // is still hidden, so the global keyboard-shortcut guard would let single keys (e/s/...) act on the thread
@@ -273,6 +274,8 @@
   async function openEditorWith(getDraft, errorMessage) {
     editorOpening = true;
     try {
+      // Another draft takes the editor over: what is in it is saved first, or stays.
+      if (!(await saveEditorWords())) return;
       const d = await getDraft();
       currentDraft = d;
       await populateEditorFrom(d.account);
@@ -287,17 +290,19 @@
     }
   }
 
-  function openEditor(kind, threadId) {
+  // ``messageId``: the message a chat's Forward is on. That opens as a new message with its text in it.
+  function openEditor(kind, threadId, messageId) {
     return openEditorWith(
-      function () { return postJSON("/api/drafts", { kind: kind, thread_id: threadId || "" }); },
+      function () { return postJSON("/api/drafts", { kind: kind, thread_id: threadId || "", message_id: messageId || "" }); },
       "Couldn't open the editor."
     );
   }
 
-  // Reopen an existing draft in the editor (used by the send-failure Retry).
+  // Reopen an existing draft where he wrote it (used by the Drafts list and the send-failure Retry).
   async function openDraftById(draftId) {
     try {
       const d = await getJSON("/api/drafts/" + encodeURIComponent(draftId));
+      if (takeBackUnsent(d)) { openThread(d.thread_id); return; } // typed in the chat's own box: it's back there
       // A text in a conversation has Retry and Edit in its box; one to a new number has no conversation yet (a2911).
       if (d.source === "messages" && d.thread_id && !bentoIsNewChat(d.thread_id)) { openThread(d.thread_id); return; }
       await openEditorWith(function () { return d; }, "Couldn't reopen that draft.");
@@ -355,6 +360,7 @@
         return null;
       }
       editorStatus.textContent = "Not saved";
+      if (currentDraft && !editorSaveTimer) editorSaveTimer = setTimeout(saveEditor, EDITOR_RETRY_MS);
       return null;
     }
   }
@@ -455,32 +461,8 @@
     }
   }
 
-  // Send a chat reply (Messenger/Slack) straight through the draft pipeline, no overlay: create the reply
-  // draft for the thread (the server prefills the account/recipient), set its body, arm a one-time token and
-  // post it to the single send path. Used by the inline chat composer (a2795 live-QE #14). Resolves with the
-  // draft id (the pending bubble keeps it so a later delivery failure can be matched back to this bubble, and
-  // Retry/Edit can act on the draft). Rejects with the draft id attached (err.draftId) so the caller can mark
-  // its optimistic bubble failed AND offer Retry/Edit/Discard on the stranded draft rather than orphaning it
-  // in the Drafts list (a2795 M19).
-  async function sendChatReply(threadId, body, replyToMessageId) {
-    const d = await postJSON("/api/drafts", { kind: "reply", thread_id: threadId || "" });
-    // reply_to_message_id targets a specific bubble (Messenger "Reply to", a2795 M04); '' is a plain reply
-    // into the thread. The extension drives Messenger's own Reply on that bubble so the sent message quotes it.
-    try {
-      await postJSON2("PATCH", "/api/drafts/" + d.id,
-        { account: d.account, body: body, reply_to_message_id: replyToMessageId || "" });
-      const armed = await postJSON("/api/drafts/" + d.id + "/arm", {});
-      await postJSON("/api/drafts/" + d.id + "/send", { token: armed.token });
-      watchSend();
-    } catch (err) {
-      err.draftId = d.id;
-      throw err;
-    }
-    return d.id;
-  }
-
-  // Re-send a chat draft that failed to send (a2795 M19 Retry): arm a fresh token and post to the send path.
-  // The body is already on the draft; a delivery failure reverted it to 'draft', so re-arming is enough.
+  // Send a chat draft as it stands on the server, from the message box or again after it failed (a2795 M19 Retry):
+  // arm a fresh token and post it to the send path.
   // ``confirmResend`` carries the labelled-button confirmation for a maybe_sent draft, so the re-arm is allowed (a2828).
   async function retryChatDraft(draftId, confirmResend) {
     const armed = await postJSON("/api/drafts/" + draftId + "/arm", confirmResend ? { confirm_resend: true } : {});
@@ -503,15 +485,28 @@
     closeEditor();
   }
 
+  // Save what was typed since the last autosave. False, with the editor left as it is, when it couldn't be (a2915).
+  async function saveEditorWords() {
+    while (currentDraft && editorSaveTimer) {
+      if ((await saveEditor()) === null && editorSaveTimer) {
+        showToast("Couldn't save what you typed, so it stays open here.", "danger");
+        return false;
+      }
+    }
+    return true;
+  }
+
   // Close the editor. Words typed since the last autosave are saved first, and then the server is told, so
   // a Gmail reply's draft goes to Gmail's Drafts too.
   async function closeEditor() {
     const closing = currentDraft;
     peopleAsked += 1; // nobody is waiting for a people search any more
-    const saving = editorSaveTimer ? saveEditor() : null; // reads the fields now, before they are reused
+    if (closing && editorSaveTimer) {
+      if (!(await saveEditorWords())) return;
+      if (!currentDraft || currentDraft.id !== closing.id) return; // closed, or another opened, meanwhile
+    }
     currentDraft = null;
     closeOverlay(editorView);
-    if (saving) await saving;
     if (closing && closing.source === "gmail") {
       try { await postJSON("/api/drafts/" + closing.id + "/close", {}); } catch (e) { showToast("Saved in Bento, but not in Gmail's Drafts.", "danger"); }
     }

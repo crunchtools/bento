@@ -529,27 +529,53 @@ function bentoLiFailures(tried, now) {
     var cid = bentoLiCidOf(action.thread_id);
     var emoji = action.emoji;
     var remove = action.remove === true;
+    // His earlier reactions this one replaces (Slack and LinkedIn both let him hold several): taken off once the
+    // new one is on, so a refusal there leaves the old ones on rather than losing both (a2915). None on a remove.
+    var replaces = remove ? [] : (action.replaces || []);
     var bubble = null;
-    // His reaction with this emoji as the page shows it now: the pill, and whether it is his.
-    function pill() {
-      return fresh(bubble).reactions.filter(function (r) { return bentoLiSameEmoji(r.emoji, emoji); })[0];
+    // His pill for ``which`` as the page shows it now, whether or not it is his.
+    function pillFor(which) {
+      return fresh(bubble).reactions.filter(function (r) { return bentoLiSameEmoji(r.emoji, which); })[0];
     }
     function settled() {
-      var shown = pill();
+      var shown = pillFor(emoji);
       return remove ? !(shown && shown.mine) : !!(shown && shown.mine);
+    }
+    // The replaced reactions still on as his -- those left to take off.
+    function leftOn() {
+      return replaces.filter(function (r) { var p = pillFor(r); return !!(p && p.mine); });
+    }
+    // Take the replaced reactions off, one at a time; resolves true once none of his remain, harmless on a rerun.
+    function takeReplacedOff() {
+      var on = leftOn();
+      if (!on.length) return Promise.resolve(true);
+      pillFor(on[0]).button.click();
+      return until(6 * 1000, function () { return leftOn().length < on.length; }).then(function (fewer) {
+        return fewer ? takeReplacedOff() : false;
+      });
+    }
+    // Put the new reaction on (or take it off): its button, clicked, then held until the page shows and saves it.
+    // ``null`` when LinkedIn offers no such reaction; true/false whether it settled.
+    function putNew() {
+      if (settled()) return Promise.resolve(true);
+      var shown = pillFor(emoji);
+      return (shown ? Promise.resolve(shown.button) : pickEmoji(bubble, emoji)).then(function (button) {
+        if (!button) return null;
+        button.click();
+        return until(6 * 1000, settled).then(function (ok) { return ok && saved(settled); });
+      });
     }
     return findBubble(cid, action.source_message_id).then(function (found) {
       bubble = found;
       if (!bubble) return fail("LinkedIn isn't showing that message");
-      if (settled()) return DONE;
-      var shown = pill();
-      return (shown ? Promise.resolve(shown.button) : pickEmoji(bubble, emoji)).then(function (button) {
-        if (!button) return fail("LinkedIn doesn't offer that reaction on this message");
-        button.click();
-        return until(6 * 1000, settled).then(function (ok) {
-          return ok && saved(settled);
-        }).then(function (ok) {
-          return ok ? DONE : fail("LinkedIn didn't show the reaction change");
+      return putNew().then(function (ok) {
+        if (ok === null) return fail("LinkedIn doesn't offer that reaction on this message");
+        if (!ok) return fail("LinkedIn didn't show the reaction change");
+        // The new one is on and saved; only now do the ones it replaces come off, and it is done once they are.
+        return takeReplacedOff().then(function (off) {
+          return off && (!replaces.length || saved(function () { return !leftOn().length; }));
+        }).then(function (off) {
+          return off ? DONE : fail("LinkedIn didn't take the replaced reaction off");
         });
       });
     });

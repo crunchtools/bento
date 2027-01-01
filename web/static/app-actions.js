@@ -519,7 +519,7 @@
         // Reply (r) goes where the source can send (Gmail, Slack); a read-only text takes none.
         // Reply all / Forward (a/f) are email-only, so they stay no-ops on any chat thread.
         if (intent.kind === "reply" && currentThread && currentThread.source === "messages") {
-          if (textArea) textArea.input.focus();
+          focusMessageBox();
           break;
         }
         if (!targetCanSend()) break;

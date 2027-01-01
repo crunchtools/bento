@@ -336,6 +336,10 @@ def parse_display_date_utc(raw: str, tz: tzinfo = UTC) -> datetime | None:
     return None
 
 
+#: The text of a stored message that came without any, such as a lone picture.
+NO_BODY = "(no body captured)"
+
+
 def compose_eml(message: IngestMessage) -> str:
     """Compose a well-formed RFC 5322 ``.eml`` string from an ingested message.
 
@@ -358,7 +362,7 @@ def compose_eml(message: IngestMessage) -> str:
     if message.source_thread_id:
         eml["X-Bento-Source-Thread-Id"] = message.source_thread_id
 
-    eml.set_content(message.display_body() or "(no body captured)")
+    eml.set_content(message.display_body() or NO_BODY)
     if message.body_html.strip():
         eml.add_alternative(message.body_html, subtype="html")
     return eml.as_string()

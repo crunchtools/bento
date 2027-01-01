@@ -342,6 +342,12 @@ function makeNode(tag) {
       toggle(c, force) { const on = force === undefined ? !classes.has(c) : !!force; if (on) classes.add(c); else classes.delete(c); return on; },
     },
     appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+    insertBefore(c, before) {
+      const added = c.tagName === "#fragment" ? c.children.splice(0) : [c];
+      added.forEach((n) => { n.parentNode = this; });
+      this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, ...added);
+      return c;
+    },
     remove() {
       const p = this.parentNode;
       if (p && Array.isArray(p.children)) { const i = p.children.indexOf(this); if (i >= 0) p.children.splice(i, 1); }
@@ -430,6 +436,7 @@ const { textSendsToShow, textSendBubble, queueText } = require("../../web/static
 const { BENTO_ACTIONS, BENTO_BULK_ORDER } = require("../../web/static/app-helpers.js");
 global.BENTO_ACTIONS = BENTO_ACTIONS;
 global.watchReaction = () => undefined; // app-actions.js
+global.messageBoxToKeep = () => null; // app-composer.js: no message box on this page
 const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
 
 test("reader toolbar renders the shared BENTO_ACTIONS set (a2885: one source of truth with the list bulk toolbar)", () => {
@@ -467,13 +474,33 @@ test("thread card (Gmail): React opens a free emoji input, not the quick six (a2
     "no fixed quick-six buttons for an any-emoji source");
 });
 
+test("thread card: every chat message offers Forward, greyed when it has no text; mail has it under the thread (a2915)", () => {
+  const saved = { openEditor: global.openEditor, currentThread: global.currentThread };
+  const opened = [];
+  global.openEditor = (...args) => opened.push(args);
+  const forward = (source, text) => {
+    global.currentThread = { thread_id: source + ":c1", source, messages: [] };
+    return buttonNamed(renderMessageCard({ source, from_name: "Ann", message_id: source + ":m1", body_text: text }, true, false), "Forward");
+  };
+  for (const source of ["messenger", "linkedin", "slack", "messages"]) {
+    forward(source, "Lunch?").click();
+    assert.deepEqual(opened.pop(), ["forward", source + ":c1", source + ":m1"]);
+    for (const none of ["", "(no body captured)\n"]) {
+      const empty = allButtons(renderMessageCard({ source, message_id: source + ":m2", body_text: none }, true, false))
+        .find((b) => /^Forward/.test(b.getAttribute("aria-label") || b.title));
+      assert.ok(empty.disabled, source + ": nothing to forward");
+    }
+  }
+  assert.equal(forward("gmail", "Lunch?"), undefined);
+  Object.assign(global, saved);
+});
+
 test("thread card (Gmail): typing an emoji POSTs an add, a non-emoji is refused inline (a2850/B7)", () => {
   const saved = { post: global.postJSON, ct: global.currentThread, toast: global.showToast, dc: global.detailContent,
-    vm: global.viewMode, ta: global.textArea, add: global.bentoAddReaction, rm: global.bentoRemoveReaction, mine: global.bentoReactionIsMine };
+    vm: global.viewMode, add: global.bentoAddReaction, rm: global.bentoRemoveReaction, mine: global.bentoReactionIsMine };
   const posts = [];
   global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
   global.showToast = () => null;
-  global.textArea = null; // sendReaction redraws before POSTing; with no messages renderDetailBody returns at once
   global.detailContent = makeNode("div");
   global.viewMode = "full";
   global.bentoAddReaction = addReaction;
@@ -499,7 +526,7 @@ test("thread card (Gmail): typing an emoji POSTs an add, a non-emoji is refused 
   input._listeners.keydown({ key: "Enter", stopPropagation() {}, preventDefault() {} });
   assert.deepEqual(posts.map((p) => p.body.emoji), ["✅", "\u{1F389}"]);
   Object.assign(global, { postJSON: saved.post, currentThread: saved.ct, showToast: saved.toast,
-    detailContent: saved.dc, viewMode: saved.vm, textArea: saved.ta, bentoAddReaction: saved.add,
+    detailContent: saved.dc, viewMode: saved.vm, bentoAddReaction: saved.add,
     bentoRemoveReaction: saved.rm, bentoReactionIsMine: saved.mine });
 });
 
@@ -666,14 +693,13 @@ test("thread card (LinkedIn): picking his own emoji in the React menu POSTs a re
   // reacted with toggles it OFF through the shared endpoint, the linkedin: prefix stripped.
   const posts = [];
   const saved = {
-    post: global.postJSON, ct: global.currentThread, toast: global.showToast, ta: global.textArea,
+    post: global.postJSON, ct: global.currentThread, toast: global.showToast,
     dc: global.detailContent, vm: global.viewMode,
     add: global.bentoAddReaction, rm: global.bentoRemoveReaction, mine: global.bentoReactionIsMine,
   };
   global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
   global.showToast = () => null;
   // sendReaction redraws the thread before POSTing; with no messages renderDetailBody returns at once.
-  global.textArea = null;
   global.detailContent = makeNode("div");
   global.viewMode = "full";
   global.bentoAddReaction = addReaction;
@@ -694,7 +720,7 @@ test("thread card (LinkedIn): picking his own emoji in the React menu POSTs a re
     assert.equal(posts[0].body.source_message_id, "M2-abc_m3", "the linkedin: prefix is stripped");
     assert.equal(posts[0].body.remove, true, "picking his own emoji removes it");
   } finally {
-    global.postJSON = saved.post; global.currentThread = saved.ct; global.textArea = saved.ta;
+    global.postJSON = saved.post; global.currentThread = saved.ct;
     global.detailContent = saved.dc; global.viewMode = saved.vm;
     global.showToast = saved.toast; global.bentoAddReaction = saved.add; global.bentoRemoveReaction = saved.rm;
     global.bentoReactionIsMine = saved.mine;
@@ -705,13 +731,12 @@ test("thread card (Slack): picking a quick emoji in the React menu POSTs an add 
   // The add/change path for a quick-set source: picking an emoji he has NOT reacted with POSTs an add.
   const posts = [];
   const saved = {
-    post: global.postJSON, ct: global.currentThread, toast: global.showToast, ta: global.textArea,
+    post: global.postJSON, ct: global.currentThread, toast: global.showToast,
     dc: global.detailContent, vm: global.viewMode,
     add: global.bentoAddReaction, rm: global.bentoRemoveReaction, mine: global.bentoReactionIsMine,
   };
   global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
   global.showToast = () => null;
-  global.textArea = null;
   global.detailContent = makeNode("div");
   global.viewMode = "full";
   global.bentoAddReaction = addReaction;
@@ -726,7 +751,7 @@ test("thread card (Slack): picking a quick emoji in the React menu POSTs an add 
     assert.deepEqual(posts.map((p) => [p.url, p.body.source_message_id, p.body.emoji, p.body.remove]),
       [["/api/messenger/react", "1.2", "✅", false]]);
   } finally {
-    global.postJSON = saved.post; global.currentThread = saved.ct; global.textArea = saved.ta;
+    global.postJSON = saved.post; global.currentThread = saved.ct;
     global.detailContent = saved.dc; global.viewMode = saved.vm;
     global.showToast = saved.toast; global.bentoAddReaction = saved.add; global.bentoRemoveReaction = saved.rm;
     global.bentoReactionIsMine = saved.mine;
@@ -1126,6 +1151,10 @@ test("heldLines: the open conversation's own, each naming the service, what wait
 test("addReaction: marks the emoji mine and replaces my previous reaction (one per person), never mutates (a2795 C02)", () => {
   // A brand-new emoji becomes mine at count 1; an existing OTHERS' pill is left as it is.
   const base = [{ emoji: "👍", count: 2 }];
+  // LinkedIn's page writes his heart with U+FE0F, and Bento's menu without: one and the same (a2915).
+  const heart = [{ emoji: "❤\ufe0f", count: 1, mine: true }];
+  assert.deepEqual([addReaction(heart, "❤"), removeReaction(heart, "❤"), reactionIsMine(heart, "❤")], [heart, [], true]);
+  assert.deepEqual(addReaction(heart, "👍", ["👍", "❤"]), [{ emoji: "👍", count: 1, mine: true }]);
   const added = addReaction(base, "❤");
   assert.deepEqual(added, [{ emoji: "👍", count: 2 }, { emoji: "❤", count: 1, mine: true }]);
   assert.deepEqual(base, [{ emoji: "👍", count: 2 }]); // input untouched

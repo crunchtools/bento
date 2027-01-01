@@ -4839,10 +4839,38 @@ def test_slack_recipients_offer_his_own_dm_by_his_name(store: Store) -> None:
     said("DJO", "1735241236.000100", from_name="Scott McCarty", from_address="self", to="Jo Park")
     said("DTO", "1735241237.000100", from_name="Tom Reed", to="me")  # only Tom has written: not a note to himself
     offered = {r["name"]: r["thread_id"] for r in store.recipients("slack", account="workspace")}
-    assert offered == {"Scott McCarty (you)": "slack:DME", "Jo Park": "slack:DJO"}
+    assert offered == {"Scott McCarty (you)": "slack:DME", "Jo Park": "slack:DJO", "Tom Reed": "slack:DTO"}
     assert [r["thread_id"] for r in store.recipients("slack", account="workspace", q="scott")] == ["slack:DME"]
     said("DNN", "1735241238.000100", account="other", from_address="self", to="me")  # his name isn't known there
     assert store.recipients("slack", account="other") == [{"name": "Me (you)", "thread_id": "slack:DNN"}]
+
+
+def test_slack_recipients_name_a_conversation_whoever_wrote_last(store: Store) -> None:
+    def said(tid: str, second: int, sender: str, to: str) -> None:
+        his = {"from_address": "self"} if sender == "Scott McCarty" else {}
+        message = IngestMessage(
+            source="slack",
+            source_message_id=f"1735241{second}.000100",
+            source_thread_id=tid,
+            chip="DM",
+            from_name=sender,
+            to=to,
+            **his,
+        )
+        store.upsert_messages("workspace", [message])
+
+    def offered() -> dict[str, object]:
+        return {str(r["name"]): r["thread_id"] for r in store.recipients("slack", account="workspace")}
+
+    said("DJO", 100, "Scott McCarty", "Jo Park")
+    said("DJO", 101, "Jo Park", "me")
+    said("GAB", 102, "Scott McCarty", "Jo Park, Tom Reed")
+    everyone = {"Jo Park": "slack:DJO", "Jo Park, Tom Reed": "slack:GAB"}
+    assert offered() == everyone
+    said("GAB", 103, "Tom Reed", "Jo Park, me")
+    assert offered() == everyone
+    said("DJO", 104, "", "me")  # a line whose sender Bento couldn't name says nothing new
+    assert offered() == everyone
 
 
 def test_slack_says_whose_reaction_it_is(store: Store) -> None:
@@ -4989,12 +5017,52 @@ def test_linkedin_react_is_always_queued_and_optimistic(store: Store) -> None:
     assert any(r["emoji"] == "👍" and r.get("mine") for r in _li_reactions(store))
 
 
-def test_linkedin_react_keeps_his_other_reactions_like_slack(store: Store) -> None:
+def test_linkedin_react_replaces_his_last_one_like_slack(store: Store) -> None:
+    # Picking another reaction replaces the last, on LinkedIn as on Slack (a2915). He held 👍; picking ❤ leaves
+    # only ❤ his, and the 👍 it replaced rides out in ``replaces`` for the driver to take off.
     store.upsert_messages("linkedin", [_li_bubble("m1")])
     store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍")
-    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "❤")  # a second of his own stays (one person, several)
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "❤")
     mine = {r["emoji"] for r in _li_reactions(store) if r.get("mine")}
-    assert mine == {"👍", "❤"}
+    assert mine == {"❤"}
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert (entry["emoji"], entry["replaces"]) == ("❤", ["👍"])
+
+
+def test_linkedin_react_leaves_a_source_only_reaction_alone(store: Store) -> None:
+    # A reaction he added in LinkedIn that Bento can't pick (not in LINKEDIN_REACTIONS) stays, exactly as Slack's.
+    stored = '[{"emoji":"🔥","count":1,"mine":true}]'
+    store.upsert_messages("linkedin", [_li_bubble("m1", reactions=stored, reactions_read=True)])
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍")
+    mine = {r["emoji"] for r in _li_reactions(store) if r.get("mine")}
+    assert mine == {"🔥", "👍"}
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert entry["replaces"] == []
+
+
+def test_linkedin_react_recognises_a_scraped_heart_with_its_selector(store: Store) -> None:
+    # LinkedIn's page stores ❤️ (U+2764 + U+FE0F); picking 👍 must still see it as the offered bare ❤ and take it
+    # off, naming it in the form the page holds so the driver's pill match finds it (a2915).
+    stored = '[{"emoji":"❤️","count":1,"mine":true}]'
+    store.upsert_messages("linkedin", [_li_bubble("m1", reactions=stored, reactions_read=True)])
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍")
+    assert {r["emoji"] for r in _li_reactions(store) if r.get("mine")} == {"👍"}
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert entry["replaces"] == ["❤️"]
+
+
+def test_a_linkedin_reaction_on_its_way_gives_way_to_a_newer_one(store: Store) -> None:
+    # A change of mind while the first reaction is on its way: the older one gives way rather than landing after and
+    # undoing the newer, and the newer takes off what the older would have (a2915), as Slack already does.
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    smid = f"M{_LI_CID}_m1"
+    first = store.queue_messenger_react(_LI_TID, smid, "👍")
+    store.pending_actions("linkedin")  # first handed out
+    second = store.queue_messenger_react(_LI_TID, smid, "❤")
+    held = store.hold_action_not_ready(first["id"], "LinkedIn went quiet")
+    assert held is not None and held["state"] == "done"  # given up for the newer one, never sent after it
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert (entry["id"], entry["replaces"]) == (second["id"], ["👍"])
 
 
 def test_linkedin_react_rejects_unknown_emoji_and_preview_rows(store: Store) -> None:

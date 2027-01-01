@@ -2057,3 +2057,31 @@ path = "extension/chrome/messages-content.js"
 pattern = "bentoMsgPhoneE164"
 justification = "The web app reads the number Scott types and the extension reads the number Google shows, and the two are served separately with no file in common. They must agree exactly, so tests/js/phone-numbers.json drives both copies through the same cases in one test (a2911)."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-composer.js"
+pattern = "takeBackUnsent"
+justification = "Called from three files: here when a box is drawn, app-texts.js for texts left unsent, and app-compose.js when a draft is opened from the list. The check looks at one file at a time."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-composer.js"
+pattern = "focusMessageBox"
+justification = "Called from three files: here, app-texts.js (Edit on an unsent text) and app-actions.js (the r shortcut). The check looks at one file at a time."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-composer.js"
+pattern = "messageSnippet"
+justification = "Called from two files: here and the Reply button in app-thread.js, so both name a quoted message the same way. The check looks at one file at a time."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-composer.js"
+pattern = "replyBar"
+justification = "Builds one element, the \"Replying to\" bar; inlining it into the box's redraw would bury the three lines that decide whether the bar changes at all."
+classification = "by_design"
