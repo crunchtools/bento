@@ -38,9 +38,10 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 ### B5: New message from scratch (**write**)
 
-1. Start a new message in Bento, pick a conversation you already have, write a body, and send.
+1. Start a new message in Bento, type a phone number you have never texted (Scott names one), write a body, and send.
+2. Repeat with a conversation you already have, picked by name.
 
-**Pass when:** it sends to exactly that conversation and arrives once in Bento and in Google Messages.
+**Pass when:** each sends to exactly that number or conversation and arrives once in Bento and in Google Messages; the new number starts a new conversation.
 
 ### B6: Reply, Reply all, and Bento forward (**write**)
 
