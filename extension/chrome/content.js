@@ -2668,10 +2668,13 @@ var BENTO_ACTION_LABELS = {
         sendResponse({ ok: false, retry: false, error: "no Gmail id to react to" });
         return; // sync reply
       }
-      // Gmail stamps the authenticated sender on the reaction send, so from/name only keep the payload
-      // well-formed; the account address is this tab's own.
-      gm("react", { thread: reactThread, parent: reactParent, emoji: want.emoji, gmail_id: want.gmail_id,
-        from: currentAccountAddress(), name: "" }).then(function (resp) {
+      // Reading the conversation first teaches the page Gmail's own ids for mail Scott wrote (see nativeId), without
+      // which Gmail knows no such message.
+      readThread(want.thread_id, [want.source_message_id]).then(function (read) {
+        if (!read.ok) return { status: 0, error: "couldn't read the conversation to react to it: " + read.error, unsent: true };
+        return gm("react", { thread: reactThread, parent: reactParent, emoji: want.emoji, gmail_id: want.gmail_id,
+          from: currentAccountAddress() });
+      }).then(function (resp) {
         // No status: it may have reached Gmail all the same, unless it never left the page (a2926).
         sendResponse({ ok: resp.status === 200, retry: resp.status === 0, error: resp.error || "",
           maybe_sent: resp.status === 0 && !resp.unsent });

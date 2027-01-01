@@ -647,39 +647,73 @@ function draftRequest(req, now) {
       });
     },
 
-    // Add an emoji reaction to one message. Gmail has no reaction API of its own: it sends a reaction as a
-    // reply-style message carrying the emoji, captured live (spec 003 §4, S21). Op 2 is that message -- the
-    // length-78 shape a reply uses, with [70] the emoji and [74]=4, Gmail's reaction marker; op 3 marks the
-    // thread (^io_re, ^io_fwd) over the parent. One POST, like a reply. There is NO remove op: Gmail offers
-    // none (clicking your own chip only re-syncs the view), so the server refuses a Gmail un-react, and
-    // holds a new one for Bento's undo window first. req: {thread, parent, emoji, from, name, gmail_id}, thread
-    // and parent decimal. ``gmail_id`` is the message id Bento chose (msg-a:r<n>), the same on every try.
-
-    // GUESS (a2850): op 3's exact label nesting and the reaction message id were read from an elided capture;
-    // op 2's [70]/[74]/emoji are from the capture verbatim. The manual-QA B7 run confirms the whole shape.
+    // Add an emoji reaction to one message. Gmail sends a reaction as a small reply carrying the emoji, and this is the
+    // request its own page sends (recorded from it, a2942): one change adds that reply, addressed to the other person on
+    // the mail, and one marks the message as answered. Gmail turns it down (400) without the recipient, the subject
+    // and, in slot 15, the Message-ID of the mail it answers, so those are read from the conversation first. Sending the
+    // same id again leaves one reaction (tried live), so a try nobody heard of can be repeated. There is NO remove.
+    // req: {thread, parent, emoji, from, gmail_id}, thread and parent decimal. ``unsent``: nothing went out.
     react: function (req) {
       var thread = nativeId("thread", req.thread);
       var parent = nativeId("msg", req.parent);
-      var now = Date.now();
-      var id = /^msg-a:r\d+$/.test(req.gmail_id || "") ? req.gmail_id : "msg-a:r" + now;
-      var number = BigInt(id.slice(7)).toString(36);
-      var nullArray = function (n) { return new Array(n).fill(null); };
-      var message = nullArray(78);
-      message[0] = id;
-      message[1] = [1, req.from, req.name || ""].concat(nullArray(6), [req.from]);
-      message[6] = now;
-      message[8] = [null, [[0, req.emoji]], null, null, null, null, 1];
-      message[10] = ["^all", "^pfg", "^f_bt", "^f_btns", "^f_cl", "^i", "^u"];
-      message[15] = "<CA" + number + "-" + number + "@mail.gmail.com>";
-      message[17] = now;
-      message[70] = [req.emoji];
-      message[74] = 4;
-      message[77] = [];
-      var op2 = [2, [thread, [null, [[message], parent, 1, null, [now]]]]];
-      var op3 = [3, [thread, [null, null, null, null, null, null, [["^io_re", "^io_fwd"], [], [parent]]]]];
-      var payload = [null, [[op2, op3]], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
-      return post("s", payload).then(function (resp) {
-        return { status: resp.status, error: resp.error || "", unsent: !!resp.unsent };
+      var nulls = function (n) { return new Array(n).fill(null); };
+      // Why Gmail turned a request down: the HTTP status, then what its answer says without the markup, cut short.
+      // Without this a refusal reached Bento blank.
+      var refusal = function (resp) {
+        if (resp.error || resp.status === 200) return resp.error || "";
+        var said = resp.text.replace(/^\)\]\}'/, "").replace(/<(script|style|head)\b[\s\S]*?<\/\1>/gi, " ")
+          .replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+        return "Gmail answered " + resp.status + (said ? ": " + said : " and gave no reason");
+      };
+      return post("fd", [[[thread, 1]], 1]).then(function (read) {
+        if (read.status !== 200) return { status: read.status, error: refusal(read), unsent: true };
+        // The message is there twice: a row with its sender (1) and Message-ID (39), and [id, body], the body with the
+        // To (0) and Cc (1) lists and the subject (4).
+        var row = null;
+        var body = null;
+        (function walk(node) {
+          if (!Array.isArray(node)) return;
+          if (node[0] === parent && typeof node[39] === "string") row = node;
+          else if (node[0] === parent && node.length === 2 && Array.isArray(node[1])) body = node[1];
+          else node.forEach(walk);
+        })(JSON.parse(read.text));
+        // 404 and 422 are Bento's own words here, for a refusal no second try would change.
+        if (!row || !body) return { status: 404, error: "Gmail doesn't show the message to react to", unsent: true };
+        var me = String(req.from || "").toLowerCase();
+        var people = [row[1]].concat(body[0] || [], body[1] || [])
+          .filter(function (p) { return Array.isArray(p) && typeof p[1] === "string"; });
+        var others = people.filter(function (p, i) {
+          var address = p[1].toLowerCase();
+          return address !== me && people.findIndex(function (q) { return q[1].toLowerCase() === address; }) === i;
+        });
+        if (!me || others.length !== 1) {
+          return { status: 422, error: "Bento can only react to Gmail mail between you and one other person", unsent: true };
+        }
+        var self = people.find(function (p) { return p[1].toLowerCase() === me; });
+        var name = (self && self[2]) || req.from;
+        var now = Date.now();
+        var message = nulls(78);
+        message[0] = req.gmail_id;
+        message[1] = [1, req.from, name].concat(nulls(6), [req.from]);
+        message[2] = [[1, others[0][1], others[0][2] || ""]];
+        message[6] = now;
+        message[7] = /^re:/i.test(body[4] || "") ? body[4] : "Re: " + (body[4] || "");
+        message[8] = [null, [[0, '<div><p style="font-size:50px;margin-top:0;margin-bottom:0;">' + req.emoji
+          + '</p><p style="margin-top:10px;margin-bottom:0;">' + name.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+          + " reacted via Gmail</p></div>"]], null, null, null, null, 1];
+        message[10] = ["^all", "^pfg", "^f_bt", "^f_btns", "^f_cl"];
+        message[15] = row[39];
+        message[17] = now;
+        message[41] = 0;
+        message[70] = [req.emoji];
+        message[74] = 4; // a reaction
+        message[77] = [];
+        var ops = [
+          [2, [thread, [null, [message, parent, 1, null, [now]]]]],
+          [3, [thread, nulls(6).concat([[["^io_re"], ["^io_fwd"], [parent]]])]]
+        ];
+        return post("s", [null, [ops], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2])
+          .then(function (resp) { return { status: resp.status, error: refusal(resp), unsent: !!resp.unsent }; });
       });
     },
 

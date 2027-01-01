@@ -548,6 +548,36 @@ test("a picture comes at its largest from the message's data, and again once it 
   assert.deepEqual(batches.flat().filter(([body]) => body.startsWith("Look")), [["Look\n[Photo]", []], ["Look\n[Photo]", [ROOT + "drawn"]]]);
 });
 
+test("a picture LinkedIn keeps on its own site reaches Bento, drawn or not, asked for as its page does (a2935)", async () => {
+  // As LinkedIn serves them today: the whole address is the root, there is no list of sizes, and it answers 401
+  // to a request without the sign-in.
+  const at = (name) => "https://www.linkedin.com/dms/prv/image/v2/" + name + "/messaging-image-720/0/1?m=1&v=beta&t=x";
+  const page = await openPage();
+  const asked = [];
+  page.self.fetch = async (url, opts) => {
+    asked.push([url, opts.credentials]);
+    const ok = opts.credentials === "same-origin";
+    return { ok, status: ok ? 200 : 401, blob: async () => ({ type: "image/png", size: 9, url }) };
+  };
+  page.self.FileReader = class { readAsDataURL(blob) { this.result = "data:image/png;base64,of " + blob.url.split("/")[7]; this.onload(); } };
+  const picture = (name) => ({ renderContent: [{ vectorImage: { rootUrl: at(name), artifacts: [] } }] });
+  const drawn = message("2-ann==", "a9", "ann", "Look", page.now, { ...picture("open"), images: [at("open")] });
+  page.threads["2-ann=="].push(drawn);
+  page.emit("messages", { data: { elements: [drawn, message("2-bob==", "b9", "bob", "", page.now, picture("closed"))] } });
+  await page.pass(2000);
+  for (const [cid, words, name] of [["2-ann==", "Look\n[Photo]", "open"], ["2-bob==", "[Photo]", "closed"]]) {
+    const row = page.rows(cid, "M").find((r) => r.body_text === words);
+    assert.deepEqual(JSON.parse(JSON.stringify(row.photos || [])), [{ id: liMediaId(row.source_message_id, 0), mime: "image/png", data: "of " + name }], name);
+  }
+  // Nothing else on LinkedIn's site, nor one that only looks like it, is ever asked for.
+  asked.length = 0;
+  const others = ["https://www.linkedin.com/feed/x", "https://www.linkedin.com.example.net/dms/prv/x", "http://www.linkedin.com/dms/prv/x"];
+  page.emit("messages", { data: { elements: others.map((rootUrl, i) => message("2-bob==", "c" + i, "bob", "No " + i, page.now, { renderContent: [{ vectorImage: { rootUrl } }] })) } });
+  await page.pass(2000);
+  assert.ok(page.rows("2-bob==", "M").some((r) => r.body_text === "No 2\n[Photo]"));
+  assert.deepEqual(asked, []);
+});
+
 test("the list's own wording for a picture is not a second message, and a new line after it is (a2913)", async () => {
   for (const [body, told] of [["Look", "Ann: Look"], ["", "Ann sent a photo"], ["", "Ann: IMG_2041.jpg"]]) {
     const page = await openPage();

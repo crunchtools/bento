@@ -472,8 +472,9 @@ function bentoLiWithoutLabels(s) {
   return String(s || "").replace(BENTO_LI_LABEL, "").trim();
 }
 
-// LinkedIn's image servers: the only place a picture is ever fetched from.
-var LINKEDIN_CDN = /^https:\/\/[a-z0-9.-]+\.licdn\.com\//;
+// Where LinkedIn keeps pictures, the only places one is ever fetched from: its image servers, and for a picture in a
+// message its own site, which answers only the signed-in page (a2935).
+var LINKEDIN_CDN = /^https:\/\/(?:[a-z0-9.-]+\.licdn\.com|www\.linkedin\.com\/dms)\//;
 
 // The addresses of a message's pictures, each at its largest. Its data gives a root and the ending of each size
 // ({rootUrl, artifacts: [{width, height, fileIdentifyingUrlPathSegment}]}), or a root that is whole (a2913).
@@ -1115,8 +1116,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var BATCH_HEARD = 90; // the messages last heard of
   var BATCH_OLDEST = 40; // the oldest drawn, so the history walk can have a page sent again that Bento lost
   var MAX_CONVERSATIONS = 60;
-  // Attachment images in the open conversation, captured to /api/media (S14). Only images on LinkedIn's own
-  // media CDN are capturable; the gate (Bento.photoSrc) also takes blob:/data:, so nothing else is fetched.
+  // Attachment images in the open conversation, captured to /api/media (S14). Only images where
+  // LinkedIn keeps them (LINKEDIN_CDN) are capturable; the gate (Bento.photoSrc) also takes blob:/data:, nothing else.
   var LINKEDIN_MAX_PHOTOS_PER_MSG = 6;
   var LINKEDIN_MAX_PHOTOS_PER_BATCH = 24;
   var LINKEDIN_MAX_PHOTO_BYTES = 2 * 1024 * 1024;
@@ -1356,7 +1357,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       if (!record) return;
       // Attachment images drawn in this bubble, captured to /api/media (S14). Every image in the message's
       // own content is taken EXCEPT a sender avatar or presence glyph (those sit in the profile/link block),
-      // gated by Bento.photoSrc so only an image on LinkedIn's media CDN (or an inline blob/data URL) is kept.
+      // gated by Bento.photoSrc so only an image in LINKEDIN_CDN (or an inline blob/data URL) is kept.
       var imgs = [];
       Array.prototype.forEach.call(b.item.querySelectorAll("img"), function (img) {
         if (img.closest('[class*="profile-picture"], [class*="presence-entity"], .msg-s-event-listitem__link')) return;
@@ -1521,6 +1522,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       maxPerBatch: LINKEDIN_MAX_PHOTOS_PER_BATCH,
       maxBytes: LINKEDIN_MAX_PHOTO_BYTES,
       cdn: LINKEDIN_CDN,
+      credentials: "same-origin", // its image servers are another site, so they still get no cookie
       diagType: "linkedin-photos",
       skipped: liPhotosSkipped,
     });

@@ -17,18 +17,21 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
 // do nothing, and ``status`` is how it answers one (0: it can't be reached). Gmail refuses every list request after
 // ``readsUntil``. ``catalog`` is its answer to a request for the label list. ``told`` is what the worker heard.
-function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity, reactable = [], postThrows = "" }) {
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity, reactable = [], postThrows = "", to = [["me@example.com", "Me"]], cc = [], fdStatus = 200, account = "" }) {
   const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0, told: [] };
+  // Mail Scott wrote has an id of its own kind (``native``), which only a list tells.
+  const nativeMessage = (m) => m.native || "msg-f:" + dec(m.hex);
+  const nativeThread = (t) => (mail.find((m) => m.thread === t && m.nativeThread) || {}).nativeThread || "thread-f:" + dec(t);
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
-    Object.assign(row, { 0: "msg-f:" + dec(m.hex), 1: [1, m.email || "a@example.com", ""], 6: m.ts || 1, 9: "", 10: m.labels.slice(), 55: m.hex });
+    Object.assign(row, { 0: nativeMessage(m), 1: [1, m.email || "a@example.com", ""], 6: m.ts || 1, 9: "", 10: m.labels.slice(), 55: m.hex });
     return row;
   };
   const listOf = (query) => {
     const threads = [...new Set(mail.filter((m) => find(query, m)).map((m) => m.thread))];
     return threads.map((t) => {
       const node = new Array(20).fill(null);
-      return Object.assign(node, { 0: "s", 1: "", 2: 1, 3: "thread-f:" + dec(t), 4: mail.filter((m) => m.thread === t).map(messageRow), 19: t });
+      return Object.assign(node, { 0: "s", 1: "", 2: 1, 3: nativeThread(t), 4: mail.filter((m) => m.thread === t).map(messageRow), 19: t });
     });
   };
   const draftNodes = () => drafts.map((d) => {
@@ -71,6 +74,14 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
         page.lists.push({ query, count });
         if (page.lists.length > readsUntil) this.status = 500;
         this.responseText = JSON.stringify([0, null, null, more, query === "in:draft" ? draftNodes() : listOf(query)]);
+      } else if (/\/i\/fd/.test(this.url)) {
+        // One whole conversation: a row per message, then [id, body] for each (recorded live, a2942).
+        const [[thread]] = payload[0];
+        const held = mail.filter((m) => nativeThread(m.thread) === thread);
+        const rowOf = (m) => Object.assign(new Array(57).fill(null), { 0: nativeMessage(m), 1: [1, m.email || "a@example.com", "Ann <A>"], 27: m.hex, 39: "<" + m.hex + "@mail>" });
+        const people = (list) => (list.length ? list.map(([address, name]) => [1, address, name]) : null);
+        this.status = fdStatus;
+        this.responseText = JSON.stringify([0, [[thread, [[thread, "s"], held.map(rowOf)], held.map((m) => [nativeMessage(m), [people(to), people(cc), null, null, "Lunch?"]])]]]);
       } else {
         page.posts.push(payload);
         this.status = status;
@@ -121,9 +132,11 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
     if (m) return { querySelector: (sel) => (/Add reaction/.test(sel) && reactableSet.has(m[1]) ? {} : null) };
     return look(null)(selector);
   };
+  const accountButton = { getAttribute: (name) => (name === "aria-label" ? "Google Account: Me (" + account + ")" : null) };
   context.Bento = {
     MAX_ROWS: 200, attr: (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "", text: (el) => (el && el.words) || "",
-    q: (root, selector) => (selector === ".y6 span.bog" && root.subject ? { words: root.subject } : null),
+    q: (root, selector) => (selector === ".y6 span.bog" && root.subject ? { words: root.subject }
+      : account && root === document && /Google Account/.test(selector) ? accountButton : null),
     start(_source, scrape, enrich) { page.scrape = () => plain(scrape().messages); page.enrich = async (rows) => { await enrich(rows); return rows; }; },
   };
   ["gmail-sync.js", "content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
@@ -630,27 +643,60 @@ test("once Bento has changed mail, rows drawn before it are not read as Gmail's 
   assert.equal("source_labels" in fresh, false); // the server leaves labels alone without the field
 });
 
-test("a Gmail reaction is sent as one reply-style message carrying the emoji (a2850 S21)", async () => {
-  const page = gmailPage({ mail: conversation("^i"), find: () => true });
-  const r = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄" } });
-  assert.deepEqual([r.ok, r.retry], [true, false]);
-  assert.equal(page.posts.length, 1); // one POST, like a reply
-  const [op2, op3] = page.posts[0][1][0];
-  assert.equal(op2[0], 2); // op 2 carries the new message
-  assert.equal(op3[0], 3); // op 3 marks the thread's labels
-  const message = op2[1][1][1][0][0];
-  assert.deepEqual(message[70], ["🦄"]); // the emoji
-  assert.equal(message[74], 4); // Gmail's reaction marker
+// The tab's own account is read off the page's account button.
+const signedIn = (options) => gmailPage({ mail: conversation("^i"), find: () => true, account: "me@example.com", ...options });
+const REACT = { thread_id: T, source_message_id: M1, emoji: "🦄", gmail_id: "msg-a:r42" };
+const react = (page, more) => page.ask({ type: "BENTO_GMAIL_REACT", react: { ...REACT, ...more } });
+
+test("a Gmail reaction is the request Gmail's own page sends (recorded live, a2942)", async () => {
+  const page = signedIn();
+  const r = await react(page);
+  assert.deepEqual([r.ok, r.retry, r.error], [true, false, ""]);
+  assert.equal(page.posts.length, 1);
+  const [[, [thread, slots]], answered] = page.posts[0][1][0];
+  assert.equal(thread, "thread-f:" + dec(T));
+  const [message, parent, one, none] = slots[1]; // the message itself, not in a list of its own
+  assert.deepEqual([parent, one, none, message.length], ["msg-f:" + dec(M1), 1, null, 78]);
+  assert.deepEqual([message[0], message[1][1], message[1][2]], ["msg-a:r42", "me@example.com", "Me"]);
+  assert.deepEqual(message[2], [[1, "a@example.com", "Ann <A>"]]); // who it goes to
+  assert.equal(message[7], "Re: Lunch?");
+  assert.equal(message[15], "<" + M1 + "@mail>"); // the mail it answers, by its own Message-ID
+  assert.deepEqual(message[10], ["^all", "^pfg", "^f_bt", "^f_btns", "^f_cl"]);
+  assert.deepEqual([message[70], message[74]], [["🦄"], 4]);
+  assert.match(message[8][1][0][1], /🦄.*Me reacted via Gmail/);
+  assert.deepEqual(answered[1][1][6], [["^io_re"], ["^io_fwd"], ["msg-f:" + dec(M1)]]); // one added, the other taken off
+});
+
+test("a Gmail reaction on his own mail goes to the one he wrote to, by the ids Gmail gave it (a2942)", async () => {
+  const mine = [{ thread: T, hex: M1, labels: [], ts: 100, email: "Me@example.com", native: "msg-a:r7", nativeThread: "thread-a:r8" }];
+  const page = signedIn({ mail: mine, to: [["bob@example.com", "Bob"]] });
+  assert.equal((await react(page)).ok, true);
+  const [thread, slots] = page.posts[0][1][0][0][1];
+  assert.deepEqual([thread, slots[1][1], slots[1][0][2]], ["thread-a:r8", "msg-a:r7", [[1, "bob@example.com", "Bob"]]]);
+});
+
+test("a Gmail reaction that can't be addressed is refused with the reason, and nothing goes out (a2942)", async () => {
+  const group = signedIn({ cc: [["bob@example.com", "Bob"]] });
+  const alone = signedIn({ mail: [{ thread: T, hex: M1, labels: [], ts: 1, email: "me@example.com" }] });
+  for (const page of [group, alone, signedIn({ account: "" })]) {
+    const r = await react(page);
+    assert.deepEqual([r.ok, r.retry, r.maybe_sent, page.posts.length], [false, false, false, 0]);
+    assert.match(r.error, /one other person/);
+  }
+  const gone = signedIn();
+  assert.match((await react(gone, { source_message_id: "1a2c000000000001" })).error, /doesn't show the message/);
+  // The conversation couldn't be read: refused, or no answer, which can wait. Either way the reaction never left.
+  const unread = async (options) => { const page = signedIn(options); const r = await react(page); return [r.ok, r.retry, r.maybe_sent, page.posts.length]; };
+  assert.deepEqual(await unread({ fdStatus: 500 }), [false, false, false, 0]);
+  assert.deepEqual(await unread({ fdStatus: 0 }), [false, true, false, 0]);
+  assert.deepEqual(await unread({ readsUntil: 0 }), [false, true, false, 0]);
 });
 
 test("a Gmail reaction tried again names the same message, so it can't be a second reaction (a2902)", async () => {
-  const page = gmailPage({ mail: conversation("^i"), find: () => true });
-  const react = { thread_id: T, source_message_id: M1, emoji: "🎉", gmail_id: "msg-a:r123456789012" };
-  await page.ask({ type: "BENTO_GMAIL_REACT", react });
-  await page.ask({ type: "BENTO_GMAIL_REACT", react });
-  const sent = page.posts.map((p) => p[1][0][0][1][1][1][0][0]);
-  assert.deepEqual(sent.map((m) => m[0]), ["msg-a:r123456789012", "msg-a:r123456789012"]);
-  assert.equal(sent[0][15], sent[1][15]); // the Message-ID too
+  const page = signedIn();
+  await react(page);
+  await react(page);
+  assert.deepEqual(page.posts.map((p) => p[1][0][0][1][1][1][0][0]), ["msg-a:r42", "msg-a:r42"]);
 });
 
 test("a Gmail react dry-run reports availability without sending, and a remove is refused (a2850 S21)", async () => {
@@ -676,10 +722,9 @@ test("a Gmail react dry-run reads the TARGET message's affordance, not the whole
 });
 
 test("a Gmail reaction whose request got no answer may have landed; one Gmail refused did not (a2926)", async () => {
-  const react = { thread_id: T, source_message_id: M1, emoji: "🎉", gmail_id: "msg-a:r42" };
   const outcome = async (status) => {
-    const page = gmailPage({ mail: conversation("^i"), find: () => true, status });
-    const r = await page.ask({ type: "BENTO_GMAIL_REACT", react });
+    const page = signedIn({ status });
+    const r = await react(page);
     assert.equal(page.posts.length, 1); // it went out either way
     return [r.ok, r.retry, r.maybe_sent];
   };
@@ -694,4 +739,14 @@ test("a rejected Gmail react request answers retryable, not silently dropped (a2
   const r = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄" } });
   assert.deepEqual([r.ok, r.retry, !!r.maybe_sent], [false, true, false]);
   assert.equal(page.posts.length, 0); // nothing reached the network
+});
+
+test("a Gmail reaction Gmail refuses comes back with Gmail's own reason, never blank (a2942)", async () => {
+  const reason = async (status, catalog) => (await react(signedIn({ status, catalog }))).error;
+  const refused = '["er",null,null,null,null,400,null,null,null,3]'; // what Gmail said to the old request
+  assert.equal(await reason(400, refused), "Gmail answered 400: " + refused);
+  const html = "<html><head><title>Error</title></head><body><h1>Bad Request</h1>\n<p>Invalid  argument</p></body></html>";
+  assert.equal(await reason(403, html), "Gmail answered 403: Bad Request Invalid argument");
+  assert.equal(await reason(500, ""), "Gmail answered 500 and gave no reason");
+  assert.ok((await reason(400, "x".repeat(5000))).length < 400); // kept short
 });

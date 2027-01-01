@@ -95,10 +95,11 @@ function photoSrc(img, cdn) {
 
 // Read one rendered image's bytes as base64 (no data: prefix) with its mime, capped at ``maxBytes``. Best-effort:
 // resolves null on anything not safely capturable (not an image, over-cap, fetch failed); never rejects, and
-// never logs a byte or a URL. No cookie, login or referrer is ever sent with it.
-function capturePhoto(img, maxBytes, cdn) {
+// never logs a byte or a URL. No cookie, login or referrer is sent with it, unless ``credentials`` is "same-origin":
+// then the page's own site, and no other, sees the sign-in the page itself has there (a2935).
+function capturePhoto(img, maxBytes, cdn, credentials) {
   return new Promise(function (resolve) {
-    fetch(photoSrc(img, cdn), { credentials: "omit", referrerPolicy: "no-referrer" })
+    fetch(photoSrc(img, cdn), { credentials: credentials || "omit", referrerPolicy: "no-referrer" })
       .then(function (r) { return r.ok ? r.blob() : null; })
       .then(function (blob) {
         if (!blob || !blob.type || blob.type.indexOf("image/") !== 0 || blob.size > maxBytes) {
@@ -140,7 +141,7 @@ function sendPhotoDiag(type, attempted, captured, skipped) {
 
 // enrich hook body shared by every source's scrape: attach captured image bytes to the rows about to be sent.
 // ``opts`` = {refs (map of source_message_id -> [img]), mediaId(id,index), maxPerMsg, maxPerBatch, maxBytes,
-// diagType, skipped, and optionally cdn (see photoSrc) and maxTotal, the most base64 characters in one batch}. Flattens to a task list capped per-message AND per-batch, captures SERIALLY so an
+// diagType, skipped, and optionally cdn (see photoSrc), credentials (see capturePhoto) and maxTotal, the most base64 characters in one batch}. Flattens to a task list capped per-message AND per-batch, captures SERIALLY so an
 // image-heavy sweep can't burst many simultaneous fetches, mutates rows in place, and always resolves so a
 // capture failure never drops the batch. A re-walk re-runs it, so stored messages pick up media (idempotent,
 // content-addressed). Counts-only: never a byte or a URL.
@@ -164,7 +165,7 @@ function enrichPhotos(rows, opts) {
       return chain.then(function () {
         if (opts.maxTotal && total >= opts.maxTotal) return undefined;
         attempted++;
-        return capturePhoto(t.img, opts.maxBytes, opts.cdn).then(function (p) {
+        return capturePhoto(t.img, opts.maxBytes, opts.cdn, opts.credentials).then(function (p) {
           if (p) {
             captured++;
             total += p.data.length;
