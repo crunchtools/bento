@@ -1972,7 +1972,8 @@ function bentoMsgrReactionItem(menu, emoji) {
   var BACKFILL_SETTLE_MS = 200;   // poll interval while a conversation opens
   var BACKFILL_OPEN_TICKS = 15;   // ~3s cap waiting for a conversation's articles to render
   var OPEN_BY_URL_TICKS = 25;     // ~5s cap waiting for the PANE to prove the chat after opening it by URL
-  var BACKFILL_SCROLL_HOPS = 25;  // scroll the list up to this many pages hunting a row that isn't rendered
+  var HUNT_END_STALE = 6;         // this many scrolls with no new conversation: the hunt for a row is at the list's end
+  var HUNT_MAX_MS = 20 * 1000;    // the hunt's share of the worker's 35s for one action; past it, hold and retry
   var ARCHIVED_FIND_TICKS = 75;   // look for a row on /archived/ for up to ~15s (x BACKFILL_SETTLE_MS)
   var ARCHIVED_STILL_TICKS = 10;  // a list unchanged for ~2s has finished loading
   var MOVED_GONE_TRIES = 125;     // ~10s (x APPLY_MENU_SETTLE_MS) for an archived or unarchived row to leave its list for good
@@ -2365,26 +2366,30 @@ function bentoMsgrReactionItem(menu, emoji) {
     // does NOT move Messenger's virtualized list, only scrollIntoView on a real row does (a2795 B05). The old hunt
     // wrote scrollTop, so a row below the window was never surfaced and every action on it held (a2884, Prime live).
     if (!env.hasContainer()) return Promise.resolve({ row: convAnchor(cid), complete: true });
+    // The bottom is several scrolls in a row that draw NO conversation not seen before, as in bentoMsgrListWalk.
+    // The number of drawn rows says nothing: Messenger keeps about 21 however far down it is, so "as many as last
+    // time" ended the hunt after one page, called the chats below missing, and let their archives pass for done (a2899).
     env.toTop();
-    return env.settle().then(function () {
-      return new Promise(function (resolve) {
-        var hops = 0, lastCount = -1;
-        function reach() {
-          var a = convAnchor(cid);
-          if (a) { resolve({ row: a, complete: true }); return; }
-          var count = listLinks().length;
-          // The window stopped growing across a scroll -> the list's bottom is rendered: a COMPLETE walk that did
-          // not find the row (it is genuinely not in Chats). Hitting the hop cap first is an INCOMPLETE walk.
-          if (count === lastCount) { resolve({ row: null, complete: true }); return; }
-          if (hops >= BACKFILL_SCROLL_HOPS) { resolve({ row: null, complete: false }); return; }
-          lastCount = count;
-          hops++;
-          env.scrollDown();
-          env.settle().then(reach);
-        }
-        reach();
-      });
-    });
+    var seen = Object.create(null);
+    var hops = 0, stale = 0, started = Date.now();
+    function unseen() {
+      return listLinks().map(function (link) { return bentoMsgrConvIdFromHref(attr(link, "href")); })
+        .filter(function (c) { return c && !seen[c]; });
+    }
+    function reach() {
+      var a = convAnchor(cid);
+      if (a) return { row: a, complete: true };
+      var more = unseen();
+      more.forEach(function (c) { seen[c] = true; });
+      stale = more.length ? 0 : stale + 1;
+      if (stale >= HUNT_END_STALE) return { row: null, complete: listLinks().length > 0 };
+      if (++hops > LIST_WALK_MAX_STEPS || Date.now() - started > HUNT_MAX_MS) return { row: null, complete: false };
+      env.scrollDown();
+      // Go on as soon as the list draws a conversation not seen yet, LIST_WALK_SETTLE_MS at most.
+      return pollFor(function () { return convAnchor(cid) || unseen().length; },
+        Math.ceil(LIST_WALK_SETTLE_MS / APPLY_MENU_SETTLE_MS)).then(reach);
+    }
+    return env.settle().then(reach);
   }
 
   // Open a conversation by clicking its list row, scrolling the virtualized list to surface it first.
@@ -2839,9 +2844,9 @@ function bentoMsgrReactionItem(menu, emoji) {
   // confirmed on the live page before it ever touches Scott's account. It never opens a chat (that would
   // mark it read) and never clicks by position. Not ready / row not rendered -> retry (the server holds).
   var APPLY_MENU_SETTLE_MS = 80;
-  var APPLY_REACT_VERIFY_MS = 400; // give Messenger a beat to drop the pill before we confirm a removal
+  var APPLY_REACT_VERIFY_MS = 400; // give Messenger a beat before a message's menu is opened again
   var REACT_SHOWN_TRIES = 25;      // ~2s (x APPLY_MENU_SETTLE_MS) for a new reaction to show on its message
-  var REACT_MENU_TRIES = 6;        // ~0.5s for a message's reaction menu to open
+  var REACT_MENU_TRIES = 25;       // ~2s for a message's reaction menu to open, as for a row's: a hidden tab is slow (a2899)
   var SEND_PROOF_MS = 10000;       // how long a message has to show up in the chat after Enter
   var SEND_PROOF_POLL_MS = 250;
   var SEND_CLOCK_SLACK_S = 120;    // a bubble shows only the minute it was sent, on Messenger's clock
@@ -3043,12 +3048,30 @@ function bentoMsgrReactionItem(menu, emoji) {
   // For a delete whose confirm was already pressed, the chat leaving the whole list is still the signal.
   function missingRow(act, mark, complete) {
     if (act.action === "archive") return Promise.resolve(complete ? 0 : 3);
-    if (mark !== "clicked") return Promise.resolve(3);
-    var cid = act.messenger_thread_id;
-    return bentoMsgrListWalk(chatListEnv(), LIST_WALK_MAX_STEPS).then(function (walk) {
-      if (!walk.complete || walk.convs.some(function (c) { return c.cid === cid; })) return 3;
-      return deleteDone(act.id);
+    return mark === "clicked" && complete ? deleteDone(act.id) : Promise.resolve(3);
+  }
+
+  // The row's own archive word: an archived chat's menu offers "Unarchive chat" where a live one offers "Archive
+  // chat". Probe for "Unarchive chat" with "Archive chat" as the ``already`` word, so one menu read decides either
+  // way at once: true archived, false not, null when the menu could not be read for this row. Never clicks an item.
+  function readArchivedWord(cid) {
+    var word = { label: /^\s*unarchive chat\s*$/i, exclude: /^\s*delete chat\s*$/i, already: /^\s*archive chat\s*$/i };
+    var a = convAnchor(cid);
+    if (!a || !a.closest('[role="row"]')) return Promise.resolve(null);
+    return openRowMenu(a, cid, word, clickControl).then(function (menu) {
+      closeMenu();
+      return menu.code === 0 ? !!menu.item : null;
     });
+  }
+  // The menu had no item for ``act``. Messenger keeps an archived chat in the Chats list until a reload, with only
+  // "Unarchive chat" and "Delete chat" in its menu: an archive of it is done already, and it has no read mark to
+  // press. One read could be another row's menu (a2884), so that is believed only from this row's menu opened anew,
+  // once every menu is closed. Else 2, the plain failure (a2899).
+  function withoutItem(act) {
+    if (["archive", "read", "unread"].indexOf(act.action) === -1) return Promise.resolve(2);
+    return pollFor(function () { return !q(document, '[role="menu"]'); }, MENU_POLL_TRIES).then(function (closed) {
+      return closed ? readArchivedWord(act.messenger_thread_id) : null;
+    }).then(function (archived) { return archived ? 0 : 2; });
   }
 
   // Archive was clicked: 0 once the row's OWN menu shows "Unarchive chat" -- Messenger's own word that the archive
@@ -3057,22 +3080,10 @@ function bentoMsgrReactionItem(menu, emoji) {
   // the menu, read, still offers "Archive chat"; a row whose menu can never be read is a hold (3), never a false
   // done. A chat that is back UNREAD was archived and then written in: also 0, since re-archiving would hide it.
   function awaitArchived(cid, wasUnread) {
-    // The row's own archive word: an archived chat's menu offers "Unarchive chat" where a live one offers "Archive
-    // chat". Probe for "Unarchive chat" with "Archive chat" as the ``already`` word, so one menu read decides either
-    // way at once (openRowMenu returns the item for archived, the "already" marker for not; never clicks).
-    var archivedWord = { label: /^\s*unarchive chat\s*$/i, exclude: /^\s*delete chat\s*$/i, already: /^\s*archive chat\s*$/i };
     return new Promise(function (resolve) {
       var tries = 0, readOnce = false;
       (function check() {
-        var a = convAnchor(cid);
-        var probe = a && a.closest('[role="row"]')
-          ? openRowMenu(a, cid, archivedWord, clickControl).then(function (menu) {
-            closeMenu(); // only reading the word; never actuate
-            if (menu.code !== 0) return null; // the menu could not be read for this row
-            return !!menu.item; // the item is "Unarchive chat" (archived); the "already" marker is "Archive chat" (not)
-          })
-          : Promise.resolve(null);
-        probe.then(function (archived) {
+        readArchivedWord(cid).then(function (archived) {
           if (archived === true) { resolve(0); return; }
           if (archived === false) readOnce = true;
           var back = convAnchor(cid);
@@ -3106,6 +3117,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       if (mark) return awaitDeleted(cid, act.id);
       var wasUnread = rowUnread(rowOf(a), a);
       return openRowMenu(a, cid, control, clickControl).then(function (menu) {
+        if (menu.code === 2) return withoutItem(act);
         if (menu.code || !menu.item) return menu.code;
         if (act.dry_run) { closeMenu(); return 1; } // found + label-checked, but DON'T click
         if (control.confirm && q(document, '[role="dialog"]')) { closeMenu(); return 10; } // not ours to confirm in
@@ -3624,6 +3636,15 @@ function bentoMsgrReactionItem(menu, emoji) {
       closeMenu();
       return bgTick(APPLY_REACT_VERIFY_MS).then(openPicker).then(function (found) { return !!found.checked; });
     }
+    // Whether the reaction just taken back is off the message. The same emoji from someone else stays on it, and then
+    // only the menu's own tick says his is gone (a2899).
+    function confirmRemoved() {
+      return pollFor(function () { return bubble() && !shown(); }, REACT_SHOWN_TRIES).then(function (gone) {
+        if (gone) return true;
+        closeMenu();
+        return bgTick(APPLY_REACT_VERIFY_MS).then(openPicker).then(function (found) { return !found.code && !found.checked; });
+      });
+    }
     function doReact() {
       return openPicker().then(function (found) {
         return new Promise(function (resolve) {
@@ -3640,11 +3661,10 @@ function bentoMsgrReactionItem(menu, emoji) {
             }).then(function (ok) { settle(resolve, ok ? 0 : 11, ok, ok ? "" : "the reaction didn't show on the message"); });
             return;
           }
-          // Confirm the pill is gone before reporting success (Messenger toggled it off).
-          bgTick(APPLY_REACT_VERIFY_MS).then(function () {
-            var gone = !!bubble() && !shown();
-            settle(resolve, gone ? 8 : 10, gone, gone ? "" : "reaction still shown after removal");
-          });
+          confirmRemoved().catch(function (err) {
+            console.warn("Bento: couldn't check a Messenger reaction", err);
+            return false;
+          }).then(function (gone) { settle(resolve, gone ? 8 : 10, gone, gone ? "" : "reaction still shown after removal"); });
         });
       });
     }

@@ -449,6 +449,48 @@ def test_react_rolls_the_local_pill_back_when_the_mirror_fails(store: Store) -> 
     assert detail is not None and all(r["emoji"] != "❤" for r in detail.messages[0].reactions)
 
 
+def _pill(store: Store) -> list[str]:
+    detail = store.get_thread(f"messenger:{_CID}")
+    assert detail is not None
+    return [str(r["emoji"]) for r in detail.messages[0].reactions]
+
+
+@pytest.mark.parametrize("newer_lands", [True, False])
+def test_an_older_reaction_never_goes_out_again_after_a_newer_one(store: Store, newer_lands: bool) -> None:
+    # Live actions 955-957 (a2899): a refused reaction was tried again after a newer one had landed, and undid it.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    thread, smid = f"messenger:{_CID}", f"M{_CID}_m1"
+    first = store.queue_messenger_react(thread, smid, "❤")
+    assert first is not None
+    store.pending_actions(MESSENGER_ACCOUNT)
+    second = store.queue_messenger_react(thread, smid, "👍")
+    assert second is not None
+    refused = store.complete_action(first["id"], ok=False, error="reaction not offered")
+    assert refused is not None and refused["state"] == "done"
+    assert [a["id"] for a in store.pending_actions(MESSENGER_ACCOUNT)] == [second["id"]]
+    assert _pill(store) == ["👍"]
+    if newer_lands:
+        store.complete_action(second["id"], ok=True)
+        assert _pill(store) == ["👍"]
+    else:
+        for _ in range(3):
+            store.pending_actions(MESSENGER_ACCOUNT)
+            store.complete_action(second["id"], ok=False, error="reaction not offered")
+        assert _pill(store) == []  # neither landed, so back to before both
+
+
+def test_a_refused_reaction_is_tried_again_when_the_newer_one_is_on_another_message(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1"), _bubble("m2")])
+    first = store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m1", "❤")
+    assert first is not None
+    store.pending_actions(MESSENGER_ACCOUNT)
+    assert store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m2", "❤") is not None
+    refused = store.complete_action(first["id"], ok=False, error="reaction not offered")
+    assert refused is not None and refused["state"] == "queued"
+
+
 def test_messenger_trash_is_refused(store: Store) -> None:
     # Messenger has no Trash (its destructive action is Delete chat); a 'trash' has no meaning and is refused,
     # so it can never stamp a Trash label onto the conversation and strand it (a2795).

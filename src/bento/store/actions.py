@@ -256,11 +256,23 @@ class ActionsMixin(_Base):
         it again or roll Bento back over the newer one. Its summary, or None when nothing newer counts. The caller
         holds the lock and commits."""
         action, thread_id = str(row["action"]), str(row["thread_id"])
-        newer = self._same_matter_locked(action, thread_id, after=action_id)
+        was = json.loads(row["undo"] or "{}")
+        if action == "react" and thread_id.startswith("messenger:"):
+            # Scott has one reaction on a message there, so the newest one asked for counts, whatever its emoji: an
+            # older one tried again after it would undo it (a2899). Elsewhere each emoji is a reaction of its own.
+            newer = self._conn.execute(
+                "SELECT id, state, undo, prior FROM actions WHERE thread_id = ? AND id > ? AND action = 'react'"
+                " AND state IN ('queued', 'sent', 'done') AND result != 'superseded'"
+                " AND json_extract(undo, '$.react.source_message_id') = ? ORDER BY id ASC",
+                (thread_id, action_id, was["react"]["source_message_id"]),
+            ).fetchall()
+            del was["react"]  # the newer one keeps its own emoji, and takes over only what to go back to
+        else:
+            newer = self._same_matter_locked(action, thread_id, after=action_id)
         if not newer:
             return None
         if str(newer[0]["state"]) != "done":
-            undo = {**json.loads(newer[0]["undo"] or "{}"), **json.loads(row["undo"] or "{}")}
+            undo = {**json.loads(newer[0]["undo"] or "{}"), **was}
             prior = str(newer[0]["prior"])
             if prior:  # should the newer one be undone, this one is tried again
                 held = json.loads(prior)

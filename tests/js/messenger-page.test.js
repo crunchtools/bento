@@ -70,7 +70,7 @@ class Node {
 
 function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false, stubborn = false, focused = false, sweeps = false,
   storageFails = false, open = null, kept = {}, session = {}, at = "/", archived = ["90"], archivedMs = 0, unarchives = true, archives = true, sentMs = 300, requests = { know: [], spam: [] }, dress = null,
-  blindPane = false, paneSettleMs = 0, blindUrl = false, archivedUnarchive = true, below = [], e2ee = [] } = {}) {
+  blindPane = false, paneSettleMs = 0, blindUrl = false, archivedUnarchive = true, below = [], recycled = [], e2ee = [] } = {}) {
   const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [], unread: new Set(), marked: [],
     kept, broken: { get: storageFails }, visits: [], opened: [], sent: [], batched: [], typing: true };
   const later = (ms, fn) => page.gone || page.timers.push({ at: page.now + (ms || 0), fn });
@@ -132,7 +132,8 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
         const archiveItem = page.archivedChats.has(cid)
           ? item("Unarchive chat", () => { page.archivedChats.delete(cid); page.unarchived.push(cid); })
           : item("Archive chat", () => page.archive(cid));
-        const menu = new Node("div", { role: "menu" }, [mark, ...walked, archiveItem,
+        // An archived chat still listed offers only "Unarchive chat" and "Delete chat".
+        const menu = new Node("div", { role: "menu" }, [...(page.archivedChats.has(cid) ? [] : [mark, ...walked]), archiveItem,
           item("Delete chat", () => { if (!page.noDialog) later(dialogMs, () => page.openDialog(cid)); })]);
         body.add(menu);
         page.closeMenu = close;
@@ -161,6 +162,31 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
       if (last) last.scrollIntoView = () => { if (shown < deep.length) { grid.add(deep[shown++]); wireLast(); } };
     };
     wireLast();
+  }
+
+  // The live list keeps the same number of rows drawn however far down it is: paging to the ones in ``recycled``
+  // takes as many off the top as it adds at the bottom (a2899). Scrolling to the top puts the first ones back.
+  if (recycled.length) {
+    const rows = [...grid.kids, ...recycled.map(chatRow)];
+    const size = grid.kids.length;
+    let from = 0;
+    const draw = (top) => {
+      from = Math.max(0, Math.min(top, rows.length - size));
+      grid.kids.forEach((row) => { row.parentElement = null; });
+      grid.kids = [];
+      rows.slice(from, from + size).forEach((row) => grid.add(row));
+      rows.forEach((row) => { row.querySelector("a").scrollIntoView = () => undefined; });
+      grid.kids.at(-1).querySelector("a").scrollIntoView = () => later(300, () => draw(from + size - 1));
+    };
+    page.drop = (cid) => {
+      const i = rows.findIndex((row) => row.querySelector(`a[href="/t/${cid}"]`));
+      if (i !== -1) { rows.splice(i, 1); draw(from); }
+    };
+    grid.clientHeight = 400;
+    grid.scrollHeight = 400 * rows.length;
+    let top = 0;
+    Object.defineProperty(grid, "scrollTop", { get: () => top, set: (to) => { top = to; if (to === 0) draw(0); } });
+    draw(0);
   }
 
   // The open conversation: its row is the current one, and the pane is named for it.
@@ -568,17 +594,60 @@ test("archive: an end-to-end-encrypted row (/e2ee/t/<cid>/) is found by cid and 
   assert.ok(page.archivedChats.has("42"));
 });
 
-test("archive: a menu showing Unarchive never reports an archive done without a click (a2884)", async () => {
-  // Shape (b) from Prime's live report: openRowMenu reading an "Unarchive chat" menu -- a stale or wrong-row read,
-  // or an already-archived chat -- once let an archive come back result=0 in under a second with no click. With no
-  // ``already`` on the archive control, only finding and clicking "Archive chat" is done; an Unarchive-only menu
-  // is the plain "no such item" failure, and nothing is touched.
+test("archive: a chat already archived is done and nothing is pressed, on its own menu's word alone (a2899)", async () => {
+  // Messenger keeps an archived chat listed until a reload. Refusing its archive rolled Bento back, and the chat
+  // came back to his inbox (live actions 902-908, 1006).
   const page = openPage();
-  page.archivedChats.add("42"); // its row menu now offers "Unarchive chat", not "Archive chat"
-  const outcome = await page.apply({ action: "archive" });
-  assert.equal(outcome.ok, false);
-  assert.deepEqual(page.saved, []); // nothing clicked, nothing archived
-  assert.ok(page.archivedChats.has("42")); // left exactly as it was found
+  page.archivedChats.add("42");
+  assert.equal((await page.apply({ action: "archive" })).ok, true);
+  assert.deepEqual([page.saved, page.unarchived], [[], []]);
+  assert.ok(page.archivedChats.has("42"));
+  assert.equal(page.body.querySelector('[role="menu"]'), null, "the menu is closed again");
+  // Another chat's menu, left open, says "Unarchive chat": that is not this row's word (a2884).
+  const stale = openPage();
+  stale.body.add(new Node("div", { role: "menu" }, [new Node("div", { role: "menuitem" }, ["Unarchive chat"])]));
+  assert.equal((await stale.apply({ action: "archive" })).ok, false);
+  assert.deepEqual(stale.saved, []);
+});
+
+test("read and unread: a chat archived in Messenger has no read mark to press, which is no failure (a2899)", async () => {
+  for (const action of ["read", "unread"]) {
+    const page = openPage();
+    page.archivedChats.add("42");
+    assert.equal((await page.apply({ action })).ok, true);
+    assert.deepEqual([page.marked, page.unarchived], [[], []]);
+  }
+});
+
+test("mute: an item missing from the menu is still a failure, archived or not (a2899)", async () => {
+  const page = openPage();
+  page.archivedChats.add("42");
+  const outcome = await page.apply({ action: "mute" });
+  assert.deepEqual([outcome.ok, outcome.retry], [false, false]);
+  assert.match(outcome.error, /no such item/);
+});
+
+test("a chat far down a list that recycles its rows is found, and never passed off as gone (a2899)", async () => {
+  // The drawn rows never grow in number, which the hunt took for the end of the list after one page: deletes there
+  // were held until they failed (live actions 894-896, 977), and archives were called done with nothing pressed.
+  const recycled = Array.from({ length: 24 }, (_, i) => String(100 + i));
+  for (const [action, pressed] of [["archive", "saved"], ["delete", "pressed"], ["unread", "marked"]]) {
+    const page = openPage({ recycled });
+    assert.equal(page.listed().length, 3);
+    const outcome = await page.apply({ action, messenger_thread_id: "122" }, 34000);
+    assert.deepEqual(outcome, { id: 484, ok: true, retry: false, error: "" }, action);
+    assert.deepEqual(page[pressed], [action === "unread" ? "unread 122" : "122"]);
+  }
+});
+
+test("the hunt for a row answers before the worker stops waiting, and says when it saw it all (a2899)", async () => {
+  const deep = openPage({ recycled: Array.from({ length: 200 }, (_, i) => String(100 + i)) });
+  const cut = await deep.apply({ action: "archive", messenger_thread_id: "nope" }, 30000);
+  assert.deepEqual([cut.ok, cut.retry], [false, true], "a list not seen to its end proves nothing");
+  const whole = openPage({ recycled: ["100", "101", "102", "103"] });
+  assert.equal((await whole.apply({ action: "archive", messenger_thread_id: "nope" }, 30000)).ok, true);
+  const held = await whole.apply({ action: "delete", messenger_thread_id: "nope" }, 30000);
+  assert.deepEqual([held.ok, held.retry], [false, true], "an unpressed delete is never taken as done");
 });
 
 test("archive: a chat absent from a fully-walked Chats list is already archived -> done, no nav (a2884)", async () => {
@@ -594,7 +663,7 @@ test("archive: a chat absent from a fully-walked Chats list is already archived 
 test("archive: a chat absent only because the hunt hit its cap still holds and retries (a2884)", async () => {
   // A list the hunt could NOT walk to the bottom of (the hop cap hit while rows kept loading) is a PARTIAL walk:
   // an absent cid there is only one we failed to surface, never assumed archived. Hold and retry, never a false done.
-  const many = Array.from({ length: 30 }, (_, i) => String(100 + i)); // more rows than the hunt's hop cap
+  const many = Array.from({ length: 60 }, (_, i) => String(100 + i)); // more rows than the hunt's hop cap
   const page = openPage({ below: many });
   const held = await page.apply({ id: 487, action: "archive", messenger_thread_id: "nope" }, 120000);
   assert.deepEqual([held.ok, held.retry], [false, true]);
@@ -1319,6 +1388,20 @@ test("react: the emoji is picked only from this message's own menu, and done onl
     shared.bubbles[1].add(new Node("div", { "aria-label": thumb + " reaction from Pat Lee" }));
     assert.equal((await react(shared)).ok, !sticky);
     assert.deepEqual(shared.toggled, [["mid.2", thumb]]);
+  }
+});
+
+test("react: his reaction taken back is gone even where someone else's same one stays (a2899)", async () => {
+  const thumb = "\u{1F44D}";
+  for (const sticky of [false, true]) {
+    const page = openWithBubbles({ mine: { "mid.2": thumb }, sticky });
+    page.bubbles[1].add(new Node("div", { "aria-label": thumb + " reaction from Pat Lee" }));
+    let reply;
+    const sent = { thread_id: "messenger:42", source_message_id: stored("mid.2"), emoji: thumb, dry_run: false, remove: true };
+    page.listeners.forEach((fn) => fn({ type: "BENTO_REACT_MESSENGER", react: sent }, null, (r) => { reply = r; }));
+    await page.run(20000);
+    assert.deepEqual([page.toggled, reply.ok], [[["mid.2", thumb]], !sticky]);
+    assert.equal(page.body.querySelector('[role="menu"]'), null, "menu left open");
   }
 });
 
