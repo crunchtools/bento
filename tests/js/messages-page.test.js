@@ -30,6 +30,13 @@ function drawnLines(...parts) {
   return { ...node({}), ...el, childNodes: el.childNodes };
 }
 
+// The quote inside a sent reply, as the live page has it: who wrote the text, then the text, with nothing in between.
+function quoteOf(who, ...words) {
+  const span = (...parts) => ({ ...drawnLines(...parts), tagName: "SPAN" });
+  const kids = [span(who), span(...words)];
+  return { ...node({}), textContent: kids.map((kid) => kid.textContent).join(""), childNodes: kids };
+}
+
 const PLACEHOLDER = "11111111-2222-4333-8444-555555555555"; // the page's own id for a text just sent
 
 class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
@@ -139,14 +146,15 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
         get "[data-e2e-reply-to-message-button]"() { return drawn({ click: () => { if (!page.noQuotes) page.quoting = id; } }); },
         "[data-e2e-message-rcs]": [node({ "data-e2e-message-rcs": String(!id.startsWith("sms")) })],
         "[data-e2e-animated-emoji]": animated ? [node({})] : [],
-        // a2878: a reaction whose badge aria-label names who reacted ("*"); a2889: a reply whose quoted
-        // message the client draws inside the bubble ("reply"). Both are read-only DOM the page already shows.
-        "[data-e2e-quoted-message], mws-quoted-message": id.startsWith("reply") ? [node({}, null, "the original line being replied to")] : [],
+        // a2878: a reaction whose badge aria-label names who reacted ("*"); a reply, with its quote ("reply").
+        "[data-e2e-reply-header]": id.startsWith("reply") ? [quoteOf("Kim Lee", "the original line", "br", "and its second")] : [],
         "mws-text-message-part": [words], "[data-e2e-reaction]": id.endsWith("+") ? [drawBadge(true), drawBadge(false)] : id.endsWith("-") ? [drawBadge(true)] : id.endsWith("*") ? [drawBadge(false, "Reacted with 👍 by Kim Lee and Sam Ray")] : [], img: Array(id.startsWith("two") ? 2 : 1).fill(node({ src: "https://example.com/face.png" })) });
   });
   const outgoing = () => sent.filter((m) => m.cid === page.drawn).map(drawSent);
   const drawSent = (m) => (
-    node({ "msg-id": m.id, "is-outgoing": "true" }, /^\p{Extended_Pictographic}/u.test(m.words)
+    node({ "msg-id": m.id, "is-outgoing": "true" }, m.quoting
+      ? { "[data-e2e-reply-header]": [quoteOf("You", "hi " + m.quoting)], "mws-text-message-part": [node({}, null, m.words)] }
+      : /^\p{Extended_Pictographic}/u.test(m.words)
       ? { "[data-e2e-animated-emoji]": [node({})],
         "mws-text-message-part": [node({ "aria-label": "You said: " + m.words + ". Sent on December 29, 2026 at 2:34 PM." }, null, "")] }
       : { "mws-text-message-part": [node({}, null, m.words)] }));
@@ -191,10 +199,11 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     click: () => assert.fail("the script pressed Send") };
   // Scott's own press: the box empties, then his words appear, first under a placeholder.
   page.press = (words = page.box.textContent) => {
+    const quoting = page.quoting;
     page.box.textContent = page.quoting = "";
     if (page.vanishes) return;
-    sent.push({ cid: page.at, id: PLACEHOLDER, words });
-    page.arrive = () => sent.push({ cid: page.at, id: "out" + sent.length, words });
+    sent.push({ cid: page.at, id: PLACEHOLDER, words, quoting });
+    page.arrive = () => sent.push({ cid: page.at, id: "out" + sent.length, words, quoting });
     if (!page.stuckSending) later(600, page.arrive);
   };
   // --- Platform phrase search (a2865): the client's OWN search field, its per-message results, and the clear
@@ -1164,7 +1173,7 @@ test("a2889: a reply bubble carries the quoted message it answers as reply_to, r
   await page.run(1000);
   const text = page.batches.find((m) => m.source_message_id[0] === "M");
   assert.equal(text.body_text, "hi reply1");
-  assert.equal(text.reply_to, "the original line being replied to");
+  assert.equal(text.reply_to, "the original line", "the text's first line, without who wrote it");
   // A plain bubble is not a reply: reply_to is omitted entirely, and nothing on the page was pressed.
   const plain = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["m1"] }]);
   plain.sync();
@@ -1220,6 +1229,18 @@ test("reply: quotes the very text asked for, or offers him nothing to send", asy
   page.quoting = "a2"; // a quote Scott left open is his unfinished text
   assert.match((await page.prepare({ thread_id: "messages:a", body: "hi" })).error, /unsent text typed/);
   assert.equal(page.box.textContent, "");
+});
+
+test("a reply sent from Bento comes back with the quote Google Messages shows on it (a2945)", async () => {
+  const page = await openPage(CONVS());
+  const draft = { thread_id: "messages:a", body: "yes", reply_to_message_id: "messages:" + bubble("a", "a1") };
+  assert.deepEqual([await page.prepare(draft), page.quoting], [READY, "a1"]);
+  page.press();
+  await page.run(2000);
+  page.sync();
+  await page.run(1000);
+  const sent = page.batches.filter((m) => m.body_text === "yes" && m.source_message_id[0] === "M");
+  assert.deepEqual(sent.map((m) => m.reply_to), ["hi a1"]);
 });
 
 test("react: adds or takes back his own reaction once, proven by the picker, and presses nothing when it's already so", async () => {

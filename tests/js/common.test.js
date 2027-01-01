@@ -233,6 +233,11 @@ test("rowSignature: a text whose place in its minute became known is sent again;
   assert.equal(rowSignature("messenger", text("Mc_1", 60)), rowSignature("messenger", text("Mc_1", 61)));
 });
 
+test("rowSignature: a Google Messages reply is sent again once its quote has drawn (a2945)", () => {
+  const reply = { source_message_id: "Mc_1", snippet: "yes", ts: 60 };
+  assert.notEqual(rowSignature("messages", reply), rowSignature("messages", { ...reply, reply_to: "lunch?" }));
+});
+
 test("rowSignature: a Messenger share is sent again once its link has drawn (a2795)", () => {
   const early = { source_message_id: "M1_a", snippet: "One rich content attachment attached", media: [{ kind: "link", url: "", title: "" }] };
   const drawn = { ...early, media: [{ kind: "link", url: "https://example.com/a", title: "A page" }] };

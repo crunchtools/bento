@@ -206,7 +206,8 @@ function rowSignature(source, msg) {
     parts.push(JSON.stringify(msg.reactions || []));
   }
   // A text's place in its minute is known only once the minute is whole; it goes again then (a2819).
-  if (source === "messages" && (msg.source_message_id || "").charAt(0) === "M") parts.push(msg.ts || "");
+  // So does a reply whose quote drew after it was first read (a2945).
+  if (source === "messages" && (msg.source_message_id || "").charAt(0) === "M") parts.push(msg.ts || "", msg.reply_to || "");
   // A share's card, a quoted message or a picture can draw after its row was first read; the row goes again then
   // (a2795).
   if (source === "messenger") parts.push(JSON.stringify(msg.media || []), msg.reply_to || "", msg.pictures || "");

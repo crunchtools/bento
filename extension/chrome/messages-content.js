@@ -1135,14 +1135,19 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     }).filter(function (reaction) { return reaction.emoji; });
   }
 
-  // reply-to (a2889): the quoted message the client renders above a reply, inside the same wrapper -- a
-  // nested quoted-message subtree (data-e2e, the file's style) that the compose reply header
-  // ([data-e2e-reply-header], read elsewhere at the composer) is NOT, so this reads only a drawn reply, not
-  // an outgoing one being typed. Returns a trimmed one-line snippet of the quoted text, or "" when the
-  // bubble is not a reply. Read-only: it reads the rendered quote, it never opens or presses anything.
+  // The first line of the text a sent reply answers, "" when the bubble isn't a reply. The page marks the quote inside
+  // a sent reply the same as the one over the message box, so it is looked for in the bubble alone. It names who wrote
+  // the text first ("You", then the text) with nothing in between, so the name is its first piece of text. A quote of
+  // one piece is given as it is (a2945).
   function scrapeReplyTo(w) {
-    var quote = q(w, "[data-e2e-quoted-message], mws-quoted-message");
-    return quote ? bentoMsgFirstLineOf(text(quote)) : "";
+    var quote = q(w, "[data-e2e-reply-header]");
+    if (!quote) return "";
+    var words = bentoMsgWords(quote);
+    var name = (function first(n) {
+      if (n.nodeType === 3) return n.nodeValue.trim();
+      return Array.prototype.reduce.call(n.childNodes || [], function (found, child) { return found || first(child); }, "");
+    })(quote);
+    return bentoMsgFirstLineOf(words.slice(name.length).trim() || words);
   }
 
   // A bubble's words. Emoji alone are drawn as an animation, with the words only in the bubble's label.
