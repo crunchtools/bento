@@ -1295,6 +1295,7 @@ body { margin: 0; }
   font-size: 0.9rem;
 }
 .bento-editor__row .pf-v6-c-form-control { flex: 1 1 auto; }
+.bento-editor__why { margin: -0.3rem 0 0 4.6rem; font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #5f6368); }
 .bento-editor__people { margin-inline-start: 4.6rem; }
 .bento-editor__people-note { margin-inline-start: 0.5rem; font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #5f6368); }
 .bento-editor__people-list { list-style: none; margin: 0.4rem 0 0; padding: 0; max-block-size: 14rem; overflow-y: auto; }

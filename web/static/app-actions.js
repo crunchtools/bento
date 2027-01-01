@@ -626,7 +626,7 @@
         // Flip the still-showing optimistic bubble to its failed state (a2795 M19), then toast. A maybe_sent
         // one reads "Check first: …", never "Couldn't send", and its button says Open, not Retry (a2828).
         markPendingSendFailed(d.id, d.result, d.maybe_sent);
-        if (d.source === "messages") { // Retry and Edit sit under the text itself, not in the mail editor
+        if (d.source === "messages" && !bentoIsNewChat(d.thread_id)) { // Retry and Edit sit under the text itself, not in the mail editor
           showToast(bentoSendTrouble(d.maybe_sent, d.result), "danger");
           return;
         }

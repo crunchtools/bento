@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { capability, pickerTarget, isChatSource, _setSources } = require("../../web/static/app.js");
+const { capability, pickerTarget, isChatSource, sendLabel, isNewChat, _setSources } = require("../../web/static/app.js");
 
 const SOURCE = fs.readFileSync(path.join(__dirname, "../../web/static/app-compose.js"), "utf8");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -23,7 +23,8 @@ const FIXTURE = {
   readonly: { id: "readonly", label: "Read-only", requires_picker: false, picker_new_from_search: false, capabilities: { new_message: "n/a", reply: "n/a" }, reasons: { new_message: "this source can't start a message" } },
 };
 _setSources(FIXTURE);
-const pageGlobals = { BENTO_SOURCES: FIXTURE, bentoCapability: capability, bentoPickerTarget: pickerTarget, bentoIsChatSource: isChatSource };
+const pageGlobals = { BENTO_SOURCES: FIXTURE, bentoCapability: capability, bentoPickerTarget: pickerTarget, bentoIsChatSource: isChatSource,
+  bentoSendLabel: sendLabel, bentoIsNewChat: isNewChat };
 
 /** The editor with a new message open; `ask(url)` answers each GET, `pick(kind)` changes From. */
 function editor(ask) {
@@ -145,7 +146,7 @@ test("compose (LinkedIn): the people found are listed with their headline, and p
   const parts = { "editor-people-note": el(), "editor-people-list": el(), "editor-people-find": el() };
   const list = page.page.document.getElementById("editor-to-list");
   const posted = [];
-  Object.assign(page.page, { editorTo: { value: " Dee Dunn " }, editorSend: {}, setTimeout: (fn) => setImmediate(fn),
+  Object.assign(page.page, { editorTo: { value: " Dee Dunn " }, editorSend: { querySelector: () => null }, setTimeout: (fn) => setImmediate(fn),
     postJSON: async (url, body) => { posted.push([url, { ...body }]); return {}; } });
   Object.assign(page.page.document, { getElementById: (id) => (id === "editor-to-list" ? list : parts[id] || null), createElement: el });
   await page.pick("li");
@@ -198,6 +199,73 @@ test("compose (Slack): a strict picker keeps Send disabled until the To resolves
   page.page.editorTo.value = "Nobody";
   vm.runInContext("updatePickerSendState();", page.page);
   assert.equal(send.disabled, true, "an unknown name on a strict picker -> Send stays disabled");
+});
+
+/** The real editor on a new text, with ``names`` as the known conversations; ``type(to)`` types in To. */
+async function texting(names) {
+  const page = editor(() => Promise.resolve({ recipients: names }));
+  const label = { textContent: "" };
+  const send = { disabled: false, title: "", querySelector: () => label };
+  const why = { textContent: "", hidden: true };
+  const field = () => ({ value: "", closest: () => ({}), setAttribute: () => null, removeAttribute: () => null });
+  const patched = [];
+  Object.assign(page.page, {
+    editorTo: field(), editorCc: field(), editorSubject: field(), editorBody: field(), editorStatus: {}, editorSend: send,
+    postJSON2: (method, url, body) => { patched.push(body.thread_id); return Promise.reject(new Error("far enough")); },
+  });
+  page.page.document.getElementById = (id) => ({ "editor-to-list": page.list, "editor-to-why": why }[id] || { textContent: "" });
+  vm.runInContext("fillEditorFields = fillForReal; accountKindByAddress.txt = 'messages'; accountKindByAddress.slk = 'slack';", page.page);
+  await page.pick("txt");
+  return { page, send, label, why, patched,
+    type: (to) => { page.page.editorTo.value = to; vm.runInContext("updatePickerSendState()", page.page); },
+    press: () => vm.runInContext("sendEditor()", page.page) };
+}
+
+test("compose (Google Messages): a typed phone number can be sent to, and the button names who and says when it is new (a2911)", async () => {
+  const text = await texting([{ name: "Kim Lee", thread_id: "messages:k" }, { name: "(330) 555-0199", thread_id: "messages:n" }]);
+  const cases = [
+    ["+1 330 555 0123", "Send to +1 330 555 0123 (new conversation)", "messages:new:13305550123"],
+    ["330.555.0199", "Send to 330.555.0199", "messages:n"], // the one Bento knows under that number, written another way
+    ["Kim Lee", "Send to Kim Lee", "messages:k"],
+  ];
+  for (const [to, label, thread] of cases) {
+    text.type(to);
+    assert.deepEqual([text.send.disabled, text.label.textContent, text.why.hidden], [false, label, true]);
+    await text.press();
+    assert.equal(text.patched.pop(), thread);
+  }
+  text.page.page.currentDraft = null;
+  vm.runInContext("setEditorSendLabel({ maybe_sent: true })", text.page.page);
+  assert.equal(text.label.textContent, "Send again to Kim Lee (may arrive twice)");
+});
+
+test("compose: why Send is off is written out under To, for every source that picks its recipient (a2911)", async () => {
+  const text = await texting([{ name: "Kim Lee", thread_id: "messages:k" }, { name: "(330) 555-0199", thread_id: "" }]);
+  for (const [to, why] of [["", /Type who/], ["Somebody", /or type a full phone number/], ["24273", /isn't a full phone number/],
+    ["555-0123", /isn't a full phone number/], ["330 555 0199", /More than one conversation has that number/]]) {
+    text.type(to);
+    assert.deepEqual([text.send.disabled, text.why.hidden, text.label.textContent], [true, false, "Send"], to);
+    assert.match(text.why.textContent, why);
+    await text.press();
+    assert.deepEqual(text.patched, []);
+  }
+  await text.page.pick("slk");
+  text.type("330 555 0123"); // Slack takes no numbers
+  assert.deepEqual([text.send.disabled, text.why.hidden], [true, false]);
+  await text.page.pick("mail"); // and plain mail says nothing there, nor keeps a name on the button
+  assert.deepEqual([text.send.disabled, text.why.hidden, text.label.textContent], [false, true, "Send"]);
+});
+
+test("a failed text to a new number opens in the editor again; one in a conversation opens there (a2911)", async () => {
+  const page = editor(byUrl);
+  const opened = [];
+  let draft;
+  Object.assign(page.page, { openThread: (id) => opened.push(id), getJSON: () => Promise.resolve(draft), noteEditor: () => opened.push("editor") });
+  vm.runInContext("openEditorWith = async function () { noteEditor(); }", page.page);
+  for (draft of [{ source: "messages", thread_id: "messages:k" }, { source: "messages", thread_id: "messages:new:13305550123" }]) {
+    await vm.runInContext("openDraftById(1)", page.page);
+  }
+  assert.deepEqual(opened, ["messages:k", "editor"]);
 });
 
 test("compose From-ladder: offers every source that can originate, greys one that can't with its reason (S10/D3)", async () => {

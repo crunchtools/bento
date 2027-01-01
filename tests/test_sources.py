@@ -222,6 +222,8 @@ def test_new_message_and_picker_declarations() -> None:
         assert SOURCES[sid].picker_new_from_search is True, sid
     for sid in ("gmail", "slack", "messages"):
         assert SOURCES[sid].picker_new_from_search is False, sid
+    # a2911: on Google Messages a typed phone number starts a conversation; a typed name still doesn't.
+    assert [sid for sid in KNOWN_SOURCES if SOURCES[sid].picker_new_from_number] == ["messages"]
     # a2869: on LinkedIn alone a typed name is not enough, the person has to be picked from who it found.
     assert [sid for sid in KNOWN_SOURCES if SOURCES[sid].picker_people_search] == ["linkedin"]
 

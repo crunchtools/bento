@@ -98,11 +98,6 @@
   const PEOPLE_POLL_MS = 1000;
   const PEOPLE_WAIT_MS = 100 * 1000; // the extension may first have to wait for its tab
 
-  // How a name with no known conversation may start a new one: not at all, as typed, or by picking the person.
-  function pickerNew(descriptor) {
-    return descriptor.picker_people_search ? "pick" : !!descriptor.picker_new_from_search;
-  }
-
   function resetPeople(d, descriptor) {
     const peopleCompose = !!descriptor.picker_people_search && d.kind === "compose";
     const isNew = peopleCompose && String(d.thread_id || "").indexOf(d.source + ":new:") === 0;
@@ -179,24 +174,45 @@
     scheduleEditorSave();
   }
 
+  // Where To leads right now, for a source whose recipient is picked (see bentoPickerTarget). A name with no known
+  // conversation may start a new one not at all, as typed, or by picking the person.
+  function pickerTargetNow(descriptor) {
+    const allowNew = descriptor.picker_people_search ? "pick" : !!descriptor.picker_new_from_search;
+    return bentoPickerTarget(editorTo.value, pickerRecipients, allowNew, pickedPerson,
+      descriptor.picker_new_from_number ? descriptor.id : "");
+  }
+
+  // Who Send would text, {to, isNew}, where a typed number may start the conversation: the button names them (a2911).
+  let sendsTo = null;
+
   // Keep Send disabled until a picker compose's To has resolved to exactly one conversation (or, for a source
   // whose service can start a new chat from a typed name, until a name is typed): the chosen recipient is what
-  // makes the send safe (spec 003 §4.3, S10/D3). A no-op in any other mode, where Send stays enabled.
+  // makes the send safe (spec 003 §4.3, S10/D3). Why it is disabled is written out under To, since a phone shows no
+  // tooltip (a2911). In any other mode Send stays enabled and that line is hidden.
   function updatePickerSendState() {
+    const why = document.getElementById("editor-to-why");
+    sendsTo = null;
+    if (why) why.hidden = true;
     if (!currentDraft) return;
     const source = editorFieldSource(currentDraft);
     const descriptor = (typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[source]) || {};
     if (!(descriptor.requires_picker && currentDraft.kind === "compose")) return;
-    const resolved = bentoPickerTarget(editorTo.value, pickerRecipients, pickerNew(descriptor), pickedPerson);
+    const resolved = pickerTargetNow(descriptor);
     editorSend.disabled = !!resolved.error;
     editorSend.title = resolved.error || "";
+    if (why) {
+      why.textContent = resolved.error || "";
+      why.hidden = !resolved.error;
+    }
+    if (descriptor.picker_new_from_number && !resolved.error) sendsTo = { to: editorTo.value.trim(), isNew: !!resolved.isNew };
+    setEditorSendLabel(currentDraft);
   }
 
   // The Send button label for a draft: a maybe_sent one warns a resend could arrive twice, and pressing it is
   // the confirm. Re-set on open and after each autosave, since editing keeps maybe_sent set (a2828).
   function setEditorSendLabel(d) {
     const span = editorSend.querySelector(".pf-v6-c-button__text");
-    if (span) span.textContent = d && d.maybe_sent ? "Send again (may arrive twice)" : "Send";
+    if (span) span.textContent = bentoSendLabel(sendsTo, !!(d && d.maybe_sent));
   }
 
   // Re-fetch the open draft and repaint, so one that turned maybe_sent mid-edit shows its warning and new label
@@ -222,7 +238,8 @@
     const chatPickerCompose = !!descriptor.requires_picker && d.kind === "compose";
     editorStatus.textContent = chatPickerCompose
       ? ("Pick a conversation you already have" + (descriptor.picker_people_search ? ", or type a name and find them on " + descriptor.label + "."
-        : descriptor.picker_new_from_search ? ", or type a name to start a new chat." : "."))
+        : descriptor.picker_new_from_search ? ", or type a name to start a new chat."
+          : descriptor.picker_new_from_number ? ", or type a phone number." : "."))
       : chat
         ? ("Sent through your open " + (descriptor.label || "") + " tab.")
         : d.recipients_unread
@@ -230,14 +247,14 @@
           : "";
     // A draft that may already have gone out warns here and on its Send button, never silently resends (a2828).
     if (d.maybe_sent) editorStatus.textContent = "This may already have been sent — check before sending it again.";
-    setEditorSendLabel(d);
     editorTo.closest(".bento-editor__row").hidden = chat && !chatPickerCompose;
     editorCc.closest(".bento-editor__row").hidden = chat;
     editorSubject.closest(".bento-editor__row").hidden = chat;
     // A picker compose: To is a picker over known conversations (datalist); other modes are free text.
     if (chatPickerCompose) {
       editorTo.setAttribute("list", "editor-to-list");
-      editorTo.placeholder = descriptor.picker_new_from_search ? "Who to message" : "Pick a conversation";
+      editorTo.placeholder = descriptor.picker_new_from_search ? "Who to message"
+        : descriptor.picker_new_from_number ? "Pick a conversation or type a phone number" : "Pick a conversation";
     } else {
       editorTo.removeAttribute("list");
       editorTo.placeholder = "";
@@ -247,7 +264,8 @@
     editorSend.disabled = false;
     editorSend.title = "";
     resetPeople(d, descriptor);
-    if (chatPickerCompose) updatePickerSendState();
+    updatePickerSendState();
+    setEditorSendLabel(d);
   }
 
   // Open the editor on a draft that ``getDraft`` resolves (created fresh, or re-fetched), holding the
@@ -280,7 +298,8 @@
   async function openDraftById(draftId) {
     try {
       const d = await getJSON("/api/drafts/" + encodeURIComponent(draftId));
-      if (d.source === "messages" && d.thread_id) { openThread(d.thread_id); return; } // its box has Retry and Edit
+      // A text in a conversation has Retry and Edit in its box; one to a new number has no conversation yet (a2911).
+      if (d.source === "messages" && d.thread_id && !bentoIsNewChat(d.thread_id)) { openThread(d.thread_id); return; }
       await openEditorWith(function () { return d; }, "Couldn't reopen that draft.");
     } catch (err) {
       showError("Couldn't reopen that draft.");
@@ -388,7 +407,7 @@
     if (sendDescriptor.requires_picker && currentDraft.kind === "compose") {
       await loadRecipients(fieldSource, currentDraft.account);
       if (!currentDraft) return; // closed while the names loaded
-      const target = bentoPickerTarget(editorTo.value, pickerRecipients, pickerNew(sendDescriptor), pickedPerson);
+      const target = pickerTargetNow(sendDescriptor);
       if (target.error) { showToast(target.error, "danger"); return; }
       try {
         await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: target.thread_id });

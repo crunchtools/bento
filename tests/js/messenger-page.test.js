@@ -465,9 +465,21 @@ test("delete: when the reply was lost, the same action finds the chat gone and p
   assert.deepEqual(page.listed(), ["41", "43"]);
   assert.equal((await page.apply(remove, 60000)).ok, true);
   assert.deepEqual(page.pressed, ["42"]);
-  // A different delete of a chat that isn't listed was never pressed: it is held, not called done.
-  const other = await page.apply({ ...remove, id: 999 }, 60000);
-  assert.deepEqual([other.ok, other.retry], [false, true]);
+});
+
+test("delete: a chat already gone from the whole list is done with nothing pressed; only a delete or an archive is (a2907)", async () => {
+  // Scott left or deleted the chat in Messenger himself. The goal of a delete is a chat that is gone.
+  const page = openPage();
+  const gone = await page.apply({ ...remove, messenger_thread_id: "nope" }, 60000);
+  assert.deepEqual([gone.ok, gone.retry, page.pressed], [true, false, []]);
+  for (const action of ["mute", "unread"]) {
+    const other = await page.apply({ id: 999, action, messenger_thread_id: "nope" }, 60000);
+    assert.deepEqual([other.ok, other.retry], [false, true], action);
+  }
+  // A list not seen to its end proves nothing.
+  const deep = openPage({ recycled: Array.from({ length: 200 }, (_, i) => String(100 + i)) });
+  const cut = await deep.apply({ ...remove, messenger_thread_id: "nope" }, 30000);
+  assert.deepEqual([cut.ok, cut.retry], [false, true]);
 });
 
 test("delete: a reload never presses the same delete twice, even when the chat is listed again", async () => {
@@ -646,8 +658,7 @@ test("the hunt for a row answers before the worker stops waiting, and says when 
   assert.deepEqual([cut.ok, cut.retry], [false, true], "a list not seen to its end proves nothing");
   const whole = openPage({ recycled: ["100", "101", "102", "103"] });
   assert.equal((await whole.apply({ action: "archive", messenger_thread_id: "nope" }, 30000)).ok, true);
-  const held = await whole.apply({ action: "delete", messenger_thread_id: "nope" }, 30000);
-  assert.deepEqual([held.ok, held.retry], [false, true], "an unpressed delete is never taken as done");
+  assert.equal((await whole.apply({ action: "delete", messenger_thread_id: "nope" }, 30000)).ok, true);
 });
 
 test("archive: a chat absent from a fully-walked Chats list is already archived -> done, no nav (a2884)", async () => {

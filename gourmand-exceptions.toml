@@ -2036,3 +2036,17 @@ path = "extension/chrome/common.js"
 pattern = "loopbackResponse"
 justification = "loopbackResponse is the Response stand-in for a worker-relayed loopback fetch; it is exported and unit-tested on its own (common.test.js) so the long-poll's status/ok/json/text contract is pinned apart from the messaging in workerFetch."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgNumberDoubt"
+justification = "Exported, unit-tested pure rule: whether the open Google Messages pane is proven to be the one-to-one conversation with a typed phone number. A text to the wrong person is the failure it prevents, so tests/js/messages-page.test.js drives every refusal directly, with no page; the caller only gathers the DOM facts (a2911). Parallels bentoMsgProvenConv."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgPhoneE164"
+justification = "The web app reads the number Scott types and the extension reads the number Google shows, and the two are served separately with no file in common. They must agree exactly, so tests/js/phone-numbers.json drives both copies through the same cases in one test (a2911)."
+classification = "by_design"

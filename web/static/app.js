@@ -648,14 +648,57 @@ function bentoSelfInitial(source, letter, identityName, address) {
   return (basis.replace(/^[^A-Za-z0-9]+/, "").charAt(0) || "?").toUpperCase();
 }
 
+// A phone number in E.164 form ("+13305550123"), or "" when ``typed`` isn't a whole one: words, a short code, an
+// extension, or a number with no country code that isn't North American. extension/chrome/messages-content.js has the
+// same function for the numbers Google shows; tests/js/phone-numbers.json holds both to the same answers (a2911).
+function bentoPhoneE164(typed) {
+  const shown = String(typed || "").replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+    .replace(/[\u2010-\u2015\u2212]/g, "-").trim();
+  if (!/^\+?[\d\s().-]+$/.test(shown)) return "";
+  let digits = shown.replace(/\D/g, "");
+  if (shown[0] !== "+") {
+    if (digits.length === 10) digits = "1" + digits;
+    if (digits[0] !== "1") return "";
+  }
+  return /^(1[2-9]\d{2}[2-9]\d{6}|[2-9]\d{7,14})$/.test(digits) ? "+" + digits : "";
+}
+
+// Whether a draft's thread id stands for a conversation still to be started ("messages:new:13305550123").
+function bentoIsNewChat(threadId) {
+  return /^[a-z]+:new:/.test(threadId || "");
+}
+
+// The conversation a typed phone number goes to (``source`` takes them: picker_new_from_number): the one Bento knows
+// under that number, else a new one, as {thread_id, isNew}. An {error} when more than one carries it. Null when
+// ``typed`` isn't a whole number.
+function bentoNumberTarget(typed, recipients, source) {
+  const number = bentoPhoneE164(typed);
+  if (!number) return null;
+  const known = (recipients || []).filter(function (r) { return bentoPhoneE164(r && r.name) === number; });
+  if (!known.length) return { thread_id: source + ":new:" + number.slice(1), isNew: true };
+  if (known.length === 1 && known[0].thread_id) return { thread_id: known[0].thread_id };
+  return { error: "More than one conversation has that number. Open the right one and write there." };
+}
+
+// What the Send button says: who a picked message goes to, when ``target`` names them, and whether that starts a new
+// conversation. A draft that may already have gone out (``maybeSent``) warns that pressing sends it again (a2828).
+function bentoSendLabel(target, maybeSent) {
+  const notes = [];
+  if (target && target.isNew) notes.push("new conversation");
+  if (maybeSent) notes.push("may arrive twice");
+  return (maybeSent ? "Send again" : "Send") + (target ? " to " + target.to : "") +
+    (notes.length ? " (" + notes.join(", ") + ")" : "");
+}
+
 // Resolve a picker compose's To name to the conversation it must go INTO, for any source whose new message
 // is picked rather than typed (``requires_picker``, spec 003 §4.3, S10/D3). A name resolves when exactly one
 // known conversation carries it: returns that thread_id. Otherwise, a source whose service can start a brand
 // new chat from a typed name (``allowNew`` = descriptor.picker_new_from_search, Messenger) sends an empty
 // thread_id and the extension runs the service's own New-message search; every other picker source (Slack,
 // Google Messages, LinkedIn) is refused with a "why" and the editor stays open, since a name there is not an
-// identity (no match) or is shared across people (a collapsed entry with no thread_id). Pure, DOM-free.
-function bentoPickerTarget(name, recipients, allowNew, picked) {
+// identity (no match) or is shared across people (a collapsed entry with no thread_id). ``numbers`` names the source
+// when it also takes a typed phone number (picker_new_from_number, a2911). Pure, DOM-free.
+function bentoPickerTarget(name, recipients, allowNew, picked, numbers) {
   const want = String(name || "").trim().toLowerCase();
   // An empty To never enables Send, not even on a search picker: there is nobody to start a chat with yet.
   if (!want) return { error: "Type who you want to message." };
@@ -673,10 +716,16 @@ function bentoPickerTarget(name, recipients, allowNew, picked) {
   }
   if (count !== 1) one = null;
   if (one && one.thread_id) return { thread_id: one.thread_id };
+  const byNumber = numbers && !count ? bentoNumberTarget(name, recipients, numbers) : null;
+  if (byNumber) return byNumber;
   if (allowNew === "pick") {
     return { error: count ? "More than one conversation has that name. Find them below and pick one." : "Find this person below and pick them." };
   }
   if (allowNew) return { thread_id: "" }; // a typed new name: the service's own New-message search finds them
+  if (!count && numbers) {
+    return { error: /[a-z]/i.test(want) ? "Pick someone you already have a conversation with, or type a full phone number."
+      : "That isn't a full phone number. Include the area code, or + and the country code outside the US and Canada." };
+  }
   if (!count) return { error: "Pick someone you already have a conversation with." };
   return { error: "More than one conversation has that name. Open the right one and write there." };
 }
@@ -731,6 +780,9 @@ if (typeof module !== "undefined" && module.exports) {
     detailOwnMessages: bentoDetailOwnMessages,
     linkedinThreadUrl: bentoLinkedinThreadUrl,
     pickerTarget: bentoPickerTarget,
+    phoneE164: bentoPhoneE164,
+    sendLabel: bentoSendLabel,
+    isNewChat: bentoIsNewChat,
     viewTabForPaint: bentoViewTabForPaint,
     isMediaPlaceholder: bentoIsMediaPlaceholder,
     pendingToShow: bentoPendingToShow,

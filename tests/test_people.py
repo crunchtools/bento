@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from bento.sources._contract import new_person_id
+from bento.sources._contract import new_person_id, new_phone_number
 from bento.store import Store
 from bento.webserver import BentoApp
 
@@ -89,9 +89,13 @@ def test_the_id_of_a_picked_person() -> None:
         ("linkedin", "compose", "linkedin:2-stale==", False),
         ("linkedin", "forward", "linkedin:new:ACoAdee", False),
         ("messages", "compose", "messages:new:x", False),
+        ("messages", "compose", "messages:new:24273", False),
+        ("messages", "compose", "messages:new:13305550123", True),
+        ("messages", "forward", "messages:new:13305550123", False),
+        ("slack", "compose", "slack:new:13305550123", False),
     ],
 )
-def test_only_a_picked_person_may_be_sent_to_without_a_conversation(
+def test_only_a_picked_person_or_a_whole_number_may_be_sent_to_without_a_conversation(
     store: Store, source: str, kind: str, thread_id: str, *, queued: bool
 ) -> None:
     draft = store.create_draft(
@@ -102,3 +106,12 @@ def test_only_a_picked_person_may_be_sent_to_without_a_conversation(
     sent = store.send_draft(draft["id"], token)
     assert sent is not None
     assert (sent.get("state") == "queued") is queued
+
+
+def test_the_number_behind_a_new_text() -> None:
+    """The web sends the digits of the numbers both pages agree on, and only those are taken (a2911)."""
+    for shown, number in json.loads((Path(__file__).parent / "js" / "phone-numbers.json").read_text(encoding="utf-8")):
+        if number:
+            assert new_phone_number(f"messages:new:{number[1:]}", "messages") == number, shown
+    for other in ("messages:new:", "messages:new:24273", "messages:new:+13305550123", "messages:new:1330555012", "x"):
+        assert new_phone_number(other, "messages") is None, other

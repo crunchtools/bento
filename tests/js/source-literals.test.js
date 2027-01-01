@@ -62,7 +62,7 @@ const ALLOWED = {
   ],
   "app-compose.js": [
     // (C) widget: a Messages draft is edited in its own box; a Gmail draft also syncs to Gmail's Drafts folder.
-    'd.source === "messages" && d.thread_id', 'closing.source === "gmail"',
+    'd.source === "messages" && d.thread_id && !bentoIsNewChat(d.thread_id)', 'closing.source === "gmail"',
   ],
   "app-leftpane.js": [
     // (A) nav/display: the "open a label in Gmail" hint, and the draft-list "sending"/kind labels.
@@ -71,7 +71,7 @@ const ALLOWED = {
   ],
   "app-actions.js": [
     // (C) widget: a Messages reply/draft is handled in its own box, not the mail editor.
-    'currentThread.source === "messages"', 'if (d.source === "messages")',
+    'currentThread.source === "messages"', 'if (d.source === "messages" && !bentoIsNewChat(d.thread_id))',
   ],
   "app-inbox.js": [
     // (A) display: the row's Delete label (the control itself is bentoCapability-driven).

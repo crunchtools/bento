@@ -742,6 +742,40 @@ function bentoMsgProvenConv(f) {
   return { cid: row.cid, name: row.name, group: !!row.group, reason: "" };
 }
 
+// A phone number in E.164 form ("+13305550123"), or "" when ``typed`` isn't a whole one. web/static/app.js has the
+// same function for what Scott types; tests/js/phone-numbers.json holds both to the same answers (a2911).
+function bentoMsgPhoneE164(typed) {
+  var shown = String(typed || "").replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+    .replace(/[\u2010-\u2015\u2212]/g, "-").trim();
+  if (!/^\+?[\d\s().-]+$/.test(shown)) return "";
+  var digits = shown.replace(/\D/g, "");
+  if (shown[0] !== "+") {
+    if (digits.length === 10) digits = "1" + digits;
+    if (digits[0] !== "1") return "";
+  }
+  return /^(1[2-9]\d{2}[2-9]\d{6}|[2-9]\d{7,14})$/.test(digits) ? "+" + digits : "";
+}
+
+/**
+ * Why the open pane can't be proven to be the one-to-one conversation with ``number``, or "" when it is (a2911).
+ * Google shows a number only where it has no name for it, so a conversation under a contact's name never passes: the
+ * number behind a name can't be read back. A new conversation may not be in the list yet; one that isn't there and
+ * has texts in it is an older one the list hasn't drawn ("not-listed").
+ *
+ * @param {Object} f  {number, pane, row: {name, group}|null, composer, now}, as for bentoMsgProvenConv
+ */
+function bentoMsgNumberDoubt(f) {
+  if (!f.number || !f.pane || !f.pane.cid) return "nothing-open";
+  if (f.now - f.pane.since < MESSAGES_SETTLE_MS) return "settling";
+  if (f.pane.ids.some(function (id) { return f.pane.stale.indexOf(id) >= 0; })) return "previous-bubbles";
+  if (f.row && f.row.group) return "group";
+  if (f.row && bentoMsgPhoneE164(f.row.name) !== f.number) return "other-name";
+  var to = String(f.composer || "").match(BENTO_MSG_COMPOSER_RE);
+  if (!to) return "no-composer-name";
+  if (bentoMsgPhoneE164(to[1]) !== f.number) return "other-name";
+  return f.row || !f.pane.ids.length ? "" : "not-listed";
+}
+
 /**
  * The history walk (a2819). Scott's call: always collect history, opening conversations one at a time and
  * returning to where he was. An UNREAD conversation is never opened, not even to return to it: that would
@@ -2028,6 +2062,144 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     })();
   }
 
+  // --- Reaching a conversation the list hasn't drawn (a2911) ---
+  var HUNT_MAX_MS = 25 * 1000;  // the whole hunt, well inside the time the worker gives a send
+  var HUNT_STEP_MS = 1500;      // how long one scroll gets to draw a conversation not seen yet
+  var HUNT_END_STALE = 3;       // this many scrolls in a row with nothing new is the end of the list
+  var huntedFrom = null;        // {el, top}: where the list stood before a hunt moved it
+
+  // Scroll the list from its top to its end until ``cid`` is drawn. Resolves whether it is. The list loads more as it
+  // goes and may reuse its rows, so only scrolls that bring no new conversation mean the end, never the row count.
+  // Chrome draws nothing in a hidden or covered tab, and then the list doesn't grow: the worker has it drawn meanwhile.
+  // It opens nothing. The list stays where the row was found, since the proof needs the row; putListBack undoes that.
+  function huntRow(cid) {
+    if (rowFor(cid)) return Promise.resolve(true);
+    var el = listScrollEl();
+    if (!el) return Promise.resolve(false);
+    var until = Date.now() + HUNT_MAX_MS;
+    var seen = Object.create(null);
+    var stale = 0;
+    if (!huntedFrom) huntedFrom = { el: el, top: el.scrollTop || 0 };
+    function unseen() {
+      return drawnConvs().filter(function (c) { return c.cid && !seen[c.cid]; });
+    }
+    function scrollTo(top) {
+      el.scrollTop = top;
+      el.dispatchEvent(new Event("scroll"));
+    }
+    function step() {
+      if (rowFor(cid)) return true;
+      var fresh = unseen();
+      fresh.forEach(function (c) { seen[c.cid] = true; });
+      stale = fresh.length ? 0 : stale + 1;
+      if (stale >= HUNT_END_STALE || Date.now() > until) return false;
+      scrollTo((el.scrollTop || 0) + Math.max((el.clientHeight || 0) - 40, 120));
+      return waitFor(function () { return rowFor(cid) || unseen().length; }, HUNT_STEP_MS).then(step);
+    }
+    return drawing().then(function (drawn) {
+      if (!drawn) return askWorker({ type: "BENTO_DRAW_MESSAGES", on: true });
+      return undefined;
+    }).then(function (helped) {
+      scrollTo(0);
+      return wait(MESSAGES_SETTLE_MS).then(step).finally(function () {
+        // Answered only once Chrome's debugger is off the tab again: pressing Send needs it next.
+        return helped ? askWorker({ type: "BENTO_DRAW_MESSAGES", on: false }) : undefined;
+      });
+    });
+  }
+
+  // The worker's answer, or undefined when it has gone away.
+  function askWorker(message) {
+    return Promise.resolve(chrome.runtime.sendMessage(message)).catch(function (err) { void err; });
+  }
+
+  // A list left scrolled down hides the newest conversations from the scrape.
+  function putListBack() {
+    if (!huntedFrom) return;
+    huntedFrom.el.scrollTop = huntedFrom.top;
+    huntedFrom = null;
+  }
+
+  // openConv, wherever in the list the conversation is.
+  function reachConv(cid) {
+    return huntRow(cid).then(function () { return openConv(cid); });
+  }
+
+  // An error whose ``words`` Scott is shown.
+  function refusal(words) {
+    var err = walkError("Refused");
+    err.words = words;
+    return err;
+  }
+
+  // Why the open conversation isn't proven to be the one with ``number``, or "".
+  function numberDoubt(number) {
+    notePane();
+    var link = rowFor(pane.cid);
+    var item = link && (link.closest("mws-conversation-list-item") || link);
+    return bentoMsgNumberDoubt({
+      number: number, pane: pane, composer: attr(composerEl(), "aria-label"), now: Date.now(),
+      row: link && { name: itemName(item), group: !!q(item, "mws-group-avatar") }
+    });
+  }
+
+  // Start chat's own "Send to <number>" choices for exactly this number. Its contact rows are never pressed. The label
+  // is matched, not a hook of Google's: its markup here was not seen live (a2911). Of a button inside an option, both
+  // with the one label, only the inner counts.
+  function numberChoices(number) {
+    var found = Array.prototype.filter.call(document.querySelectorAll("button,[role='button'],[role='option']"), function (el) {
+      return [attr(el, "aria-label"), text(el)].some(function (label) {
+        var to = String(label || "").match(/send to\s*([\s\S]+)$/i);
+        return !!to && bentoMsgPhoneE164(to[1]) === number;
+      });
+    });
+    return found.filter(function (el) {
+      return !found.some(function (other) { return other !== el && el.contains(other); });
+    });
+  }
+
+  var NUMBER_REFUSALS = {
+    "group": "Google Messages opened a group for that number",
+    "other-name": "Google Messages has that number under a name or shows a different one, so Bento can't check it; pick the person by name"
+  };
+
+  // Open the conversation with a phone number through Google Messages' own Start chat, in the tab as it is. Resolves
+  // its id once the page shows that very number back; anything else is left again with nothing typed in it.
+  function openNumber(number) {
+    var hands = handsOn;
+    function contactBox() { return q(document, "[data-e2e-contact-input]"); }
+    function prove(until) {
+      var doubt = numberDoubt(number);
+      if (!doubt) return openConvId();
+      if (NUMBER_REFUSALS[doubt]) throw refusal(NUMBER_REFUSALS[doubt]);
+      if (Date.now() > until) throw refusal("Google Messages didn't show that number's conversation");
+      return (doubt === "not-listed" ? huntRow(openConvId()) : Promise.resolve()).then(function () {
+        return wait(MESSAGES_SETTLE_MS);
+      }).then(function () { return prove(until); });
+    }
+    if (!startChat()) return Promise.reject(refusal("Google Messages' Start chat button wasn't found"));
+    return leaveConv().then(function () { return waitFor(contactBox, SEND_TAKEN_MS); }).then(function (box) {
+      if (!box) throw refusal("Google Messages' Start chat page didn't open");
+      if (box.value) throw refusal("there's a name typed on Google Messages' Start chat page");
+      fillSearch(box, number);
+      return waitFor(function () { return numberChoices(number).length; }, APPLY_ONE_TIMEOUT_MS);
+    }).then(function () {
+      var choices = numberChoices(number);
+      if (handsOn !== hands) throw refusal("you started using Google Messages");
+      if (choices.length !== 1) throw refusal("Google Messages didn't offer to start a chat with that number");
+      choices[0].click();
+      return waitFor(openConvId, WALK_OPEN_MS);
+    }).then(function () { return prove(Date.now() + WALK_OPEN_MS); }).then(function (cid) {
+      markOpened("");
+      return cid;
+    }).catch(function (err) {
+      var box = contactBox();
+      if (box && box.value === number) fillSearch(box, ""); // a number left there would read as Scott's own draft
+      if (!openConvId() || handsOn !== hands) throw err;
+      return leaveConv().then(function () { throw err; }, function () { throw err; });
+    });
+  }
+
   function startChat() {
     return q(document, "a[data-e2e-start-button]");
   }
@@ -2353,17 +2525,29 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   // Bento's words out again, and he is told why.
   function prepareText(draft) {
     var cid = /^messages:/.test(draft.thread_id || "") ? draft.thread_id.slice("messages:".length) : "";
+    // A new text addressed by phone number goes only where the page shows that very number (a2911). One to a number with
+    // no conversation in Bento carries it in its thread id too, and its conversation is known once it is open.
+    var number = draft.kind === "compose" ? bentoMsgPhoneE164(draft.to) : "";
+    var starting = /^new:/.test(cid);
+    var misaddressed = starting && (!number || cid !== "new:" + number.slice(1));
+    if (starting) cid = "";
     var body = String(draft.body || "").trim();
     var quoted = String(draft.reply_to_message_id || "").replace(/^messages:/, "");
     var placed = ""; // what the box held once Bento's words were in it
     var quoting = false; // whether the quote on screen is one Bento opened
     function no(error) { return { ok: false, error: error + "; not sent" }; }
 
+    function rightChat() {
+      if (!cid || openConvId() !== cid || (number && numberDoubt(number))) return false;
+      // A conversation just started may not be in the list, which is all that proveOpen would add.
+      return (!!number && !rowFor(cid)) || proveOpen().cid === cid;
+    }
+
     // Each part on its own, so a miss can be told apart. A disabled Send is the page's own sign that it hasn't
     // taken the words in.
     function checks() {
       return {
-        rightPerson: proveOpen().cid === cid, wordsMatch: letters(text(composerEl())) === letters(body),
+        rightPerson: rightChat(), wordsMatch: letters(text(composerEl())) === letters(body),
         buttons: Array.prototype.filter.call(document.querySelectorAll("button[data-e2e-send-text-button]"), function (b) {
           return !b.disabled && b.offsetParent !== null;
         }).length,
@@ -2389,7 +2573,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     function fillBox(box) {
       var label = attr(box, "aria-label");
       function sameBox() {
-        return proveOpen().cid === cid && composerEl() === box && attr(box, "aria-label") === label;
+        return rightChat() && composerEl() === box && attr(box, "aria-label") === label;
       }
       if (!sameBox() || text(box)) return Promise.resolve(false);
       var before = handsOn;
@@ -2410,7 +2594,9 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     }
 
     function fill() {
-      if (proveOpen().cid !== cid) return no("couldn't confirm the right conversation was open");
+      if (!rightChat()) {
+        return no((number && NUMBER_REFUSALS[numberDoubt(number)]) || "couldn't confirm the right conversation was open");
+      }
       if (!composerEl()) return no("Google Messages has no message box for this conversation");
       if (ready()) return already(); // kept there by the page
       if (inHisHands(0)) return no("there's an unsent text typed in Google Messages");
@@ -2429,7 +2615,8 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       });
     }
 
-    if (!cid || !body) return Promise.resolve(no("nothing to send, or no conversation to send it to"));
+    if (misaddressed) return Promise.resolve(no("the phone number in To isn't a full one, or isn't the one Bento checked"));
+    if ((!cid && !starting) || !body) return Promise.resolve(no("nothing to send, or no conversation to send it to"));
     if (awaitingSend) return Promise.resolve(no("another text is still waiting for you to press Send in Google Messages"));
     awaitingSend = true;
     // He asked for this just now, from Bento, so a recent touch here doesn't hold it up; his own words here do.
@@ -2437,11 +2624,14 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     return waitFor(function () { return !tabTaken(); }, SEND_CONFIRM_MS).then(function (free) {
       if (!free) return tabTaken() || heldFor("Google Messages was busy with something else");
       clearLeftWords(proveOpen().cid);
+      if (starting && !numberDoubt(number)) cid = openConvId(); // on screen already, perhaps from an earlier try
       if (ready()) return already();
       var busy = busyWith(0);
       if (busy) return no(busy === "Draft" ? "there's an unsent text typed in Google Messages" : "Google Messages was busy with something else");
       applying++; // holds the history walk off this tab
-      return (proveOpen().cid === cid ? Promise.resolve() : openConv(cid)).then(fill).finally(function () { applying--; });
+      var there = rightChat() ? Promise.resolve()
+        : starting ? openNumber(number).then(function (opened) { cid = opened; return clearLeftWords(cid); }) : reachConv(cid);
+      return there.then(fill).finally(function () { applying--; });
     }).then(function (reply) {
       if (reply.ok) {
         reply.send = sendButtonPoint(); // where the background clicks Send: the box is ready and the button enabled
@@ -2449,10 +2639,11 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       }
       return reply;
     }).catch(function (err) {
-      return no(err.code === "RowNotDrawn" ? "that conversation isn't near the top of the list in Google Messages"
-        : "Google Messages didn't respond as expected");
+      return no(err.words || (err.code === "RowNotDrawn" ? "Bento couldn't find that conversation in Google Messages' list"
+        : "Google Messages didn't respond as expected"));
     }).then(function (reply) {
       if (reply.ok) return reply;
+      putListBack();
       awaitingSend = false; // whatever went wrong, the next text gets its turn
       takeBack(cid, placed, quoting);
       return reply;
@@ -2503,6 +2694,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         return;
       }
       awaitingSend = false;
+      putListBack();
       var outcome = { type: "BENTO_TEXT_OUTCOME", id: id, ok: !!end.sent, error: "" };
       if (!end.sent) {
         var untouched = takeBack(cid, placed, quoting) && !emptied && openConvId() === cid;
@@ -2554,6 +2746,8 @@ if (typeof module !== "undefined" && module.exports) {
     applyResult: bentoMsgApplyResult,
     paneNote: bentoMsgPaneNote,
     provenConv: bentoMsgProvenConv,
+    phoneE164: bentoMsgPhoneE164,
+    numberDoubt: bentoMsgNumberDoubt,
     walkHistory: bentoMsgWalkHistory,
     places: bentoMsgPlaces,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT,

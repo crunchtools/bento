@@ -491,7 +491,7 @@ function loadMessagesWorker(tabs, answers) {
         chrome.runtime.lastError = undefined;
       },
       sendCommand: (target, method, params, cb) => {
-        debuggerCalls.push(method + " " + params.type + " @" + params.x + "," + params.y);
+        debuggerCalls.push(params.type ? method + " " + params.type + " @" + params.x + "," + params.y : method);
         if (answers.commandError) chrome.runtime.lastError = { message: answers.commandError };
         cb({});
         chrome.runtime.lastError = undefined;
@@ -637,6 +637,30 @@ test("prepareMessagesDraft: on a ready box it clicks Send itself and leaves the 
     "detach 1",
   ]);
   assert.equal(worker.shown.includes("tab 1"), false); // no focus stolen when Bento pressed it
+});
+
+test("BENTO_DRAW_MESSAGES: the tab is drawn only until it says so, and the debugger is off before the answer (a2911)", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], {});
+  const ask = (on) => new Promise((resolve) => worker.hear({ type: "BENTO_DRAW_MESSAGES", on }, { tab: { id: 1 } }, resolve));
+  assert.equal(await ask(true), true);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(await ask(false), true);
+  const calls = worker.debuggerCalls.slice();
+  assert.deepEqual([calls[0], calls.at(-1)], ["attach 1", "detach 1"]);
+  assert.ok(calls.length > 3 && calls.slice(1, -1).every((c) => c === "Page.captureScreenshot"), calls.join());
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(worker.debuggerCalls.slice(), calls, "nothing after it");
+  assert.deepEqual(worker.shown, [], "the tab is never brought forward");
+  const refused = loadMessagesWorker([{ id: 1 }], { attachError: "DevTools is open" });
+  assert.equal(await new Promise((resolve) => refused.hear({ type: "BENTO_DRAW_MESSAGES", on: true }, { tab: { id: 1 } }, resolve)), false);
+});
+
+test("BENTO_DRAW_MESSAGES: a tab that goes quiet doesn't keep the debugger on (a2911)", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], {});
+  await new Promise((resolve) => worker.hear({ type: "BENTO_DRAW_MESSAGES", on: true }, { tab: { id: 1 } }, resolve));
+  vm.runInContext("Date.now = ((now) => () => now() + 60000)(Date.now)", worker); // its time is up
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(worker.debuggerCalls.at(-1), "detach 1");
 });
 
 test("prepareMessagesDraft: when it can't click (attach refused), it brings the tab forward for Scott", async () => {

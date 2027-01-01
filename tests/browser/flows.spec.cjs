@@ -502,6 +502,36 @@ test("flow 9b: Compose offers the Messages account and opens its recipient picke
   await expect(page.locator("#editor-to")).toHaveAttribute("placeholder", /pick a conversation/i);
 });
 
+// a2911: on his phone Send stayed grey with no reason, since a phone shows no tooltip; and a typed number was refused.
+test("flow 9d: at phone width Compose says why Send is off, and takes a typed phone number", async ({ page }) => {
+  page.setDefaultTimeout(15_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openList(page);
+  await page.locator("button.bento-fab, [aria-label=\"Compose\"]").first().click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  await expect(page.locator("#editor-to-why")).toBeHidden(); // plain mail has nothing to say there
+  await page.locator("#editor-from").selectOption("messages");
+  const why = page.locator("#editor-to-why");
+  const send = page.locator("#editor-send");
+  await page.locator("#editor-to").fill("24273");
+  await expect(why).toBeVisible();
+  await expect(why).toContainText(/isn't a full phone number/i);
+  await expect(send).toBeDisabled();
+  await page.locator("#editor-to").fill("(330) 555-0123");
+  await expect(why).toBeHidden();
+  await expect(send).toBeEnabled();
+  await expect(send).toHaveText(/Send to \(330\) 555-0123 \(new conversation\)/);
+  const box = await send.boundingBox();
+  expect(box.x + box.width).toBeLessThanOrEqual(390);
+  if (process.env.BENTO_SHOTS) await page.screenshot({ path: path.join(process.env.BENTO_SHOTS, "number.png") });
+  await page.locator("#editor-body").fill("on my way");
+  const saved = page.waitForRequest((r) => r.method() === "PATCH" && (r.postData() || "").includes("messages:new:13305550123"));
+  const queued = page.waitForResponse((r) => r.url().endsWith("/send") && r.request().method() === "POST");
+  await send.click();
+  await saved;
+  expect((await queued).status()).toBe(200); // the server takes a whole number with no conversation behind it
+});
+
 // Slack is a sending source: a Slack thread is presented exactly like a Gmail thread AND offers a
 // reply (Slack posts it back into the thread). Same email-shaped header with a "to …" line (the DM
 // members), no participants row, the same toolbar, plus an "Open in Slack" link. (a2769)

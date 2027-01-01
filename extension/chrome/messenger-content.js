@@ -3045,10 +3045,12 @@ function bentoMsgrReactionItem(menu, emoji) {
   // idempotently with NO navigation (a2884, Prime live: re-sent archives of already-archived chats held forever). A
   // row absent from a PARTIAL walk (the hop cap hit before the bottom) is only one we failed to surface -> hold and
   // retry. Never navigate to /archived/ to confirm mid-apply: that reloads the tab and kills this action's reply.
-  // For a delete whose confirm was already pressed, the chat leaving the whole list is still the signal.
+  // For a DELETE the goal is a chat that is gone, so one missing from the whole list is done too, whether Bento pressed
+  // it or Scott deleted or left the chat in Messenger himself (a2907); with no row drawn at all the list says nothing.
   function missingRow(act, mark, complete) {
     if (act.action === "archive") return Promise.resolve(complete ? 0 : 3);
-    return mark === "clicked" && complete ? deleteDone(act.id) : Promise.resolve(3);
+    if (act.action !== "delete" || !complete || !listLinks().length) return Promise.resolve(3);
+    return act.dry_run ? Promise.resolve(0) : deleteDone(act.id);
   }
 
   // The row's own archive word: an archived chat's menu offers "Unarchive chat" where a live one offers "Archive

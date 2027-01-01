@@ -9,7 +9,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const { hash } = require("../../extension/chrome/messages-content.js");
+const { hash, phoneE164, numberDoubt } = require("../../extension/chrome/messages-content.js");
+const { phoneE164: typedE164 } = require("../../web/static/app.js");
+const PHONE_NUMBERS = require("./phone-numbers.json"); // [as shown or typed, its E.164 form or ""]
 const read = (name) => fs.readFileSync(path.join(__dirname, "../../extension/chrome", name), "utf8");
 
 // An element whose descendants are listed by the exact selector the script uses.
@@ -47,8 +49,20 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   };
   // The Start chat page: no conversation open, no bubbles, no message box.
   page.leave = () => { page.at = "new"; page.drawn = page.selected = ""; changed(); };
-  const rows = () => convs.map((c) => {
-    const item = node({}, { "[data-e2e-conversation-name]": [node({}, null, c.name)], "mws-conversation-snippet": [node({}, null, c.last)] });
+  // A list that draws three conversations at a time (page.windowed), from where it is scrolled to, and only while Chrome
+  // draws the window: covered, scrolling it does nothing until the worker has it drawn.
+  const list = { top: 0, clientHeight: 300, get scrollHeight() { return convs.length * 100; }, dispatchEvent: () => undefined,
+    get scrollTop() { return list.top; },
+    set scrollTop(top) { list.top = Math.max(0, Math.min(top, list.scrollHeight - list.clientHeight));
+      later(60, () => { if (!page.covered || page.helped) page.from = list.top / 100; }); } };
+  page.list = list;
+  page.from = 0;
+  page.draws = [];
+  const inList = () => convs.filter((c) => !c.unlisted).filter((_, i) => !page.windowed || (i >= Math.floor(page.from) && i < page.from + 3));
+  const rows = () => inList().map((c) => {
+    const item = node({}, { "[data-e2e-conversation-name]": [node({}, null, c.name)], "mws-conversation-snippet": [node({}, null, c.last)],
+      "mws-group-avatar": c.group ? [node({})] : [] });
+    if (page.windowed) item.parentElement = list;
     // Read live: the list can give a row it has already drawn to another conversation.
     const link = node({ get "data-e2e-conversation"() { return c.attrId || c.cid; }, get href() { return "/web/conversations/" + c.cid; },
       get "data-e2e-is-unread"() { return String(!!c.unread); } });
@@ -114,6 +128,19 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
       ? { "[data-e2e-animated-emoji]": [node({})],
         "mws-text-message-part": [node({ "aria-label": "You said: " + m.words + ". Sent on December 29, 2026 at 2:34 PM." }, null, "")] }
       : { "mws-text-message-part": [node({}, null, m.words)] }));
+  // Start chat: the number typed there is offered back a moment later, beside a contact's row that must not be pressed.
+  page.numbers = {}; // the E.164 number typed -> the conversation Google opens for it
+  const contactBox = { focus: () => undefined, get value() { return page.to || ""; }, set value(v) { page.to = v; },
+    dispatchEvent: () => later(300, () => { page.offered = page.to; }) };
+  const choices = () => (page.at !== "new" || !page.offered ? [] : [
+    Object.assign(node({}, null, "Kim Lee (330) 555-0123 Mobile"), { click: () => assert.fail("a contact's row was pressed") }),
+    // The button sits in an option with the same words, which is not a second choice.
+    ...(page.noChoice ? [] : [Object.assign(node({}, null, "person_addSend to " + (page.offers || page.offered)), { contains: () => true, click: () => assert.fail("the option around it") }),
+      Object.assign(node({}, null, "person_addSend to\n" + (page.offers || page.offered)), { contains: () => false, click: () => {
+      page.started = (page.started || 0) + 1;
+      if (page.numbers[page.offered]) { const cid = page.numbers[page.offered]; page.to = page.offered = ""; page.open(cid); }
+    } })]),
+  ]);
   page.outcomes = []; // what the page told Bento became of a text
   page.his = {}; // msg-id -> the reaction he has on it
   page.quoting = ""; // the msg-id a quote is open for
@@ -205,7 +232,8 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
       if (sel === "a[data-e2e-conversation]") return rows().map((r) => r.link);
       if (sel.startsWith("a[data-e2e-conversation].selected")) return rows().filter((r) => r.c.cid === page.selected).map((r) => r.link);
       if (sel === "[data-e2e-message-input-box]") return composer && page.drawn ? [page.box] : [];
-      if (sel === "[data-e2e-contact-input]") return page.at === "new" ? [{ value: page.to || "" }] : [];
+      if (sel === "[data-e2e-contact-input]") return page.at === "new" ? [contactBox] : [];
+      if (sel === "button,[role='button'],[role='option']") return choices();
       if (sel === "[data-e2e-branded-header-menu-button]") return [{ click: () => { if (!page.menuStuck) navs.push(navEntry()); } }];
       if (sel === "[data-e2e-nav-item='ARCHIVED']") return navs.slice();
       if (sel === "mat-dialog-container") return page.archiveOpen ? [node({})] : [];
@@ -225,7 +253,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
       return sel.startsWith("mws-message-wrapper") ? (page.earlier || []).map(drawSent).concat(bubbles(), outgoing()) : [];
     },
     querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
-    getElementsByTagName: (tag) => tag === "mws-conversations-list" ? page.lists : new Proxy([], { get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
+    getElementsByTagName: (tag) => tag === "mws-conversations-list" ? page.lists : new Proxy([], { has: (_none, key) => key in bubbles(), get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
   });
   // Scrolling to the top draws the page of history above, a moment later.
   // Not while the window is covered: Chrome draws no frames then, and the page waits for one (seen live).
@@ -272,6 +300,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
             return Promise.resolve(true);
           }
           if (m.type === "BENTO_ACCOUNT_STATE") return account === "hung" ? new Promise(() => undefined) : Promise.resolve(account);
+          if (m.type === "BENTO_DRAW_MESSAGES") { page.draws.push(m.on); page.helped = m.on && !page.undrawable; return Promise.resolve(page.helped || !m.on); }
           if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
           if (m.type === "BENTO_TEXT_OUTCOME") page.outcomes.push([m.id, m.ok, m.error, ...(m.maybe_sent ? ["maybe sent"] : [])]);
           if (m.type === "BENTO_TEXT_OUTCOME") page.textOutcomes.push({ id: m.id, ok: m.ok, error: m.error, hasTurn: "turn" in m, turn: m.turn });
@@ -336,6 +365,32 @@ const CONVS = () => [
   { cid: "c", name: "Kim", last: "hi c1", ids: ["c1"], unread: true },
 ];
 const misfiled = (page) => page.filed().filter((row) => row[0] !== row[row.length - 2]);
+
+test("the page and the web app read a phone number the same way, and take only a whole one (a2911)", () => {
+  for (const [shown, number] of PHONE_NUMBERS) {
+    assert.deepEqual([phoneE164(shown), typedE164(shown)], [number, number], shown);
+  }
+});
+
+test("a conversation is a number's only when the list and the message box both show it, one to one (a2911)", () => {
+  const right = { number: "+13305550123", now: 9000, composer: "Type an RCS message to (330) 555-0123",
+    pane: { cid: "n", ids: ["n1"], stale: [], since: 0 }, row: { name: "(330) 555-0123", group: false } };
+  const fresh = { ...right.pane, ids: [] };
+  for (const [change, doubt] of [
+    [{}, ""],
+    [{ row: null, pane: fresh }, ""], // just started, so not in the list yet
+    [{ row: null }, "not-listed"],
+    [{ row: { name: "Kim Lee", group: false } }, "other-name"],
+    [{ row: { name: "(330) 555-0123", group: true } }, "group"],
+    [{ composer: "Type an RCS message to Kim Lee" }, "other-name"],
+    [{ composer: "Type an RCS message to (330) 555-0123, (330) 555-0199" }, "other-name"],
+    [{ composer: "" }, "no-composer-name"],
+    [{ pane: { ...right.pane, stale: ["n1"] } }, "previous-bubbles"],
+    [{ pane: { ...right.pane, since: 8800 } }, "settling"],
+    [{ pane: { ...right.pane, cid: "" } }, "nothing-open"],
+    [{ number: "" }, "nothing-open"],
+  ]) assert.equal(numberDoubt({ ...right, ...change }), doubt, JSON.stringify(change));
+});
 
 test("switching conversations never files one person's texts under another, even when the redraw is slow", async () => {
   const page = await openPage(CONVS(), { focused: true });
@@ -669,6 +724,115 @@ test("the same words sent before, drawn by scrolling up, never count as this tex
   page.box.textContent = "";
   await page.run(60000);
   assert.match(page.outcomes[0][2], /didn't show up/);
+});
+
+// Twelve conversations in a list that draws three.
+const MANY = () => Array.from({ length: 12 }, (_, i) => ({ cid: "k" + i, name: "Person " + i, last: "hi b" + i, ids: ["b" + i] }));
+
+test("a text reaches a conversation far down the list, above or below where it stands, and the list goes back (a2911)", async () => {
+  for (const [from, to] of [[0, "k10"], [900, "k0"], [500, "k5"]]) {
+    const page = Object.assign(await openPage(MANY()), { windowed: true });
+    page.list.scrollTop = from;
+    await page.run(1000);
+    assert.deepEqual(await page.prepare({ thread_id: "messages:" + to, body: "on my way" }), READY, to);
+    assert.deepEqual([page.at, page.clicked, page.box.textContent, page.draws], [to, [to], "on my way", []]);
+    page.press();
+    await page.run(3000);
+    assert.deepEqual([page.outcomes, page.list.top], [[[7, true, ""]], from]);
+  }
+});
+
+test("in a covered window the worker has the list drawn while Bento looks, and stops before Send is pressed (a2911)", async () => {
+  const page = Object.assign(await openPage(MANY()), { windowed: true, covered: true });
+  assert.deepEqual(await page.prepare({ thread_id: "messages:k10", body: "on my way" }), READY);
+  assert.deepEqual([page.at, page.draws], ["k10", [true, false]]);
+  // When Chrome won't draw it, the text is not sent, and nothing else was opened.
+  const dark = Object.assign(await openPage(MANY()), { windowed: true, covered: true, undrawable: true });
+  assert.match((await dark.prepare({ thread_id: "messages:k10", body: "hi" })).error, /couldn't find that conversation.*; not sent$/);
+  assert.deepEqual([dark.clicked, dark.at, dark.list.top], [[], "k0", 0]);
+});
+
+test("a conversation that isn't in the list at all is looked for to its end, then refused, and the next text goes out (a2911)", async () => {
+  const page = Object.assign(await openPage(MANY()), { windowed: true });
+  assert.match((await page.prepare({ thread_id: "messages:gone", body: "hi" })).error, /couldn't find that conversation.*; not sent$/);
+  assert.deepEqual([page.clicked, page.list.top, page.outcomes], [[], 0, []]);
+  assert.deepEqual(await page.prepare({ thread_id: "messages:k1", body: "hi" }), READY);
+});
+
+const NUMBER = { kind: "compose", to: "330-555-0123", thread_id: "messages:new:13305550123", body: "on my way" };
+const withNumber = async (conv, state = {}) => {
+  const page = Object.assign(await openPage(CONVS().concat({ cid: "n", last: "", ids: [], ...conv })), { numbers: { "+13305550123": "n" } }, state);
+  return page;
+};
+
+test("a text to a typed number starts the chat in the same tab, and goes once Google shows that number (a2911)", async () => {
+  // Not in the list yet; and one Google already had, which Bento didn't know of.
+  for (const conv of [{ name: "(330) 555-0123", unlisted: true }, { name: "+1 330-555-0123", ids: ["n1"] }]) {
+    const page = await withNumber(conv);
+    assert.deepEqual(await page.prepare(NUMBER), READY);
+    assert.deepEqual([page.at, page.box.textContent, page.started], ["n", "on my way", 1]);
+    page.press();
+    await page.run(3000);
+    assert.deepEqual(page.outcomes, [[7, true, ""]]);
+    assert.ok(!/555|0123/.test(JSON.stringify(page.diags)), "no number in what it logs");
+  }
+});
+
+test("a number Google gives to anyone else gets nothing typed, and no chat is left open (a2911)", async () => {
+  const cases = [
+    [{ name: "Kim Lee" }, {}, /under a name or shows a different one/],
+    [{ name: "(330) 555-0199" }, {}, /under a name or shows a different one/],
+    [{ name: "(330) 555-0199", unlisted: true }, {}, /under a name or shows a different one/],
+    [{ name: "(330) 555-0123", group: true }, {}, /opened a group/],
+    [{ name: "(330) 555-0123", unlisted: true, ids: ["n1"] }, {}, /didn't show that number's conversation/], // an older chat the list never shows
+    [{ name: "(330) 555-0123" }, { noChoice: true }, /didn't offer to start a chat/],
+    [{ name: "(330) 555-0123" }, { offers: "(330) 555-0199" }, /didn't offer to start a chat/],
+    [{ name: "(330) 555-0123" }, { numbers: {} }, /didn't show that number's conversation/],
+    [{ name: "(330) 555-0123" }, { noWayOut: true }, /Start chat button/],
+  ];
+  for (const [conv, state, why] of cases) {
+    const page = await withNumber(conv, state);
+    const reply = await page.prepare(NUMBER);
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, why);
+    assert.match(reply.error, /; not sent$/);
+    assert.ok(!/555|0123/.test(reply.error));
+    assert.deepEqual([page.pastes, page.to || "", page.at], [undefined, "", state.noWayOut ? "a" : "new"]);
+    page.walk(); // nothing left behind reads as Scott's own draft
+    await page.run(60000);
+    assert.ok(!page.diags.some((d) => d.gateDraft), String(why));
+  }
+});
+
+test("a number that isn't whole, or isn't the one in the thread id, opens nothing; his own half-typed name stays (a2911)", async () => {
+  for (const wrong of [{ to: "24273" }, { to: "Kim" }, { to: "330-555-0199" }, { kind: "reply" }, { thread_id: "messages:new:24273", to: "24273" }]) {
+    const page = await withNumber({ name: "(330) 555-0123" });
+    assert.match((await page.prepare({ ...NUMBER, ...wrong })).error, /phone number in To.*; not sent$/);
+    assert.deepEqual([page.at, page.started, page.outs], ["a", undefined, undefined]);
+  }
+  const his = await withNumber({ name: "(330) 555-0123" }, { to: "Ki" });
+  his.leave();
+  assert.match((await his.prepare(NUMBER)).error, /unsent text typed/);
+  assert.deepEqual([his.to, his.started], ["Ki", undefined]);
+});
+
+test("a number Bento has a conversation for is still checked against what that conversation shows (a2911)", async () => {
+  const known = { ...NUMBER, thread_id: "messages:n" };
+  const right = await withNumber({ name: "(330) 555-0123", ids: ["n1"] });
+  assert.deepEqual([await right.prepare(known), right.started], [READY, undefined]);
+  for (const other of [{ name: "(330) 555-0199" }, { name: "(330) 555-0123", group: true }]) {
+    const page = await withNumber({ ...other, ids: ["n1"] });
+    assert.match((await page.prepare(known)).error, /; not sent$/);
+    assert.equal(page.pastes, undefined);
+  }
+});
+
+test("trying a new number again finds its words still in the box and never doubles them (a2911)", async () => {
+  const page = await withNumber({ name: "(330) 555-0123", unlisted: true });
+  page.open("n");
+  await page.run(2000);
+  page.typesHimself("on my way"); // left by a copy of this script that is gone
+  assert.deepEqual([await page.prepare(NUMBER), page.pastes, page.started], [READY, undefined, undefined]);
 });
 
 test("words of his own in the box are never touched, and only one text waits at a time", async () => {

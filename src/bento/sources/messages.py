@@ -16,6 +16,7 @@ from ._contract import (
     Recovery,
     SourceDescriptor,
     existing_thread_id,
+    new_phone_number,
 )
 
 MESSAGES = SourceDescriptor(
@@ -76,15 +77,21 @@ MESSAGES = SourceDescriptor(
     # New in S3: the server makes the check the extension already makes
     # (E/messages-content.js:2155), and at least as strictly -- a text must name a locatable
     # conversation (a non-empty "messages:" id, never a derived one), the same discipline as the
-    # LinkedIn guard, so a send never lands in whichever chat the tab has open.
+    # LinkedIn guard, so a send never lands in whichever chat the tab has open. Or it names a whole phone
+    # number to start one with (``messages:new:<digits>``, a2911); any other "new" is refused.
     send_refusal=lambda row: (
         None
-        if existing_thread_id(str(row["thread_id"]), "messages")
-        else "a text must go into an existing conversation: open it in Bento and reply"
+        if new_phone_number(str(row["thread_id"]), "messages")
+        or (
+            existing_thread_id(str(row["thread_id"]), "messages")
+            and not str(row["thread_id"]).startswith("messages:new:")
+        )
+        else "a text must go into an existing conversation, or to a full phone number"
     ),
     send_retry_hint="no report from the extension; check Google Messages before retrying",
-    requires_picker=True,  # a new text picks a known conversation (no typed identity)
-    picker_new_from_search=False,  # existing conversations only; a typed name cannot start one
+    requires_picker=True,  # a new text picks a known conversation (a typed name is no identity)
+    picker_new_from_search=False,  # a typed name cannot start a conversation ...
+    picker_new_from_number=True,  # ... but a typed phone number can, through Start chat (a2911)
     # A Google Messages reaction badge names its reactors in the rendered DOM; the content script reads those
     # names read-only, so the reader can show who reacted on hover/long-press (a2878).
     reaction_reactors=True,

@@ -2125,7 +2125,7 @@ function debuggerCommand(target, method, params) {
 }
 
 // Click the Google Messages Send button with a TRUSTED pointer -- the one thing the page takes only from a real
-// one (a2819/a2877). chrome.debugger attaches to the tab Scott already has open, ONLY for this click, and detaches
+// one (a2819/a2877). chrome.debugger attaches to the tab Scott already has open for this click alone, and detaches
 // at once on every path (#46: the tab is never opened, reloaded or focused). Resolves {pressed:true}, or
 // {pressed:false, why} when the click couldn't be delivered -- the tab's own awaitPress still reports what became
 // of the text (sent / maybe_sent), and the caller falls back to Scott's own press.
@@ -2152,13 +2152,63 @@ async function clickSendInMessages(tabId, point) {
   }
 }
 
+// Chrome draws nothing in a hidden or covered tab, and Google Messages' list then loads no older conversations. Taking
+// a picture of the page makes Chrome draw it, so one is taken every second, and thrown away, while the tab looks for a
+// conversation (a2911). Nothing is opened, reloaded or brought forward (#46). tabId -> {off, over} for the one running.
+const messagesDrawing = new Map();
+const MESSAGES_DRAW_EVERY_MS = 1000;
+const MESSAGES_DRAW_MAX_MS = 40 * 1000; // past the tab's own hunt: then it has gone quiet, and the debugger comes off
+
+// Resolves whether the tab is being drawn now.
+async function startDrawingMessages(tabId) {
+  if (messagesDrawing.has(tabId)) return true;
+  const target = { tabId };
+  const run = { off: false, over: null };
+  messagesDrawing.set(tabId, run);
+  const picture = () => debuggerCommand(target, "Page.captureScreenshot",
+    { format: "jpeg", quality: 1, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } });
+  try {
+    await attachDebugger(target);
+  } catch (err) {
+    console.warn("Bento: couldn't have the Google Messages tab drawn", err.message);
+    messagesDrawing.delete(tabId);
+    return false;
+  }
+  const until = Date.now() + MESSAGES_DRAW_MAX_MS;
+  run.over = (async () => {
+    try {
+      while (!run.off && Date.now() < until) {
+        await within(MESSAGES_DRAW_EVERY_MS * 3, null, (done) => { picture().then(done, () => { run.off = true; done(); }); });
+        if (!run.off) await new Promise((resolve) => setTimeout(resolve, MESSAGES_DRAW_EVERY_MS));
+      }
+    } finally {
+      await detachDebugger(target);
+      messagesDrawing.delete(tabId);
+    }
+  })();
+  return true;
+}
+
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_DRAW_MESSAGES" || !sender.tab) return undefined;
+  const { id } = sender.tab;
+  if (message.on) {
+    startDrawingMessages(id).then(sendResponse);
+    return true;
+  }
+  const run = messagesDrawing.get(id);
+  if (run) run.off = true;
+  Promise.resolve(run && run.over).then(() => sendResponse(true)); // answered once the debugger is off the tab
+  return true;
+});
+
 // Have the open Google Messages tab put a text in the right conversation's box, then press Send ourselves with a
 // trusted debugger click (a2877): no human, no focus stolen, no tab opened or reloaded (#46). Returns null once the
 // words are in and the click is sent -- the tab reports what became of it later (below), via awaitPress. If Bento
 // can't click it (DevTools open, attach refused), the tab is brought forward so Scott can press it himself, and the
 // same awaitPress reports the outcome -- so there is never a double report. A non-null return is a prepare failure,
 // before awaitPress ever started. Longer than the tab's own worst case, so a timeout means the tab died on the way.
-const MESSAGES_PREPARE_TIMEOUT_MS = 60 * 1000;
+const MESSAGES_PREPARE_TIMEOUT_MS = 2 * 60 * 1000;
 async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab();
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };

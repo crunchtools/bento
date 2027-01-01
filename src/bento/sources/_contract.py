@@ -68,6 +68,15 @@ def new_person_id(thread_id: str, source_id: str) -> str | None:
     return rest if re.fullmatch(r"[\w-]+", rest, re.ASCII) else None
 
 
+def new_phone_number(thread_id: str, source_id: str) -> str | None:
+    """The number behind ``<source>:new:<digits>``, in E.164 form ("+13305550123"): the thread id a new text
+    carries when Scott typed a phone number Bento has no conversation for (a2911). ``None`` for anything else,
+    so a short code or a name never passes for one. Country code 1 must be a whole North American number."""
+    digits = new_person_id(thread_id, source_id) or ""
+    valid = re.fullmatch(r"1[2-9]\d{2}[2-9]\d{6}|[2-9]\d{7,14}", digits, re.ASCII)
+    return f"+{digits}" if valid else None
+
+
 @dataclass(frozen=True)
 class Recovery:
     """How the framework keeps one source's tab awake (spec §4.1). These mirror the
@@ -174,6 +183,10 @@ class SourceDescriptor:
     #: come first). The compose editor then shows who the service found, and only the person Scott picked can
     #: be written to: the draft carries their own id (``new_person_id``), never just a typed name.
     picker_people_search: bool = False
+    #: True when a typed phone number can start a new conversation (Google Messages' Start chat, a2911). A typed
+    #: name still can't: the draft carries the number itself (``new_phone_number``), and the extension sends only
+    #: once the service shows that same number back.
+    picker_new_from_number: bool = False
     #: Which reaction set the web react control offers. ``"any"`` means the source takes any single
     #: emoji (Gmail), so the picker is a free emoji input validated with ``is_single_emoji`` instead
     #: of the quick six. ``None`` (the default) means the source has no any-emoji input: it either
@@ -219,6 +232,7 @@ class SourceDescriptor:
             "requires_picker": self.requires_picker,
             "picker_new_from_search": self.picker_new_from_search,
             "picker_people_search": self.picker_people_search,
+            "picker_new_from_number": self.picker_new_from_number,
             # True where the source has a web history search Bento can drive; the web UI submits a platform
             # phrase search for the account off this flag, never a source name (B9 user-facing, a2871).
             "search": self.has_search,
