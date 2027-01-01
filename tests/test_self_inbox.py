@@ -16,6 +16,7 @@ his own address for Gmail). See store._rows.is_self_addressed.
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -261,3 +262,34 @@ def test_a_text_conversation_under_his_own_name_is_his_unless_someone_else_speak
     store.upsert_messages(MESSAGES_ACCOUNT, [named("son", "Lx"), named("son", "M2", **theirs)])
     store.upsert_messages(MESSAGES_ACCOUNT, [named("son", "Lx", snippet="later", body_text="later")])
     assert _inbox_ids(store, "messages") == {"messages:own"}
+
+
+def test_google_messages_self_chat_repaired_of_a_bare_you_line_takes_new_self_texts_unread(tmp_path: Path) -> None:
+    # Google Messages B1 / a3023 repair: before a3022, a list line that read only "You:" (the preview Google Messages
+    # shows while the page loads, before Scott's own words are there) was kept as a text from the CONTACT. That non-self
+    # bubble makes the thread look like a two-party chat, so it isn't his note-to-self and a new self text arrives read.
+    # The one-time repair (user_version 6) drops those bare "You:" bubbles, so the conversation is his own again and a
+    # new self text arrives unread. Run on a file store so reopening runs the one-time repair.
+    path = str(tmp_path / "bento.db")
+    bare = replace(
+        _chat("Mcid_self_~line_abc", source="messages", thread="cid_self", from_address="", to="me"),
+        snippet="You:",
+        body_text="You:",
+    )
+    store = Store(path)
+    store.upsert_messages(MESSAGES_ACCOUNT, [_note("Lcid_self_x", "note to self"), bare])
+    assert "You:" in [m.body_text for m in store.get_thread("messages:cid_self").messages]  # the bad bubble is stored
+
+    store._conn.execute("PRAGMA user_version = 5")  # the version before this repair
+    store.close()
+    store = Store(path)  # reopening runs the one-time repair, once
+    detail = store.get_thread("messages:cid_self")
+    assert detail is not None
+    assert "You:" not in [m.body_text for m in detail.messages]  # the bare "You:" bubble is dropped
+    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 6
+
+    # His own conversation again: a new self text arrives unread, like a received message (B1).
+    store.upsert_messages(MESSAGES_ACCOUNT, [_note("Lcid_self_x", "another note", _FUTURE_TS)])
+    [row] = [r for r in store.list_threads(source="messages", inbox_only=True) if r.thread_id == "messages:cid_self"]
+    assert row.unread is True
+    store.close()

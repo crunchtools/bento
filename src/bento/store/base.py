@@ -33,10 +33,12 @@ _SET_USER_VERSION = {
     3: "PRAGMA user_version = 3",
     4: "PRAGMA user_version = 4",
     5: "PRAGMA user_version = 5",
+    6: "PRAGMA user_version = 6",
 }
 _GMAIL_REPAIRED = 3
 _SEARCH_COUNTS_DROPPED = 4
 _SEARCH_READS_UNDONE = 5
+_BARE_YOU_DROPPED = 6
 #: Puts a Messenger list row's line back. A field the history says nothing of is as it was. Its snippet is its line.
 _PUT_LINE_BACK = """
 UPDATE messages SET body_text = :body_text, snippet = :body_text, subject = COALESCE(:subject, subject),
@@ -130,6 +132,7 @@ class StoreBase(_Base):
         # After that stamp, as its own version is higher.
         self.clean_search_count_rows()
         self.undo_search_reads()
+        self.clean_bare_you_lines()
 
     @contextmanager
     def _tx(self) -> Iterator[str]:
@@ -458,7 +461,7 @@ class StoreBase(_Base):
     def _drop_messenger_rows_oneshot(
         self, version: int, victim_insert_sql: str, log_msg: str, before_drop: Callable[[], None] | None = None
     ) -> int:
-        """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is
+        """Run a one-shot chat-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is
         already >= ``version``; otherwise collects the victim message ids into a temp table via
         ``victim_insert_sql`` (a literal "INSERT INTO _victims (message_id) SELECT ..."), deletes them
         set-based from message_labels, messages_fts and messages (one DELETE per table, no Python loop and no
@@ -566,6 +569,19 @@ class StoreBase(_Base):
                 *(threads["real"], threads["inbox"], threads["unread"]),
             )
         return dropped
+
+    def clean_bare_you_lines(self) -> int:
+        """One-shot: drop each text kept from a Google Messages list line that read only "You:". The list shows that
+        while it loads, before the words of Scott's own line, and Bento kept it as a text from the contact; it no
+        longer does (a3022, a3023). Gated on PRAGMA user_version (6) so it runs ONCE. Returns rows dropped."""
+        return self._drop_messenger_rows_oneshot(
+            _BARE_YOU_DROPPED,
+            "INSERT INTO _victims (message_id)"
+            " SELECT message_id FROM messages WHERE source = 'messages' AND message_id LIKE 'messages:M%'"
+            " AND instr(message_id, '_~line_') > 0 AND from_address <> 'self' AND TRIM(snippet) = 'You:'"
+            " AND TRIM(body_text) IN ('', 'You:')",
+            "store: dropped %d google messages list line(s) that said only 'You:'",
+        )
 
     def undo_search_reads(self) -> int:
         """One-shot: put back what Bento changed when it read Messenger's search results as the chat list (a2979, see
