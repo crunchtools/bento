@@ -448,7 +448,8 @@
     // Re-render from whatever the sync landed, then set the honest status line.
     await loadFolders();
     await loadLabels();
-    await loadThreads();
+    if (searchMode) await refreshSearch(); // loadThreads would throw the search away
+    else await loadThreads();
     setSyncing(false);
     if (result.synced) {
       setSyncStatus("Updated just now");
@@ -699,8 +700,8 @@
   }
 
   // A delta landed from GET /api/sync: patch what's on screen without a network
-  // round-trip (the cache stores were already updated by cache.js).
-  function onCacheDelta(delta) {
+  // round-trip (the cache stores were already updated by cache.js). ``requestedAt`` is when it was asked for.
+  function onCacheDelta(delta, requestedAt) {
     if (!delta || !bentoCache) return;
     delta = settleUndone(delta);
     // The list in front of the reader: drop archived/deleted rows, refresh changed ones in place, and
@@ -715,7 +716,10 @@
         heldNewRows = bentoCache.reconcileHeld(heldNewRows, delta, selection);
         renderNewPill();
       }
-      const res = bentoCache.patchThreadList(allThreads, delta, selection);
+      // A list asked for after this delta already has all of it, and laying the older rows over it would bring
+      // back a conversation that has left since (a3006).
+      const res = requestedAt < listAskedAt ? { changed: false }
+        : bentoCache.patchThreadList(allThreads, delta, selection);
       if (res.changed) {
         // The delta was asked for a moment ago; an action settled since isn't in it.
         if (!res.inserted.length || newRowsCanSlideIn()) {

@@ -73,15 +73,21 @@ async function openList(page) {
   // authoritative GET /api/threads. Waiting only for a row to appear can therefore return on the stale
   // cached paint -- so a flow that then reads freshly-written state (e.g. the label picker reopening to
   // confirm an applied label) races the refresh and, on a loaded host, loses. Wait for the list fetch
-  // itself to land so every flow drives the authoritative list. Armed before navigating so the request
-  // the load fires is the one awaited; a cold start and every reload both fire this GET, so the wait is
+  // itself to land so every flow drives the authoritative list. Armed before navigating, and only a request
+  // made once the new page is in place counts: the page being left may still be asking for, or hearing back
+  // about, a list of its own (a3006). A cold start and every reload both fire this GET, so the wait is
   // NOT swallowed -- if the refresh never lands the flow must fail loudly, not proceed on a stale paint.
-  const listLoaded = page.waitForResponse(
-    (r) => new URL(r.url()).pathname === "/api/threads" && r.request().method() === "GET",
+  let arrived = false;
+  const onNavigated = (frame) => { if (frame === page.mainFrame()) arrived = true; };
+  page.on("framenavigated", onNavigated);
+  const listAsked = page.waitForRequest(
+    (r) => arrived && new URL(r.url()).pathname === "/api/threads" && r.method() === "GET",
     { timeout: 30_000 },
   );
   await page.goto("/static/index.html", { waitUntil: "domcontentloaded" });
-  await listLoaded;
+  const listLoaded = await (await listAsked).response();
+  page.off("framenavigated", onNavigated);
+  expect(listLoaded, "the new page's list request was answered").not.toBeNull();
   // Auto-waiting assertion (inherits the config's generous expect timeout) rather than a tighter
   // fixed waitForSelector: the inbox's first paint waits on the server, which is slower on a loaded
   // fleet host, so a shorter hard deadline here was a flake source.
@@ -391,10 +397,10 @@ test("flow 6: selecting several rows and bulk-archiving removes them, and one Un
   expect(await total(page)).toBe(t0);
 });
 
-// WCAG contrast of each visible piece of a row, against the background actually painted behind it
+// WCAG contrast of each visible piece of an element, against the background actually painted behind it
 // (every ancestor's background, composited). Returns [{ what, ratio }].
-const rowContrast = (row) =>
-  row.evaluate((li) => {
+const contrastOf = (locator, pieces) =>
+  locator.evaluate((root, selector) => {
     const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 })
       .getContext("2d", { willReadFrequently: true });
     const paint = (colors) => {
@@ -406,10 +412,7 @@ const rowContrast = (row) =>
       const [r, g, b] = rgb.map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
-    const parts = li.querySelectorAll(
-      ".bento-thread__names, .bento-thread__count, .bento-thread__subject, .bento-thread__sep, " +
-      ".bento-thread__snippet, .bento-thread__actions .bento-rowaction svg");
-    return Array.from(parts).filter((p) => p.getClientRects().length).map((p) => {
+    return Array.from(root.querySelectorAll(selector)).filter((p) => p.getClientRects().length).map((p) => {
       const behind = ["#fff"];
       const layers = [];
       for (let n = p; n; n = n.parentElement) layers.unshift(getComputedStyle(n).backgroundColor);
@@ -418,7 +421,10 @@ const rowContrast = (row) =>
         .sort((a, b) => b - a);
       return { what: p.getAttribute("class"), ratio: (hi + 0.05) / (lo + 0.05) };
     });
-  });
+  }, pieces);
+const rowContrast = (row) => contrastOf(row,
+  ".bento-thread__names, .bento-thread__count, .bento-thread__subject, .bento-thread__sep, " +
+  ".bento-thread__snippet, .bento-thread__actions .bento-rowaction svg");
 
 for (const theme of ["light", "dark"]) {
   test(`flow 6c: a ticked row under the pointer is readable in ${theme} mode`, async ({ page }) => {
@@ -446,6 +452,32 @@ for (const theme of ["light", "dark"]) {
       }).toPass({ timeout: 20_000 });
       expect(parts.filter((p) => p.ratio < 4.5), `${state} row, below WCAG AA`).toEqual([]);
     }
+  });
+}
+
+// No script draws the summary strip today, only the stylesheet knows it, so the test puts one in the
+// reading pane itself: this checks the strip's colours, not that the strip appears.
+for (const theme of ["light", "dark"]) {
+  test(`flow 6d: the AI summary strip is readable in ${theme} mode`, async ({ page }) => {
+    await page.addInitScript((t) => localStorage.setItem("bento-theme", t), theme);
+    await openList(page);
+    expect(await page.evaluate(() => document.documentElement.classList.contains("pf-v6-theme-dark")))
+      .toBe(theme === "dark");
+    await page.locator("li.bento-thread").first().click();
+    await expect(page.locator(".bento-panel__subject").first()).toBeVisible();
+    await page.locator(".bento-panel__subject").first().evaluate((subject) => {
+      const strip = Object.assign(document.createElement("div"), { className: "bento-summary-strip" });
+      const toggle = Object.assign(document.createElement("button"),
+        { className: "bento-summary-strip__toggle", textContent: "\u25be" });
+      toggle.setAttribute("aria-expanded", "true");
+      strip.append(toggle, Object.assign(document.createElement("p"),
+        { className: "bento-panel__summary", textContent: "A one-line summary." }));
+      subject.after(strip);
+    });
+    const parts = await contrastOf(page.locator(".bento-summary-strip"),
+      ".bento-summary-strip__toggle, .bento-panel__summary");
+    expect(parts.map((p) => p.what)).toEqual(["bento-summary-strip__toggle", "bento-panel__summary"]);
+    expect(parts.filter((p) => p.ratio < 4.5), "below WCAG AA").toEqual([]);
   });
 }
 
@@ -1195,6 +1227,49 @@ test("flow 10a: after an error from the server the list shows what was saved", a
   await page.unroute("**/api/actions");
   await page.evaluate((x) => fetch("/api/actions", { method: "POST",
     body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+});
+
+// Regression (a3006): a change feed asked for before the archive was saved, and answered after the list was read
+// again, still has the conversation in the inbox. It must not put it back over the newer list.
+test.describe("late change feed", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 10c: a change feed older than the list does not bring an archived conversation back", async ({ page }) => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    let asked;
+    const feedRead = new Promise((resolve) => { asked = resolve; });
+    await page.route("**/api/sync?*", async (route) => {
+      const answer = await route.fetch(); // as the server has it now
+      asked(await answer.json());
+      await held;
+      await route.fulfill({ response: answer });
+    });
+    await page.route("**/api/actions", async (route) => {
+      await route.fetch(); // saved, all the same
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) });
+    });
+    await openList(page);
+    const id = await page.evaluate(() => allThreads[0].thread_id);
+    const listed = () => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id);
+    expect((await feedRead).threads.map((t) => t.thread_id)).toContain(id);
+    const reread = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/threads");
+    await page.evaluate((x) => doThreadAction("archive", [x]), id);
+    await expect(page.locator("#bento-toast")).toContainText(/couldn't apply.*boom/i);
+    await reread;
+    await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+    expect(await listed()).toBe(false);
+    // The feed's cursor is kept last, just before the list on screen hears of it.
+    const applied = page.evaluate(() => new Promise((resolve) => {
+      const settle = settleUndone;
+      settleUndone = (delta) => { setTimeout(resolve, 0); return settle(delta); };
+    }));
+    release();
+    await applied;
+    expect(await listed()).toBe(false);
+    await page.unrouteAll({ behavior: "wait" });
+    await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+      body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+  });
 });
 
 // Regression (a2795 M24): the server accepts the delete, then the extension fails it a while later. The app must
@@ -2270,23 +2345,24 @@ test("flow 38: a message Bento has only the preview of fills in as it is opened,
   await expect(page.locator("#editor-to")).toHaveValue("ann@example.com");
 });
 
-test.describe("search during a reload", () => {
+test.describe("search while the list loads", () => {
   test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  const holdOn = async (page, match, answer) => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route(match, async (route) => { await held; await (answer ? route.fulfill(answer) : route.continue()); });
+    return release;
+  };
+  const isList = (url) => url.pathname === "/api/threads" && !url.searchParams.has("q");
+  const isSearch = (url) => url.pathname === "/api/threads" && url.searchParams.has("q");
   test("flow 38: a search made while a reloaded page is still loading stays, and leaving it shows the inbox", async ({ page }) => {
-    const hold = async (match) => {
-      let release;
-      const held = new Promise((resolve) => { release = resolve; });
-      await page.route(match, async (route) => { await held; await route.continue(); });
-      return release;
-    };
     const rows = page.locator("li.bento-thread");
     const answered = (pathname) => page.waitForResponse((r) => new URL(r.url()).pathname === pathname);
-    const isList = (url) => url.pathname === "/api/threads" && !url.searchParams.has("q");
     // The search comes before the inbox is asked for, then while its answer is on the way.
     for (const slow of [(url) => url.pathname === "/api/labels", isList]) {
       await openList(page);
-      const releaseLoad = await hold(slow);
-      const releaseSearch = await hold((url) => url.pathname === "/api/threads" && url.searchParams.has("q"));
+      const releaseLoad = await holdOn(page, slow);
+      const releaseSearch = await holdOn(page, isSearch);
       const loading = page.waitForRequest((r) => slow(new URL(r.url())));
       await page.reload({ waitUntil: "domcontentloaded" });
       await loading;
@@ -2300,6 +2376,40 @@ test.describe("search during a reload", () => {
       releaseSearch();
       await expect(rows).toHaveCount(1);
       await expect(page.locator(".bento-search-header")).toContainText("running late");
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      const list = page.waitForResponse((r) => isList(new URL(r.url())));
+      await page.click('button[aria-label="Clear search"]');
+      await list;
+      await expect.poll(() => total(page)).toBeGreaterThan(1);
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  });
+
+  test("flow 39: a search made while Refresh is running stays, and leaving it shows the inbox", async ({ page }) => {
+    const rows = page.locator("li.bento-thread");
+    const refresh = page.locator("#refresh-btn");
+    const isPull = (url) => url.pathname === "/api/sync" && !url.searchParams.has("since");
+    const pulled = { status: 200, contentType: "application/json",
+      body: JSON.stringify({ synced: true, responded: true, connected: true }) };
+    // The search comes while the browser is fetching new mail, then while the inbox is read again after it.
+    for (const slow of [isPull, isList]) {
+      await openList(page);
+      if (slow !== isPull) await page.route(isPull, (route) => route.fulfill(pulled));
+      const release = await holdOn(page, slow, slow === isPull ? pulled : null);
+      const refreshing = page.waitForRequest((r) => slow(new URL(r.url())));
+      await refresh.click();
+      await refreshing;
+      await page.fill("#search-input", "running late");
+      await page.press("#search-input", "Enter");
+      await expect(rows).toHaveCount(1);
+      // What the refresh brought in may match the search too, so its results are read again.
+      const reread = slow === isPull ? page.waitForResponse((r) => isSearch(new URL(r.url()))) : null;
+      release();
+      await reread;
+      await expect(refresh).toBeEnabled();
+      await expect(page.locator(".bento-search-header")).toContainText("running late");
+      await expect(rows).toHaveCount(1);
       await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
       const list = page.waitForResponse((r) => isList(new URL(r.url())));
       await page.click('button[aria-label="Clear search"]');

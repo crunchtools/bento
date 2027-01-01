@@ -595,6 +595,20 @@
     return true;
   }
 
+  // What Refresh does to a search on screen: it stays, its results are read again for what the refresh brought in,
+  // and the list is read when he leaves it (a3006).
+  async function refreshSearch() {
+    listReloading = true;
+    const seq = loadSeq;
+    try {
+      if (await readSearchResults(searchQuery, seq)) applyCurrentView();
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      console.warn("Bento: rereading the search failed", err && err.name);
+      showToast("Couldn't refresh the search results.", "danger"); // the ones already there stand
+    }
+  }
+
   async function loadMoreResults() {
     if (searchLoadingMore) return;
     const seq = loadSeq;
@@ -1055,6 +1069,7 @@
     if (typeof seq === "number" && seq !== loadSeq) return false;
     if (!cachedList || !cachedList.length) return false;
     allThreads = withUnsettledActions(cachedList, 0); // no telling how old the cached copy is
+    listAskedAt = 0;
     pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
     applyCurrentView();
     return true;
@@ -1112,6 +1127,7 @@
       const loaded = (payload && (payload.threads || payload.conversations)) || [];
       if (bentoCache) bentoCache.putList(selection, loaded);
       allThreads = withUnsettledActions(loaded, requestedAt);
+      listAskedAt = requestedAt;
       // Default to page 0; a route restore (back/reload) passes the page to land on, clamped in
       // applyCurrentView once the filtered length is known.
       pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;

@@ -131,6 +131,7 @@
   // (the heavier /api/sync pull) so the two never clobber each other's spin state. Still set when a search
   // took over before the list was read: clearSearch then reads it (a3000).
   let listReloading = false;
+  let listAskedAt = 0; // when allThreads was asked of the server; 0 for a cached copy, whose age isn't known
   let toolbarRefreshEl = null;
   let currentThread = null; // open thread detail
   let viewMode = "summary"; // "summary" (default) | "original"

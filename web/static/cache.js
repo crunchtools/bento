@@ -390,7 +390,7 @@
 
   // One delta poll. Fetches since the stored cursor, applies the result to the
   // cache, advances the cursor, and hands the raw delta to onDelta so the UI can
-  // patch what's on screen. Returns the delta, or null when nothing was done.
+  // patch what's on screen, with when it was asked for. Returns the delta, or null when nothing was done.
   async function syncNow(onDelta) {
     // Skip if the cache is off, there's no fetch, or a poll is already in flight —
     // overlapping polls would re-apply the same cursor's delta twice.
@@ -398,6 +398,7 @@
     _syncing = true;
     try {
       let delta;
+      const requestedAt = Date.now();
       try {
         const resp = await _fetch("/api/sync?since=" + encodeURIComponent(_cursor), {
           headers: { Accept: "application/json" },
@@ -430,7 +431,7 @@
       _cursor = nextCursor(delta, _cursor);
       await _persistCursor();
       if (typeof onDelta === "function") {
-        try { onDelta(delta); } catch (e) { if (typeof console !== "undefined") console.warn("Bento: onDelta handler failed", e); }
+        try { onDelta(delta, requestedAt); } catch (e) { if (typeof console !== "undefined") console.warn("Bento: onDelta handler failed", e); }
       }
       return delta;
     } finally {

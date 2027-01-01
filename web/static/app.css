@@ -1359,14 +1359,16 @@ body { margin: 0; }
 }
 .bento-panel__toolbar .bento-reply-actions { display: none; }
 
-/* AI one-line summary: a slim tinted, collapsible strip under the subject. */
+/* AI one-line summary: a slim tinted, collapsible strip under the subject. Blue, not PatternFly's
+   highlight token: that is yellow in both themes, and dark-mode text on it is white. */
 .bento-summary-strip {
   display: flex; align-items: flex-start; gap: 0.4rem;
   margin-block-start: 0.4rem; padding: 0.35rem 0.6rem;
-  background: var(--pf-t--global--background--color--highlight--default, #e7f1fa);
+  background: var(--pf-t--color--blue--10, #e0f0ff);
   border-inline-start: 3px solid var(--pf-t--global--color--brand--default, #0066cc);
   border-radius: 4px;
 }
+.pf-v6-theme-dark .bento-summary-strip { background: var(--pf-t--color--blue--70, #003366); }
 .bento-summary-strip__toggle {
   flex: 0 0 auto; border: none; background: transparent; cursor: pointer;
   color: var(--pf-t--global--color--brand--default, #0066cc); padding: 0; line-height: 1;
