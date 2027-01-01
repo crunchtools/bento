@@ -2110,6 +2110,6 @@ classification = "by_design"
 [[exceptions]]
 check = "CH012-copy_paste_detection"
 path = "src/bento/store/messages.py"
-pattern = "_archive_of_list_line_locked"
-justification = "_archive_of_list_line_locked (is this list line older than the chat's archive?) and _clear_messenger_thread_read_locked (does Messenger show the chat read?) share only the look-up, guard, look-up shape every such question to the store has. They read other columns, compare other things and answer differently; there is no shared logic to take out."
+pattern = "_date_list_line_locked"
+justification = "_date_list_line_locked (is this list line older than the chat's archive?) and _clear_messenger_thread_read_locked (does Messenger show the chat read?) share only the look-up, guard, look-up shape every such question to the store has. They read other columns, compare other things and answer differently; there is no shared logic to take out."
 classification = "by_design"

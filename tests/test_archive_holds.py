@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""An archived Google Messages or Messenger chat stays archived while its list line is stored again (a2925).
+"""An archived Google Messages or Messenger chat stays archived while its list line is stored again (a2925), and a new
+message still brings it back (a2928).
 
 Both sites date a list line only roughly ("1h", "2 hr", "Mon"), and the collector rounds that, so a message from before
-the archive can read as later than it. What the line says then tells an old message from a new one.
+the archive can read as later than it, and one from after it as earlier. What the line says then tells an old message
+from a new one.
 """
 
 from __future__ import annotations
@@ -143,3 +145,35 @@ def test_an_archived_note_to_self_holds_when_its_line_is_stored_afresh(store: St
     assert not _listed(store, source, "Lc1_b")
     _store_line(store, source, "eggs", "now", _MINUTE, mid="Lc1_b", own=True)
     assert _listed(store, source, "Lc1_b")
+
+
+@pytest.mark.parametrize("mid", ["Lc1_a", "Lc1_b"])
+@pytest.mark.parametrize(("label", "seconds"), [("1h", -20 * _MINUTE), ("1d", -10 * _HOUR), ("2 min", -50.0)])
+def test_a_new_message_first_read_late_brings_the_chat_back(
+    store: Store, source: str, mid: str, label: str, seconds: float
+) -> None:
+    # Archived at 10:20, a message at 10:50, read at 11:55: "1h" is 10:00 to the collector (a2928).
+    _store_line(store, source, "hi", "1d", -2 * _DAY)
+    assert _listed(store, source)
+    _archive(store, source)
+    for _ in range(2):  # the page is often read twice before its list is
+        _store_line(store, source, "are you there?", label, seconds, mid=mid)
+    assert _listed(store, source, mid)
+
+
+@pytest.mark.parametrize(
+    ("line", "own"),
+    [
+        (("an older one", "1h", -2 * _HOUR), False),  # from before the archive, however far the rough time is off
+        (("an older one", "", -_MINUTE), False),  # the message's own time, which is exact
+        (("sure", "1h", -20 * _MINUTE), True),  # his own reply: nothing in it is news to him
+    ],
+)
+def test_archive_holds_when_other_words_are_no_news(
+    store: Store, source: str, line: tuple[str, str, float], own: bool
+) -> None:
+    _store_line(store, source, "hi", "5m", -5 * _MINUTE)
+    assert _listed(store, source)
+    _archive(store, source)
+    _store_line(store, source, *line, own=own, to="Alex" if own else "me")
+    assert not _listed(store, source)
