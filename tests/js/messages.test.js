@@ -35,7 +35,7 @@ const {
   applyResult,
   paneNote,
   provenConv: p,
-  walkHistory, places, mediaLabel,
+  walkHistory, places, mediaLabel, fileBytes,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
 
@@ -1065,6 +1065,10 @@ test("walk: the conversation he is already in is collected where it is, and noth
   await walkHistory(env, [{ cid: "home", latest: "9", unread: false }], marks, {});
   assert.deepEqual(env.log, ["harvest home", "settle"]);
   assert.deepEqual(marks, { home: "9" });
+});
+
+test("fileBytes: a size as the page writes it, in bytes; anything else is unknown (a2982)", () => {
+  assert.deepEqual(["53 B", " 1.2 KB ", "1,5 MB", "1 gb", "", "B", "plan 2 B.txt"].map(fileBytes), [53, 1229, 1572864, 1073741824, 0, 0, 0]);
 });
 
 test("mediaLabel: a bubble with no words says what it holds; a wordless or text-only one holds nothing", () => {

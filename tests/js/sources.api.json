@@ -160,7 +160,7 @@
       "wake_tries": 0
     },
     "requires_picker": true,
-    "search": true,
+    "search": false,
     "spam_requires_e2ee": false,
     "url_example": "https://messages.google.com/web/",
     "url_pattern": "^https://messages\\.google\\.com/web/"

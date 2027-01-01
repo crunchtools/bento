@@ -8,7 +8,7 @@ import binascii
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlsplit
 
-from bento.eml import SAFE_IMAGE_MIME_TYPES, attachment_bytes
+from bento.eml import FILE_SOURCES, SAFE_IMAGE_MIME_TYPES, attachment_bytes
 
 from ._constants import (
     _AVATAR_HOST_SUFFIX,
@@ -86,13 +86,13 @@ class MediaMixin(_Base):
 
     def _attachment(self, query: dict[str, list[str]]) -> Response:
         """Open one file attached to a stored message: ``?id=<message id>&n=<position>``. The bytes come
-        out of the email source, or the Slack, LinkedIn or Messenger files, Bento already holds; nothing is fetched. A
+        out of the email source, or the chat files, Bento already holds; nothing is fetched. A
         PDF or a passive raster image opens in the browser. Every other type is somebody else's file on Bento's own
         origin, so it is only ever offered as a download, never rendered."""
         position = _str_param(query, "n", "")
         message_id = _str_param(query, "id", "")
         index = int(position) if position.isdecimal() else -1
-        if message_id.startswith(("slack:", "linkedin:", "messenger:")):
+        if message_id.partition(":")[0] in FILE_SOURCES:
             file = self._store.stored_file(message_id, index)
         else:
             attached = attachment_bytes(self._store.message_eml(message_id), index)
@@ -125,8 +125,8 @@ class MediaMixin(_Base):
         if not (isinstance(message, str) and isinstance(file_id, str) and isinstance(encoded, str)):
             return _json(400, {"error": "message, id and data are required"}, origin)
         source = parsed.get("source", "slack")
-        if source not in ("slack", "linkedin", "messenger"):
-            return _json(400, {"error": "source must be slack, linkedin or messenger"}, origin)
+        if source not in FILE_SOURCES:
+            return _json(400, {"error": "source must be one of " + ", ".join(FILE_SOURCES)}, origin)
         try:
             contents = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):

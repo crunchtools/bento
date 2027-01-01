@@ -283,10 +283,14 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     assert slack["mirror_setting"] is None
     assert slack["mirror_actions"] == ["archive", "unarchive"]
     # B9 (a2871): every source that can reach a web history search declares it, so the web UI submits a
-    # platform phrase search for the account off the flag, never a source name. All five search today.
+    # platform phrase search for the account off the flag, never a source name. Google Messages' web app has
+    # NO message search (Dolza 2 probe 2027-01-01, a2943): it declares search False and stays stored-search
+    # only, so it alone is False and the other four are True.
     for row in rows:
-        assert row["search"] is True, row["id"]
-    assert all(SOURCES[sid].has_search is True for sid in KNOWN_SOURCES)
+        want = row["id"] != "messages"
+        assert row["search"] is want, row["id"]
+    assert SOURCES["messages"].has_search is False
+    assert all(SOURCES[sid].has_search is True for sid in KNOWN_SOURCES if sid != "messages")
 
 
 def test_placement_opt_in_per_source() -> None:

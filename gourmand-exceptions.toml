@@ -854,6 +854,13 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "bentoIsChatSource"
+justification = "bentoIsChatSource is the one central 'is this a conversation mirror' predicate, exported (module.exports.isChatSource) and used ~20 times across web/static and extension -- its definition is enforced as the single source of truth by source-literals.test.js. The per-file EV010 scan sees only the one new in-app.js caller (bentoNoWebSearchNotices, a2943) and misses the cross-file uses; genuinely multi-use, a false positive (same pattern as scheduleEditorSave)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
 path = "extension/chrome/background.js"
 pattern = "maybeSweepOnAlarm"
 justification = "Named throttled alarm trigger: reads its storage.session gate before firing the label sweep. Keeping the alarm handler a list of named triggers reads clearer than one block with three interleaved throttle checks."
@@ -2154,4 +2161,32 @@ check = "CQ013-hardcoded_years"
 path = "src/bento/store/_search_reads.py"
 pattern = "2027"
 justification = "The minutes on 2027-01-01 when Messenger's search results are known to have been read as the chat list. A one-time repair looks only there, so a fixed past date is the point: it can't go stale."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgFileBytes"
+justification = "Pure helper, exported so the sizes the page writes are tested without a page."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messages_files.py"
+pattern = "_files"
+justification = "Test helper that names what the assertion reads."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messages_files.py"
+pattern = "_post"
+justification = "Test helper wrapping the client call."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messages_files.py"
+pattern = "_read"
+justification = "Test helper that ingests one message naming its files."
 classification = "by_design"

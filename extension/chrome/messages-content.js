@@ -567,6 +567,13 @@ function bentoMsgMediaLabel(tags) {
   return "";
 }
 
+// How many bytes a size as the page writes it ("53 B", "1.2 KB") stands for, or 0 when it isn't one. Pure (a2982).
+function bentoMsgFileBytes(words) {
+  var said = String(words || "").trim().match(/^(\d+(?:[.,]\d+)?)\s*(B|KB|MB|GB)$/i);
+  if (!said) return 0;
+  return Math.round(parseFloat(said[1].replace(",", ".")) * Math.pow(1024, ["B", "KB", "MB", "GB"].indexOf(said[2].toUpperCase())));
+}
+
 // Google Messages gives its times to the minute, so texts of one minute need their order kept some other way: each
 // gets its place in the minute, 1 for the first, which is added to its time as milliseconds (a2819). Called once per
 // drawn bubble, in order, with its minute; returns the place, or 0 when it can't be known, because the minute is the
@@ -1158,6 +1165,13 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     return said ? said[1].trim() : "";
   }
 
+  // The files a bubble names, as [{name, size}].
+  function bubbleFiles(w) {
+    return Array.prototype.map.call(w.querySelectorAll("mws-file-download[data-e2e-file]"), function (file) {
+      return { name: text(q(file, ".filename")).replace(/\s+/g, " "), size: bentoMsgFileBytes(text(q(file, ".file-size"))) };
+    }).filter(function (file) { return file.name; });
+  }
+
   // What the last read of the open conversation found still waiting to be downloaded, and the time it speaks for.
   var undownloadedNow = null;
 
@@ -1223,6 +1237,9 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         if (rawId && undownloaded) waitingIds.push(bentoMsgHash(rawId));
         var place = placeIn(lastWhen); // counted even if it is skipped below, or a photo drawing late would shift the rest
         var body = bubbleWords(w);
+        // A file is named on a line of its own, as LinkedIn's is, which the reader shows as the file itself (a2982).
+        var files = rawId ? bubbleFiles(w) : [];
+        if (files.length) body = [body].concat(files.map(function (file) { return "[File: " + file.name + "]"; })).filter(Boolean).join("\n");
         // A photo, video or file with no words still belongs in the conversation, so it says what it is.
         if (!body && rawId) body = bentoMsgMediaLabel(tagsIn(w));
         if (!body) {
@@ -1264,6 +1281,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
           var replyTo = scrapeReplyTo(w); // a2889: the quoted message this reply answers, "" when not a reply
           if (replyTo) row.reply_to = replyTo;
           row.sms = attr(q(w, "[data-e2e-message-rcs]"), "data-e2e-message-rcs") === "false"; // it can't be quoted
+          if (files.length) row.files = files.map(function (file, n) { return Object.assign({ id: row.source_message_id + "_" + n, mime: "" }, file); });
           row.reactions_read = true; // none drawn means none left, so Bento drops one that was taken back
         }
         // Stash the wrapper's rendered images (the app already decrypted and drew them) against this
@@ -2953,6 +2971,7 @@ if (typeof module !== "undefined" && module.exports) {
     collect: bentoMsgCollect,
     mediaId: bentoMsgMediaId,
     mediaLabel: bentoMsgMediaLabel,
+    fileBytes: bentoMsgFileBytes,
     notReadyResults: bentoMsgNotReadyResults,
     actionKind: bentoMsgActionKind,
     driveDecision: bentoMsgDriveDecision,

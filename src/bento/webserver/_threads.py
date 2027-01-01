@@ -10,7 +10,7 @@ from urllib.parse import quote, unquote
 # The package namespace is the monkeypatch seam for summarize_message (tests patch
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
-from bento.eml import NO_BODY, SAFE_IMAGE_MIME_TYPES, html_to_text, list_attachments
+from bento.eml import FILE_SOURCES, NO_BODY, SAFE_IMAGE_MIME_TYPES, html_to_text, list_attachments
 from bento.newsletter import (
     NewsletterDigester,
     NewsletterMessage,
@@ -54,6 +54,7 @@ from ._helpers import (
     _label_update_fields,
     _recipients_json,
     _reply_recipients,
+    _size_words,
     _str_param,
 )
 
@@ -305,17 +306,21 @@ class ThreadsMixin(_Base):
 
     def _files_json(self, m: StoredMessage) -> list[dict[str, str]]:
         """A message's files by name. ``url`` opens one in Bento, "" when Bento hasn't its contents; a Slack one then
-        still has its ``link`` to open it there."""
-        if m.source in ("slack", "linkedin", "messenger"):
+        still has its ``link`` to open it there, and a Google Messages one its ``size`` in words."""
+        if m.source in FILE_SOURCES:
             held = self._store.files_held([str(f["id"]) for f in m.files])
             named = [(str(f["name"]), f["id"] in held, str(f["link"])) for f in m.files]
         else:
             named = [(f.name, f.kept, "") for f in (list_attachments(m.eml) if m.source == "gmail" else [])]
         opens = f"/api/attachment?id={quote(m.message_id, safe='')}&n="
-        return [
+        files = [
             {"name": name, "url": f"{opens}{n}" if kept else "", "link": link}
             for n, (name, kept, link) in enumerate(named)
         ]
+        if m.source == "messages":
+            for shown, file in zip(files, m.files, strict=True):
+                shown["size"] = _size_words(int(file["size"]))
+        return files
 
     def _attached_json(self, m: StoredMessage) -> dict[str, list[dict[str, str]]]:
         """``photos``, the pictures to draw in a message, each served by Bento itself, and ``files``, whatever else is

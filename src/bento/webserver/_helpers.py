@@ -234,6 +234,17 @@ def _str_param(query: dict[str, list[str]], name: str, default: str) -> str:
     return values[0] if values else default
 
 
+def _size_words(size: int) -> str:
+    """A file's size in words, "1.2 KB"; "" when it isn't known."""
+    if size <= 0:
+        return ""
+    if size < 1024:
+        return f"{size} B"
+    kilobytes = size / 1024
+    amount, unit = (kilobytes, "KB") if round(kilobytes, 1) < 1024 else (kilobytes / 1024, "MB")
+    return f"{amount:.1f}".removesuffix(".0") + f" {unit}"
+
+
 def _reported_turn(item: dict[str, object]) -> int | None:
     """Which hand-out of an action or send a report is for; None from an extension too old to say."""
     turn = item.get("turn")

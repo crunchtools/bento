@@ -703,7 +703,10 @@
   // reports, and shows a muted "couldn't reach" rather than spinning forever past the deadline. Labels are
   // descriptor labels, never a source name (a2871). Null when no platform search is in flight.
   function renderSearchStatusStrip() {
-    if (!searchStripRows.length) return null;
+    // Chat sources with stored history but no web search (Google Messages, a2943): a plain notice, shown
+    // whether or not a platform search is in flight -- so it stands even when no other source can be searched.
+    const notices = bentoNoWebSearchNotices(enabledAccounts, BENTO_SOURCES);
+    if (!searchStripRows.length && !notices.length) return null;
     const strip = el("div", "bento-search-strip");
     strip.setAttribute("role", "status");
     strip.setAttribute("aria-live", "polite");
@@ -730,6 +733,15 @@
       strip.appendChild(r);
     });
     searchStripRows.forEach(function (row) { if (row.unchecked) strip.appendChild(renderUnchecked(row)); });
+    // A source with stored history but no web search: say so plainly, never "Couldn't search" -- its stored
+    // messages already match in Bento's own search, so there is nothing wrong to report (a2943).
+    notices.forEach(function (n) {
+      const r = el("div", "bento-search-strip__row bento-search-strip__row--stored-only");
+      r.appendChild(el("span", "bento-search-strip__dot"));
+      r.appendChild(el("span", "bento-search-strip__label",
+        n.label + " can't be searched on the web; showing stored messages"));
+      strip.appendChild(r);
+    });
     // Clear end state: the platform search settled and added nothing older beyond the stored hits. Only say
     // it when EVERY source actually ran and reported done -- with a source unasked, unreachable or not all checked Bento
     // can't claim there are no older matches, it simply doesn't know (a2923).

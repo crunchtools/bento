@@ -5,17 +5,36 @@
 // orchestration without a browser -- the DOM wiring itself is exercised by the Playwright flow suite.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { searchableAccounts, searchStripRows, runPlatformSearch, _setSources } = require("../../web/static/app.js");
+const { searchableAccounts, noWebSearchNotices, searchStripRows, runPlatformSearch, _setSources } = require("../../web/static/app.js");
 
 // The declarations as GET /api/sources serves them, reduced to the one new field these helpers read
-// (``search`` = this source has a web history search Bento can drive). gmail and slack can; a hypothetical
-// "noindex" source cannot. Loaded by hand under node, as app-shell's fetch does in the browser.
+// (``search`` = this source has a web history search Bento can drive). gmail and slack can; Google Messages
+// is a chat source that CANNOT (its web app has no message search, a2943); a hypothetical "noindex" source
+// can't either. Loaded by hand under node, as app-shell's fetch does in the browser.
 const SOURCES = {
   gmail: { id: "gmail", label: "Gmail", search: true },
   slack: { id: "slack", label: "Slack", search: true },
+  messages: { id: "messages", label: "Google Messages", search: false },
   noindex: { id: "noindex", label: "No Index", search: false },
 };
 _setSources(SOURCES);
+
+test("noWebSearchNotices: a chat source with no web search gets a notice; a searchable or non-chat one does not (a2943)", () => {
+  const accounts = [
+    { address: "messages", kind: "messages", enabled: true },  // chat source, no web search -> notice
+    { address: "me@example.com", kind: "gmail", enabled: true }, // searchable -> no notice
+    { address: "messages2", kind: "messages", enabled: true },  // same kind -> deduped, one notice
+    { address: "ni", kind: "noindex", enabled: true },          // no web search but NOT a chat source -> no notice
+    { address: "off", kind: "messages", enabled: false },       // disabled -> out
+    { address: "", kind: "messages", enabled: true },           // no address -> out
+  ];
+  assert.deepEqual(noWebSearchNotices(accounts, SOURCES), [{ kind: "messages", label: "Google Messages" }]);
+  // Google Messages IS web-searchable is the bug this fixes: it must not be picked as a searchable account.
+  assert.deepEqual(searchableAccounts(accounts, SOURCES).map((a) => a.address), ["me@example.com"]);
+  // Fail closed when the declarations never loaded: no descriptor -> no notice.
+  assert.deepEqual(noWebSearchNotices(accounts, {}), []);
+  assert.deepEqual(noWebSearchNotices(null, SOURCES), []);
+});
 
 test("searchableAccounts: enabled, approved accounts whose source declares search:true", () => {
   const accounts = [

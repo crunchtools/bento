@@ -1412,7 +1412,8 @@ function queueSearch(account, query) {
 // ``asked: false`` with a ``reason``, never as an honest-looking "0 found" (a2923, a2927): "no_tab" (the account
 // has no open tab), "asleep" (it has one, but Chrome put it to sleep), "busy" (the tab stayed on one of Bento's own jobs), "no_answer" (the tab never replied) or
 // "failed" (the page couldn't search: no search box, say). Only a driver that declares `search` reaches the tab
-// lookup, one driver-routed call (searchTabFor); a source with `search` null (none today) never does.
+// lookup, one driver-routed call (searchTabFor); a source with `search` null (Google Messages: its web app
+// has no message search, a2943) never does, so its tab is never driven for a search.
 async function runSearch(account, query) {
   const driverId = bentoDriverIdForAccount(account);
   const driver = driverId ? BENTO_DRIVERS[driverId] : null;

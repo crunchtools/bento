@@ -95,7 +95,8 @@ const BENTO_DRIVERS = {
     accountUrlOf: () => "https://messages.google.com/web/",
     wake: { tries: 0, reloadFrozen: false, reattachOnly: true, keepRunning: false, openTab: false },
     reloadOnUpdate: false,
-    search: { message: "BENTO_SEARCH" },
+    search: null, // Google Messages' web app has no message search (Dolza 2 probe, a2943): never drive the
+                  // page; its stored history matches in Bento's own search, and the UI says so.
   },
   messenger: {
     id: "messenger",

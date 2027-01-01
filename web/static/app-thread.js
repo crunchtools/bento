@@ -839,11 +839,16 @@
           files.appendChild(there);
           return;
         }
+        const size = f.size ? " (" + f.size + ")" : "";
+        if (!f.url && m.source === "messages") { // too big for Bento, or not handed over by the page (yet)
+          files.appendChild(el("span", "bento-msg__file", f.name + size + ": open Google Messages to get it"));
+          return;
+        }
         if (!f.url) { // the message was too big for Bento to hold its files
           files.appendChild(el("span", "bento-msg__file", f.name + " (too big for Bento; open in " + (m.source === "slack" ? "Slack" : "Gmail") + ")"));
           return;
         }
-        const link = el("a", "bento-msg__file", f.name);
+        const link = el("a", "bento-msg__file", f.name + size);
         link.href = f.url;
         link.target = "_blank";
         link.rel = "noopener";

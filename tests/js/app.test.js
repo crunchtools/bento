@@ -995,6 +995,19 @@ test("thread card (LinkedIn): a file is listed once, opening here or in LinkedIn
   assert.deepEqual(photoLines(null), { message: null, missing: 0 });
 });
 
+test("thread card (Google Messages): a file is listed once with its size, in place of its line (a2982)", () => {
+  const show = (body_text, files) => {
+    const nodes = walkNodes(renderMessageCard({ source: "messages", from_name: "Ann", message_id: "messages:M1", body_text, snippet: body_text, files }, true, false));
+    const named = (c) => nodes.filter((n) => String(n.className).split(" ").includes(c));
+    return [named("bento-message__body").length, named("bento-msg__file").map((n) => [n.textContent, n.href])];
+  };
+  const held = { name: "plan.txt", url: "/api/attachment?id=messages%3AM1&n=0", link: "", size: "53 B" };
+  assert.deepEqual(show("[File: plan.txt]", [held]), [0, [["plan.txt (53 B)", held.url]]]);
+  assert.deepEqual(show("Look\n[File: plan.txt]", [{ ...held, url: "" }]), [1, [["plan.txt (53 B): open Google Messages to get it", ""]]]);
+  assert.deepEqual(show("File", []), [1, []]); // stored before files were named
+  assert.equal(photoLines({ source: "messages", body_text: "[Photo]", files: [held] }).missing, 0); // somebody's own words
+});
+
 test("thread card (Gmail): React is greyed with the reason once a reaction has been sent (a2924)", () => {
   const reason = "Gmail can't remove a sent reaction";
   const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", message_id: "gmail:M1", react_refusal: reason }, true, false);
@@ -1623,10 +1636,15 @@ const vm = require("node:vm");
 
 function loadStrip() {
   const STATIC = path.join(__dirname, "..", "..", "web", "static");
-  const src = ["app-state.js", "app-helpers.js", "app-inbox.js"]
+  // app.js first (its module-scope helpers and `BENTO_SOURCES` back the strip's no-web-search notice, a2943),
+  // then the state/helpers/inbox parts -- exactly the browser's classic-script load order.
+  const src = ["app.js", "app-state.js", "app-helpers.js", "app-inbox.js"]
     .map(function (f) { return fs.readFileSync(path.join(STATIC, f), "utf8"); })
     .join("\n")
-    + "\nglobalThis.__renderStrip = function (rows, meta) { searchStripRows = rows; searchStripMeta = meta; return renderSearchStatusStrip(); };";
+    + "\nglobalThis.__renderStrip = function (rows, meta, accounts, sources) {"
+    + " searchStripRows = rows; searchStripMeta = meta;"
+    + " if (accounts) enabledAccounts = accounts; if (sources) BENTO_SOURCES = sources;"
+    + " return renderSearchStatusStrip(); };";
   const nothing = () => undefined;
   const mk = function (tag) {
     return {
@@ -1707,6 +1725,17 @@ test("renderSearchStatusStrip: a sleeping tab is to be clicked, never opened aga
     [{ kind: "messages", label: "Google Messages", state: "unasked", found: 0, reason: "asleep" }], { done: true, atDeadline: false }));
   assert.equal(said, "Couldn't search Google Messages: its tab is asleep in Chrome. Click that tab once and search again.");
   assert.doesNotMatch(said, /open/i);
+});
+
+test("renderSearchStatusStrip: Google Messages shows the no-web-search notice, never 'Couldn't search' (a2943)", () => {
+  // Its web app has no message search (Dolza 2 probe), so Bento never drives the page: the strip says so
+  // plainly and leans on stored search, with no platform-search row and no failure wording.
+  const accounts = [{ address: "messages", kind: "messages", enabled: true }];
+  const sources = { messages: { id: "messages", label: "Google Messages", search: false } };
+  const strip = loadStrip()([], { done: false, atDeadline: false }, accounts, sources);
+  const texts = stripTexts(strip);
+  assert.deepEqual(texts, ["Google Messages can't be searched on the web; showing stored messages"]);
+  texts.forEach((t) => assert.doesNotMatch(t, /Couldn't search/i));
 });
 
 test("no text in Bento, its server or its extension says to reload a tab or page (a2943)", () => {

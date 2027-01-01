@@ -111,7 +111,7 @@ class MediaMixin(_Base):
         held = self._conn.execute("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM media").fetchone()[0]
         return int(held) >= self._MEDIA_TOTAL_MAX_BYTES
 
-    # --- Files on Slack, LinkedIn and Messenger messages ---------------------------------
+    # --- Files on chat messages ----------------------------------------------------------
     #
     # A read names a message's files; the extension then fetches the contents of those Bento asks for, with Scott's own
     # session, and posts them here. Kept in the media table under file_media_id.
@@ -162,7 +162,7 @@ class MediaMixin(_Base):
         return True
 
     def stored_file(self, message_id: str, index: int) -> tuple[str, str, bytes] | None:
-        """The ``index``-th file on a Slack, LinkedIn or Messenger message as ``(name, content type, contents)``, or
+        """The ``index``-th file on a chat message as ``(name, content type, contents)``, or
         None when there is no such file or Bento hasn't its contents."""
         with self._lock:
             row = self._conn.execute("SELECT files FROM messages WHERE message_id = ?", (message_id,)).fetchone()

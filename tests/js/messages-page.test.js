@@ -37,6 +37,22 @@ function quoteOf(who, ...words) {
   return { ...node({}), textContent: kids.map((kid) => kid.textContent).join(""), childNodes: kids };
 }
 
+// A file's part as the live page drew it on 2027-01-01 (a2982), with a made-up name, size and date. Cut off inside the
+// button, whose label and class were read separately.
+const FILE_PART = `<mws-file-message-part class="msg-focus-element ng-star-inserted" data-e2e-message-focus-element="" tabindex="-1"
+ aria-label="You sent a file: plan, v2.txt. Sent on December 29, 2026 at 2:36 PM. Delivered."><div class="file-attachment-msg-container outgoing">
+<div class="part-content-container"><mws-message-part-content data-e2e-message-content="" class="file-attachment-msg enable-border outgoing rcs-outgoing bundle-middle">
+<mws-file-download data-e2e-file=""><mws-icon class="file-icon" aria-hidden="true"><svg></svg></mws-icon><div class="file-info">
+<div class="filename">plan, v2.txt</div><div class="file-size">53 B</div></div>
+<button mat-icon-button="" class="mdc-icon-button download-button" aria-label="Download file attachment">`;
+function fileBubble(id) {
+  const words = (name) => node({}, null, FILE_PART.match(new RegExp('class="' + name + '">([^<]*)<'))[1]);
+  const labels = [...FILE_PART.matchAll(/aria-label="([^"]*)"/g)].map((m) => node({ "aria-label": m[1] }));
+  return node({ "msg-id": id, "is-outgoing": "true" }, { "*": [...FILE_PART.matchAll(/<([a-z-]+)/g)].map((m) => ({ tagName: m[1].toUpperCase() })),
+    "[aria-label]": labels, button: [{ click: () => assert.fail("the script pressed Download") }],
+    "mws-file-download[data-e2e-file]": [node({ "data-e2e-file": "" }, { ".filename": [words("filename")], ".file-size": [words("file-size")] })] });
+}
+
 const PLACEHOLDER = "11111111-2222-4333-8444-555555555555"; // the page's own id for a text just sent
 
 class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
@@ -125,6 +141,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   const sent = []; // {cid, id, words} for each text the page sent
   const bubbles = () => (convs.find((c) => c.cid === page.drawn) || { ids: [] }).ids.map((id) => {
     if (id.startsWith("photo")) return Object.assign(node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-IMAGE-MESSAGE-PART" }] }));
+    if (id.startsWith("file")) return fileBubble(id);
     const drawBadge = (leaving, aria) => Object.assign(node(aria ? { "aria-label": aria } : {}, { "[data-e2e-reaction-emoji]": [node({}, null, "👍")] }, "👍 2"),
       { closest: (sel) => (sel === ".leaving" && leaving ? {} : null) });
     // A picture message nobody has downloaded: a button, no words, and a label that gives its time.
@@ -1150,6 +1167,17 @@ test("a photo with no words is stored as Photo at the time of the text above it,
   await covered.run(1000);
   const after = covered.batches.find((m) => m.source_message_id[0] === "M");
   assert.deepEqual([[...after.reactions], after.reactions_read], [[], true]);
+});
+
+test("a file is stored under its name with its size, and its Download button is left alone (a2982)", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["m1", "file1"] }]);
+  page.sync();
+  await page.run(1000);
+  const [text, file] = JSON.parse(JSON.stringify(page.batches.filter((m) => m.source_message_id[0] === "M")));
+  assert.equal(text.files, undefined);
+  assert.equal(file.body_text, "[File: plan, v2.txt]");
+  assert.deepEqual(file.files, [{ id: file.source_message_id + "_0", name: "plan, v2.txt", mime: "", size: 53 }]);
+  assert.equal(Math.floor(file.ts) - Math.floor(text.ts), 120); // its own time, not that of the text above it
 });
 
 test("a2878: a reaction whose badge names who reacted carries those reactor names, read-only", async () => {

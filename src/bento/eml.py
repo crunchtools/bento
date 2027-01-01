@@ -41,6 +41,9 @@ DEFAULT_SOURCE = _DEFAULT_SOURCE
 #: endpoint serves it, so it is deliberately excluded here, at ingest and at serve.
 SAFE_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
+#: The sources whose messages name their files, each handed over by the extension (a Gmail message holds its own).
+FILE_SOURCES = ("slack", "linkedin", "messenger", "messages")
+
 #: The attachments a Messenger bubble can name that are not plain pictures.
 MEDIA_KINDS = ("video", "audio", "file", "link", "call")
 MEDIA_MAX_PER_MESSAGE = 10
@@ -120,7 +123,7 @@ class IngestMessage:
     #: What a Messenger bubble carries besides text: ``({"kind", "url", "title"}, ...)`` with kind one of
     #: ``MEDIA_KINDS``; only a shared link has a url. ``()`` when none.
     media: tuple[dict[str, str], ...] = ()
-    #: The files Slack, LinkedIn or Messenger says are on a message: ``({"id", "name", "mime", "size", "link"}, ...)``,
+    #: The files a source in FILE_SOURCES says are on a message: ``({"id", "name", "mime", "size", "link"}, ...)``,
     #: ``link`` being where Slack shows the file ("" elsewhere). Their contents come later, by id (see store.media).
     #: ``()`` when none.
     files: tuple[dict[str, str | int], ...] = ()
@@ -198,7 +201,7 @@ class IngestMessage:
             e2ee=bool(raw.get("e2ee")),
             reply_to=text("reply_to"),
             media=media_from_json(raw.get("media")),
-            files=files_from_json(raw.get("files")) if source in ("slack", "linkedin", "messenger") else (),
+            files=files_from_json(raw.get("files")) if source in FILE_SOURCES else (),
             supersedes=text("supersedes"),
             sms=bool(raw.get("sms")),
             reactions_read=bool(raw.get("reactions_read")),
@@ -251,7 +254,7 @@ _FILE_ID_RE = re.compile(r"F[A-Z0-9]{2,30}|M[A-Za-z0-9_=-]{2,300}")
 
 
 def files_from_json(value: object) -> tuple[dict[str, str | int], ...]:
-    """A Slack, LinkedIn or Messenger message's ``files`` from an ingest batch or the stored column, coerced to clean
+    """A chat message's ``files`` from an ingest batch or the stored column, coerced to clean
     ``{id, name, mime, size, link}`` entries. Drops one without a file id (Slack's own, or elsewhere the message's id
     and the file's place on it), blanks a link that isn't Slack's own, and never raises."""
     out: list[dict[str, str | int]] = []

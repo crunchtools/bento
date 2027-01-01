@@ -3210,11 +3210,32 @@ test("a search of a service whose one tab is asleep says so, and never that it i
     assert.deepEqual([reports.length, reports[0].asked, reports[0].found], [1, false, 0]);
     return reports[0].reason;
   };
-  const url = "https://messages.google.com/web/conversations/a";
-  assert.equal(await reasonFor("messages", [{ id: 1, url, discarded: true }]), "asleep");
-  assert.equal(await reasonFor("messages", [{ id: 1, url, status: "unloaded" }]), "asleep"); // restored after a restart
-  assert.equal(await reasonFor("messages", []), "no_tab");
-  assert.equal(await reasonFor("messages", [], true), "failed"); // Chrome didn't say: no claim that there is none
+  // Messenger stands in for any searchable fixed-account service with one paired tab (Google Messages itself
+  // is no longer searched on the web, a2943): its sleeping tab must read "asleep" (click it), never "no_tab".
+  const url = "https://www.messenger.com/t/1";
+  assert.equal(await reasonFor("messenger", [{ id: 1, url, discarded: true }]), "asleep");
+  assert.equal(await reasonFor("messenger", [{ id: 1, url, status: "unloaded" }]), "asleep"); // restored after a restart
+  assert.equal(await reasonFor("messenger", []), "no_tab");
+  assert.equal(await reasonFor("messenger", [], true), "failed"); // Chrome didn't say: no claim that there is none
   // With several accounts the sleeping tab may be another's, so it proves nothing about this one.
   assert.equal(await reasonFor("scott@example.com", [{ id: 1, url: "https://mail.google.com/mail/u/0/", discarded: true }]), "no_tab");
+});
+
+test("Google Messages is not searched on the web: a parked search never asks its tab (a2943)", async () => {
+  // Its web app has no message search (Dolza 2 probe), so even if a search were parked for it the worker
+  // must never drive the page -- no message, no open, no reload -- and simply reports it un-run.
+  const worker = loadWorker([], {});
+  const reports = [];
+  worker.chrome.tabs.sendMessage = () => assert.fail("Google Messages has no web search: its tab must not be messaged");
+  worker.chrome.tabs.create = () => assert.fail("no tab may be opened");
+  worker.chrome.tabs.reload = () => assert.fail("no tab may be reloaded");
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: ["messages"] }) };
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "dinner plans" }] }) };
+    if (path.startsWith("/api/search/report")) reports.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  await drainedReports(reports, 1);
+  assert.deepEqual([reports.length, reports[0].asked, reports[0].found], [1, false, 0]);
 });

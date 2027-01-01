@@ -134,7 +134,7 @@ class StoredMessage:
     media: tuple[dict[str, str], ...] = ()
     #: Whether this went as plain SMS/MMS, so the reader greys the reply that quotes it.
     sms: bool = False
-    #: The files on a Slack message, as ``({"id","name","mime","size","link"}, ...)``.
+    #: The files on a chat message, as ``({"id","name","mime","size","link"}, ...)``.
     files: tuple[dict[str, str | int], ...] = ()
 
 

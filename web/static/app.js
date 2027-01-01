@@ -65,6 +65,28 @@ function bentoSearchableAccounts(accounts, sources) {
   });
 }
 
+// The chat sources that hold stored history but have NO web search for Bento to drive (Google Messages:
+// its web app has no message search, Dolza 2 probe, a2943). For each such source with an enabled
+// account, the search strip shows a plain, reassuring notice -- "<label> can't be searched on the web;
+// showing stored messages" -- rather than asking the page and failing with "Couldn't search". Descriptor-
+// driven: a chat source whose declaration says search is false, never a source name; one deduped entry per
+// kind, in first-seen order. Fails closed when the declarations never loaded (no descriptor -> no notice).
+function bentoNoWebSearchNotices(accounts, sources) {
+  const map = sources || {};
+  const seen = {};
+  const out = [];
+  (accounts || []).forEach(function (a) {
+    if (!a || !a.enabled || !a.address || !a.kind) return;
+    if (seen[a.kind]) return;
+    const descriptor = map[a.kind];
+    if (!descriptor || descriptor.search) return;   // no descriptor, or it has a web search -> no notice
+    if (!bentoIsChatSource(a.kind)) return;          // only a stored-history chat source gets the notice
+    seen[a.kind] = true;
+    out.push({ kind: a.kind, label: descriptor.label || a.kind });
+  });
+  return out;
+}
+
 // The per-source "searching…" strip model from a /api/search/status payload: one row per SOURCE, its accounts folded
 // together, in the order ``submitted`` first names each kind -- so one that never reports still has a row to settle.
 // "running" while any account is queued, running or not in the payload; "done" once all are; "unasked" once one
@@ -424,13 +446,18 @@ function bentoMediaTiles(m, threadUrl) {
 
 // A LinkedIn message without the "[Photo]" lines that stand for its pictures, which are drawn instead, nor the
 // "[File: plan.pdf]" ones for the files listed under it, as {message, missing}: ``missing`` is how many of the pictures
-// Bento has no copy of. Any other message comes back as it is. Pure (a2913, a2924).
+// Bento has no copy of. A Google Messages file has such a line too. Any other message comes back as it is. Pure (a2913,
+// a2924, a2982).
 function bentoPhotoLines(m) {
   const lines = String((m && m.body_text) || "").split("\n");
   const listed = m && m.files && m.files.length;
   const unfiled = lines.filter(function (line) { return !listed || !/^\[File(: .*)?\]$/.test(line.trim()); });
   const words = unfiled.filter(function (line) { return line.trim() !== "[Photo]"; });
   const named = unfiled.length - words.length;
+  if (m && m.source === "messages" && unfiled.length < lines.length) {
+    const said = unfiled.join("\n").trim();
+    return { message: Object.assign({}, m, { body_text: said, snippet: said }), missing: 0 };
+  }
   if (!m || m.source !== "linkedin" || words.length === lines.length) return { message: m, missing: 0 };
   const text = words.join("\n").trim();
   return { message: Object.assign({}, m, { body_text: text, snippet: text }), missing: Math.max(0, named - (m.photos || []).length) };
@@ -853,6 +880,7 @@ if (typeof module !== "undefined" && module.exports) {
     reactionReactors: bentoReactionReactors,
     isSingleEmoji: bentoIsSingleEmoji,
     searchableAccounts: bentoSearchableAccounts,
+    noWebSearchNotices: bentoNoWebSearchNotices,
     searchStripRows: bentoSearchStripRows,
     runPlatformSearch: bentoRunPlatformSearch,
     // Tests load the declarations by hand (there is no app-shell fetch under node).

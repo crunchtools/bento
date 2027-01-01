@@ -995,7 +995,9 @@ body { margin: 0; }
   background: var(--pf-t--global--color--status--success--default, #3d7317);
 }
 .bento-search-strip__row--unreachable,
-.bento-search-strip__row--unasked { font-style: italic; }
+.bento-search-strip__row--unasked,
+.bento-search-strip__row--stored-only { font-style: italic; }
+.bento-search-strip__row--stored-only { color: var(--pf-t--global--text--color--subtle, #6a6e73); }
 .bento-search-strip__unchecked,
 .bento-search-strip__end {
   flex-basis: 100%;

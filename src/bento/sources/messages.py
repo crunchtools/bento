@@ -38,7 +38,7 @@ MESSAGES = SourceDescriptor(
         "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
         "reply": "native",  # Bento presses Send itself, with a trusted debugger click (a2877)
         "react": "native",
-        "open_attachments": "native",  # photos
+        "open_attachments": "native",  # photos; a file is named with its size, and opened in Google Messages (a2982)
         "spam": "n/a",
         "delete": "bento",  # mirrors as an archive in Messages when the mirror is on
         "mute": "n/a",
@@ -61,7 +61,8 @@ MESSAGES = SourceDescriptor(
         open_backoff_s=0,
     ),
     health_cadence_s=10 * 60,  # a one-minute look alarm keeps it fresh; quiet sooner
-    has_search=True,  # Google Messages' own search UI serves the platform phrase search
+    has_search=False,  # Google Messages' web app has NO message search (Dolza 2 probe, a2943): don't submit
+    # a platform search for it. Its stored history still matches in Bento's own search.
     mirror_setting="messages_mirror",
     mirror_actions=("archive", "unarchive", "read", "unread", "trash"),
     archive_is_local=True,
