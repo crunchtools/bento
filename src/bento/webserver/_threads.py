@@ -1105,17 +1105,21 @@ class ThreadsMixin(_Base):
         return _json(200, {"label_ids": ids}, origin)
 
     def _thread_labels(self, path: str, origin: str | None, body: bytes) -> Response:
-        """POST /api/threads/<id>/labels {add, remove}: apply a label change to the WHOLE thread in one
+        """POST /api/threads/<id>/labels {add, remove, restore?}: apply a label change to the WHOLE thread in one
         request. The picker sends this once per thread instead of one POST per message, so a long chat
         tags as fast as a short one. Returns ``message_labels`` ({message_id: [ids]}) for the detail
         chips and ``label_ids`` (the thread's label union) for the list row, so the client reflects the
-        change from the row's own labels without re-fetching the thread's message bodies."""
+        change from the row's own labels without re-fetching the thread's message bodies. ``restore`` marks an
+        Undo: a customer label put back leaves the triage labels alone."""
         thread_id = unquote(path[len("/api/threads/") : -len("/labels")])
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
         per_message = self._store.set_thread_labels(
-            thread_id, _int_list(parsed.get("add")), _int_list(parsed.get("remove"))
+            thread_id,
+            _int_list(parsed.get("add")),
+            _int_list(parsed.get("remove")),
+            restore=parsed.get("restore") is True,
         )
         if per_message is None:
             return _json(404, {"error": "no such thread"}, origin)

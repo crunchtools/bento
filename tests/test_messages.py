@@ -1010,6 +1010,41 @@ def test_which_group_previews_repeat_the_newest_text(
     assert len(_group(store, words, f"Pat: {words}", sender=sender, reacted=reacted).messages) == cards + 1
 
 
+_REACTED = "\u200b❤️\u200b to “ {} ”"  # as Google Messages lists a reaction
+
+
+@pytest.mark.parametrize(
+    ("words", "preview", "reacted", "cards"),
+    [
+        ("see you at seven", _REACTED.format("see you at seven"), "❤", 1),  # his own, the live rows
+        ("see you at seven", "Lee: " + _REACTED.format("see you at seven"), "❤️", 1),  # someone else's
+        (_LONG, _REACTED.format(_LONG)[:90], "❤", 1),  # cut short
+        ("see you at seven", _REACTED.format("see you at seven"), "👍", 2),  # the bubble doesn't show this one yet
+        ("see you at seven", _REACTED.format("see you at seven"), "", 2),
+        ("see you at seven", _REACTED.format("see you"), "❤", 2),  # a reaction to another text
+        ("see you at seven", "❤️ to “see you at seven”", "❤", 2),  # typed by a person
+    ],
+)
+def test_a_reactions_list_line_is_no_extra_message_once_its_bubble_shows_it(
+    store: Store, words: str, preview: str, reacted: str, cards: int
+) -> None:
+    group = {"chip": "Group DM", "from_address": ""}
+    said = replace(
+        _text(f"M{_CID}_a", from_name="Pat Roe", ts=_PAST_TS, **group),
+        snippet=words,
+        body_text=words,
+        reactions=json.dumps([{"emoji": reacted, "count": 1}]) if reacted else "",
+    )
+    newer = _text(f"M{_CID}_b", from_name="Lee Roe", subject="ok", ts=_PAST_TS + 60, **group)
+    listed = _text(
+        f"L{_CID}_x", from_name="me", from_address="self", to="Book club", chip="Group DM", ts=_PAST_TS + 9000
+    )
+    store.upsert_messages(MESSAGES_ACCOUNT, [said, newer, replace(listed, snippet=preview, body_text=preview)])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert (len(detail.messages), detail.message_count) == (cards + 1, cards + 1)
+
+
 def test_a_group_title_lists_each_person_once_while_a_new_text_shows_from_the_preview(store: Store) -> None:
     detail = _group(store, "see you there", "Lee: running late")
     assert len(detail.messages) == 3

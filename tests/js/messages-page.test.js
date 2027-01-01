@@ -17,8 +17,17 @@ const read = (name) => fs.readFileSync(path.join(__dirname, "../../extension/chr
 // An element whose descendants are listed by the exact selector the script uses.
 function node(attrs, kids, words) {
   const found = (sel) => (kids && kids[sel]) || [];
-  return { textContent: words || "", src: attrs.src || "", className: "", getAttribute: (n) => attrs[n] ?? null,
+  return { textContent: words || "", get childNodes() { return [{ nodeType: 3, nodeValue: this.textContent }]; }, src: attrs.src || "", className: "", getAttribute: (n) => attrs[n] ?? null,
     querySelector: (sel) => found(sel)[0] || null, querySelectorAll: found };
+}
+
+// An element drawn from HTML-like parts, as the live page breaks a line: a string is text, "br" a <br>, a list a <div>.
+function drawnLines(...parts) {
+  const draw = (part) => part === "br" ? { nodeType: 1, tagName: "BR", childNodes: [], textContent: "" }
+    : Array.isArray(part) ? { nodeType: 1, tagName: "DIV", childNodes: part.map(draw), textContent: part.map((x) => draw(x).textContent).join("") }
+    : { nodeType: 3, nodeValue: part, textContent: part };
+  const el = draw(parts);
+  return { ...node({}), ...el, childNodes: el.childNodes };
 }
 
 const PLACEHOLDER = "11111111-2222-4333-8444-555555555555"; // the page's own id for a text just sent
@@ -122,8 +131,10 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     // Its buttons are drawn a moment after it gets focus, and never for a made-up hover.
     const drawn = (button) => (page.focused === id && !page.bare ? [button] : []);
     const part = { dispatchEvent: (e) => { if (e.type === "focusin") later(20, () => { page.focused = id; }); } };
+    const lines = (page.lines || {})[id]; // the text's own element, when its line breaks matter
     return node({ "msg-id": id, "is-outgoing": "false" },
-      { "mws-message-part-content, mws-image-message-part": [part],
+      { ".text-msg-content": lines ? [drawnLines(...lines)] : [],
+        "mws-message-part-content, mws-image-message-part": [part],
         get "[data-e2e-message-reactions-menu]"() { return drawn({ click: () => page.openPicker(id) }); },
         get "[data-e2e-reply-to-message-button]"() { return drawn({ click: () => { if (!page.noQuotes) page.quoting = id; } }); },
         "[data-e2e-message-rcs]": [node({ "data-e2e-message-rcs": String(!id.startsWith("sms")) })],
@@ -218,7 +229,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     return node({ "msg-id": r.id, "is-outgoing": String(!!r.outgoing) }, {
       "a[href]": [link],
       "[data-e2e-conversation-name]": [node({}, null, r.name)],
-      "mws-search-message-snippet,.text-msg-content": [node({}, null, r.body)],
+      "mws-search-message-snippet,.text-msg-content": [r.lines ? drawnLines(...r.lines) : node({}, null, r.body)],
       "mws-text-message-part": [node({ "aria-label": label }, null, r.body)],
       "mws-absolute-timestamp": [node({}, null, when)],
       "mws-group-avatar": r.group ? [node({})] : [],
@@ -1090,6 +1101,30 @@ test("with more bubbles drawn than one batch holds, the newest are the ones kept
   await page.run(1000);
   assert.ok(page.filed().includes("a:hi m299"));
   assert.ok(!page.filed().includes("a:hi m0"));
+});
+
+test("a text keeps the line breaks the page draws, however it draws them (a2905)", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["m1", "m2", "m3", "m4"] }]);
+  page.lines = {
+    m1: ["Dinner at seven.", "br", "Bring a chair", "br", "br", "See you"],
+    m2: [["first"], ["second"]],
+    m3: ["2:34 PM", "br", "is when it leaves"], // begins with a time, but is no time label
+    m4: ["2:34 PM", "br", "2:34 PM"], // a doubled time label is one still
+  };
+  page.batches.length = 0; // what it read while opening, before these were drawn
+  page.sync();
+  await page.run(1000);
+  const texts = page.batches.filter((m) => m.source_message_id[0] === "M");
+  assert.deepEqual(texts.map((m) => m.body_text),
+    ["Dinner at seven.\nBring a chair\n\nSee you", "first\nsecond", "2:34 PM\nis when it leaves"]);
+  assert.deepEqual([texts[0].subject, texts[0].snippet], ["Dinner at seven.", "Dinner at seven. Bring a chair See you"]);
+});
+
+test("a text found by a phrase search keeps its line breaks, so it can't flatten the stored one (a2905)", async () => {
+  const page = await openPage(CONVS());
+  page.search.results = [{ cid: "a", name: "Alex", body: "the old thingwe discussed", lines: ["the old thing", "br", "we discussed"], id: "hist1" }];
+  const r = await page.searchFor("old thing");
+  assert.deepEqual([...r.rows].map((row) => row.body_text), ["the old thing\nwe discussed"]);
 });
 
 test("a photo with no words is stored as Photo at the time of the text above it, and reactions come along", async () => {

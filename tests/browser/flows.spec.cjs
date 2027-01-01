@@ -1987,3 +1987,42 @@ test("flow 33: search names the sources it could not search, and why", async ({ 
   await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0, { timeout: 30_000 });
   await expect(page.locator(".bento-search-strip__end")).toHaveCount(0); // no "No older matches."
 });
+
+// The bulk Labels button used to post to a conversation called "undefined", and Undo left a customer label off (a2905).
+test("flow 34: the list's Labels labels every ticked conversation, and Undo puts a removed customer label back", async ({ page }) => {
+  await openList(page);
+  const api = async (url, data) => (await (data ? page.request.post(url, { data }) : page.request.get(url))).json();
+  const all = (await api("/api/labels")).labels;
+  const acme = all.find((l) => l.path === "organizations/Customers/Acme");
+  const action = all.find((l) => l.path === "@Action");
+  const posted = [];
+  page.on("response", (r) => {
+    const m = /^\/api\/threads\/(.+)\/labels$/.exec(new URL(r.url()).pathname);
+    if (m && r.request().method() === "POST") posted.push([decodeURIComponent(m[1]), r.status()]);
+  });
+  // Tick the first two rows, open Labels, flip Acme and apply; gives the conversations it was sent for.
+  const flipAcme = async () => {
+    posted.length = 0;
+    for (const i of [0, 1]) await page.locator(".bento-thread__cb").nth(i).check();
+    await page.click('.bento-listbar__selactions button[aria-label="Labels"]');
+    await page.locator("#pick-" + acme.id).click();
+    await page.locator("#label-picker-view").getByRole("button", { name: "Apply" }).click();
+    await expect.poll(() => posted.length).toBe(2);
+    expect(posted.map(([, status]) => status)).toEqual([200, 200]);
+    return posted.map(([id]) => id).sort();
+  };
+  const carrying = async (ids, label) => (await Promise.all(ids.map((id) => api("/api/threads/" + encodeURIComponent(id)))))
+    .filter((t) => t.labels.some((l) => l.id === label.id)).length;
+
+  const ids = await flipAcme();
+  expect(new Set(ids).size).toBe(2);
+  expect(await carrying(ids, acme)).toBe(2);
+  for (const id of ids) await api("/api/threads/" + encodeURIComponent(id) + "/labels", { add: [action.id], remove: [] });
+  await openList(page);
+  expect(await flipAcme()).toEqual(ids);
+  expect(await carrying(ids, acme)).toBe(0);
+  await page.locator("#bento-toast button", { hasText: "Undo" }).click();
+  await expect.poll(() => carrying(ids, acme)).toBe(2);
+  expect(await carrying(ids, action)).toBe(2);
+  for (const id of ids) await api("/api/threads/" + encodeURIComponent(id) + "/labels", { add: [], remove: [acme.id, action.id] });
+});

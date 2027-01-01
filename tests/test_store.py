@@ -3083,6 +3083,22 @@ def test_set_thread_labels_strips_triage_across_the_whole_thread(store: Store) -
     assert json.loads(delabels[0]["undo"]) == {"removed_action_labels": {"@Action": ["gmail:m1", "gmail:m3"]}}
 
 
+def test_undo_of_a_removed_customer_label_restores_it_and_keeps_the_triage_labels(store: Store) -> None:
+    # Putting Acme back is no new filing, so @Action beside it stays, in Bento and in Gmail (a2905).
+    _relabel_setup(store)
+    path = "organizations/Customers/Acme"
+    acme = store.find_or_create_source_label(SourceLabel("gmail", path, "Acme", path), _RH).id
+    action = store.find_or_create_source_label(SourceLabel("gmail", "@Action", "@Action", "@Action"), _RH).id
+    thread_id = f"gmail:{_THREAD_HEX}"
+    store.set_thread_labels(thread_id, [acme], [])
+    store.set_thread_labels(thread_id, [action], [])
+    store.set_thread_labels(thread_id, [], [acme])
+    store.set_thread_labels(thread_id, [acme, action], [], restore=True)
+    for message_id in ("gmail:m1", "gmail:m3"):
+        assert {path, "@Action"} <= set(_paths_on(store, message_id))
+    assert store._conn.execute("SELECT COUNT(*) FROM actions WHERE action = 'delabel'").fetchone()[0] == 0
+
+
 def test_relabel_queued_on_remove(store: Store) -> None:
     ids = _relabel_setup(store)
     store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])

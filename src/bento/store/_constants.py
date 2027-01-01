@@ -247,11 +247,28 @@ _CHAT_SELF_ROW = (
     "AND from_address = 'self' AND LOWER(TRIM(to_line)) = 'me')"
 )
 
+# Google Messages' list line for a reaction ("\u200b❤️\u200b to “see you”", behind "Alex: " in a group) is no message: it
+# is hidden once a bubble with those words, old or new, carries that emoji (a2905). Compared without spaces, U+200B and
+# U+FE0F, which the two don't draw alike.
+_PLAIN_TEXT = "REPLACE(REPLACE(REPLACE({0}, ' ', ''), char(8203), ''), char(65039), '')"
+_LINE = _PLAIN_TEXT.format("messages.snippet")
+_REACTED_TO = f"rtrim(substr({_LINE}, instr({_LINE}, 'to' || char(8220)) + 3), char(8221))"
+_REACTED_BY_WITH = f"substr({_LINE}, 1, instr({_LINE}, 'to' || char(8220)) - 1)"
+_REACTION_LINE_SHOWN_ON_BUBBLE = (
+    "(mb.message_id LIKE 'messages:M%' AND mb.reactions NOT IN ('', '[]')"
+    f" AND instr(messages.snippet, char(8203)) > 0 AND instr({_LINE}, 'to' || char(8220)) > 1"
+    f" AND {_REACTED_TO} <> '' AND {_REACTED_TO} = substr(rtrim({_PLAIN_TEXT.format('mb.snippet')}, char(8221)), 1,"
+    f" MAX(40, length({_REACTED_TO})))"
+    f" AND instr({_PLAIN_TEXT.format('mb.reactions')},"
+    f" '\"' || substr({_REACTED_BY_WITH}, instr({_REACTED_BY_WITH}, ':') + 1) || '\"') > 0)"
+)
+
 # A chat's list-preview row ('<source>:L…') copies its latest line, so it is hidden (never deleted: it holds the chat's
 # inbox place) once the thread holds that line as a real message ('<source>:M…'). Inert for other rows.
 # Messages (a2819): only the NEWEST message counts, or a new text not yet collected would be lost. A repeat within an
 # hour is the same line; so is any repeat after a reaction, which moves the list's time only, or of 40 characters
 # (a2901). A group's preview starts with the sender ("Alex: hi"), may be cut short, and spaces line breaks differently.
+# A reaction's line: see _REACTION_LINE_SHOWN_ON_BUBBLE (a2905).
 # LinkedIn (a2820): hidden by a message at or after its time, or the same snippet within an hour of it.
 # Gmail (a2821): a row known only by its id is hidden beside real messages until its source fills it in.
 _CHAT_PREVIEW_HIDDEN = (
@@ -268,6 +285,7 @@ _CHAT_PREVIEW_HIDDEN = (
     " OR mb.reactions NOT IN ('', '[]') OR length(REPLACE(mb.snippet, ' ', '')) >= 40)"
     " AND NOT EXISTS (SELECT 1 FROM messages nb WHERE nb.thread_id = mb.thread_id"
     " AND nb.message_id LIKE 'messages:M%' AND nb.ts_utc > mb.ts_utc))"
+    " OR {reaction_line}"
     " OR mb.message_id LIKE 'messenger:M%'"
     " OR (mb.message_id LIKE 'linkedin:M%'"
     " AND (COALESCE(julianday(mb.ts_utc) >= julianday(messages.ts_utc), 0)"
@@ -275,7 +293,7 @@ _CHAT_PREVIEW_HIDDEN = (
     " AND COALESCE(ABS(julianday(mb.ts_utc) - julianday(messages.ts_utc)) <= 1.0 / 24, 0)))))))"
     " AND NOT (source = 'gmail' AND ts_utc = '' AND from_address = '' AND subject = '' AND body_text = ''"
     " AND EXISTS (SELECT 1 FROM messages fb WHERE fb.thread_id = messages.thread_id AND fb.ts_utc <> '')) "
-)
+).replace("{reaction_line}", _REACTION_LINE_SHOWN_ON_BUBBLE)
 
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the

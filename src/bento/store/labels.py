@@ -284,14 +284,15 @@ class LabelsMixin(_Base):
         return True
 
     def _apply_message_labels_locked(
-        self, msg: sqlite3.Row, message_id: str, add_ids: list[int], remove_ids: list[int]
+        self, msg: sqlite3.Row, message_id: str, add_ids: list[int], remove_ids: list[int], *, restore: bool = False
     ) -> tuple[int | None, int | None]:
         """Apply one message's add/remove (the core of set_message_labels), inside the caller's
         transaction and after it has taken the history mark. Runs Scott's customer-label @-strip and
         queues the Gmail relabel/delabel mirrors -- both merge per thread, so a per-message loop over
         a whole thread folds into ONE relabel and ONE delabel action. Returns the ids of those
-        actions (None when nothing was queued), so the caller settles the history cause once. The
-        caller owns locking and the per-message label read-back."""
+        actions (None when nothing was queued), so the caller settles the history cause once. ``restore``
+        is an Undo putting labels back as they were, so nothing is stripped. The caller owns locking and the
+        per-message label read-back."""
         self._conn.because("label edit")
         removed_ids = [
             label_id
@@ -316,7 +317,7 @@ class LabelsMixin(_Base):
         delabel: int | None = None
         # Scott's rule (mirrors inbox-tagger): applying a customer label clears the four triage
         # action labels -- the thread is now filed under a customer, out of the triage flow.
-        if customer_applied:
+        if customer_applied and not restore:
             self._conn.because("label strip")
             removed_here: list[str] = []
             for path in ACTION_LABEL_PATHS:
@@ -370,7 +371,7 @@ class LabelsMixin(_Base):
         return [int(r["label_id"]) for r in rows]
 
     def set_thread_labels(
-        self, thread_id: str, add_ids: list[int], remove_ids: list[int]
+        self, thread_id: str, add_ids: list[int], remove_ids: list[int], *, restore: bool = False
     ) -> dict[str, list[int]] | None:
         """Apply a manual label change to EVERY message of a thread in ONE transaction -- the
         thread-level form of set_message_labels. The label picker calls this once per thread instead
@@ -381,7 +382,8 @@ class LabelsMixin(_Base):
         The per-message rules are unchanged (they ride ``_apply_message_labels_locked``): filing under
         a customer label clears each message's four @-triage labels, and a Gmail message's net change
         mirrors to Gmail. The relabel/delabel actions merge per thread, so the whole thread folds into
-        one of each -- the same single action the old per-message loop produced, now in one pass."""
+        one of each -- the same single action the old per-message loop produced, now in one pass. ``restore``
+        (Undo) skips the clearing: the thread gets back exactly the labels it had."""
         with self._tx():
             rows = self._conn.execute(
                 "SELECT message_id, thread_id, account, source FROM messages WHERE thread_id = ? ORDER BY message_id",
@@ -393,7 +395,9 @@ class LabelsMixin(_Base):
             relabel: int | None = None
             delabel: int | None = None
             for msg in rows:
-                rl, dl = self._apply_message_labels_locked(msg, str(msg["message_id"]), add_ids, remove_ids)
+                rl, dl = self._apply_message_labels_locked(
+                    msg, str(msg["message_id"]), add_ids, remove_ids, restore=restore
+                )
                 # Each returns the thread's one merged action id (or None); keep the last non-None.
                 relabel = rl if rl is not None else relabel
                 delabel = dl if dl is not None else delabel

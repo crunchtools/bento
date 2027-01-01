@@ -106,6 +106,30 @@ function bentoMsgLabelLine(s) {
   return "";
 }
 
+// A bubble's text with its line breaks. The page draws a break as a <br> or a block of its own, which textContent
+// runs together (a2905). A walk, not innerText: a tab nobody is looking at must read the same as one on screen.
+function bentoMsgWords(el) {
+  var out = "";
+  var due = false; // a block began or ended, so the next words start a line
+  function put(s) {
+    if (due && out && out.slice(-1) !== "\n") out += "\n";
+    due = false;
+    out += s;
+  }
+  (function walk(n) {
+    if (n.nodeType === 3) {
+      if (!due || /\S/.test(n.nodeValue)) put(n.nodeValue);
+      return;
+    }
+    if (n.tagName === "BR") { put("\n"); return; }
+    var block = /^(DIV|P|LI)$/.test(n.tagName || "");
+    if (block) due = true;
+    Array.prototype.forEach.call(n.childNodes || [], walk);
+    if (block) due = true;
+  })(el || {});
+  return out.trim();
+}
+
 // Parse the rendered time text to epoch SECONDS, best-effort and STABLE for a given text (the client
 // exposes no machine time). Absolute forms (a clock time today, a weekday this week, a month/day, a
 // numeric date) parse to a fixed past instant, which is what the archive guard and ordering need.
@@ -286,15 +310,13 @@ function bentoMsgReactors(label, emoji) {
 // Whether a string is ONLY a time/date label and so is NEVER real message content: a relative label
 // (weekday/clock/"Mon D"/numeric date/yesterday), "now"/"just now", or a full absolute datetime. Reading
 // a per-message timestamp AS the body made the phantom bubbles whose whole text is a date (a2801). Mirrors
-// the server's _messages_heal.is_time_label so the scraper and the heal agree. Pure; nowDate injectable.
+// the server's _messages_heal.is_time_label so the scraper and the heal agree. A label may be doubled on two lines
+// ("Thursday\nThu"), but a text that only BEGINS with a time is a text. Pure; nowDate injectable.
 function bentoMsgIsTimeLabel(s, nowDate) {
-  var t = bentoMsgLabelLine(s);
-  if (!t) return false;
-  return (
-    bentoMsgParseWhen(t, nowDate) !== null ||
-    bentoMsgParseAbsWhen(t) !== null ||
-    bentoMsgParseAge(t, nowDate) !== null
-  );
+  var lines = String(s == null ? "" : s).split(/[\r\n]+/).map(bentoMsgLabelLine).filter(Boolean);
+  return !!lines.length && lines.every(function (t) {
+    return bentoMsgParseWhen(t, nowDate) !== null || bentoMsgParseAbsWhen(t) !== null || bentoMsgParseAge(t, nowDate) !== null;
+  });
 }
 
 // The inbox-truth removal floor for a drawn Messages list, as epoch SECONDS, or null when no removal is
@@ -1126,7 +1148,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   // A bubble's words. Emoji alone are drawn as an animation, with the words only in the bubble's label.
   function bubbleWords(w) {
     var part = q(w, "mws-text-message-part");
-    if (!q(w, "[data-e2e-animated-emoji]")) return text(q(w, ".text-msg-content") || part);
+    if (!q(w, "[data-e2e-animated-emoji]")) return bentoMsgWords(q(w, ".text-msg-content") || part);
     var said = attr(part, "aria-label").match(BENTO_MSG_ARIA_WORDS_RE);
     return said ? said[1].trim() : "";
   }
@@ -1821,7 +1843,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       var outgoing = outAttr === "true" || bentoMsgAriaOutgoing(ariaLabel);
       return bentoMsgMessageRow({
         cid: cid,
-        body: text(q(item, MESSAGES_SEARCH_SNIPPET_SEL) || part),
+        body: bentoMsgWords(q(item, MESSAGES_SEARCH_SNIPPET_SEL) || part),
         outgoing: outgoing,
         group: !!q(item, "mws-group-avatar"),
         convName: itemName(item),

@@ -66,6 +66,7 @@ function pickerPage(postImpl) {
   const ctx = vm.createContext(sandbox);
   vm.runInContext(SOURCE, ctx);
   return {
+    ctx,
     sandbox,
     posts,
     // applyPickerChanges is optimistic + non-blocking (a2853): it reflects and closes synchronously, then
@@ -187,4 +188,35 @@ test("undo restores each thread in one request to the thread endpoint", async ()
   // One POST per thread, to the thread endpoint: re-add the original, remove the session's addition.
   assert.deepEqual(p.posts.map((q) => q.url), ["/api/threads/gmail%3AA/labels", "/api/threads/gmail%3AB/labels"]);
   assert.ok(p.posts.every((q) => q.body.add.indexOf(1) >= 0 && q.body.remove.indexOf(5) >= 0));
+});
+
+test("the list's bulk Labels opens the picker on each conversation, from the rows on screen (a2905)", async () => {
+  const p = pickerPage();
+  const inbox = fs.readFileSync(path.join(__dirname, "../../web/static/app-inbox.js"), "utf8");
+  vm.runInContext(inbox, p.ctx);
+  const acme = addLabel(p, 7, "organizations/Customers/Acme");
+  // What a server read would say, for a picker that asks: message rows, which carry no conversation id.
+  p.sandbox.getJSON = () => Promise.resolve({ account: "a@x", messages: [{ message_id: "gmail:m1", labels: [] }] });
+  let opened = null;
+  p.sandbox.openLabelPicker = (targets, opts) => { opened = { targets, opts }; };
+  p.sandbox.allThreads = [{ thread_id: "gmail:A", account: "a@x", labels: [acme] }];
+  p.sandbox.searchResults = [{ thread_id: "gmail:B", account: "a@x", labels: [] }]; // found by a search, not in the list
+
+  await vm.runInContext("openBulkLabelPicker", p.ctx)(["gmail:A", "gmail:B"]);
+
+  assert.deepEqual(plain(opened), {
+    targets: [{ thread_id: "gmail:A", account: "a@x", labels: [acme] }, { thread_id: "gmail:B", account: "a@x", labels: [] }],
+    opts: { account: "a@x" },
+  });
+});
+
+test("undo puts a removed customer label back, along with the labels beside it (a2905)", async () => {
+  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+  addLabel(p, 1, "@Action");
+  addLabel(p, 7, "organizations/Customers/Acme");
+  p.sandbox.allThreads = [{ thread_id: "gmail:A", labels: [] }];
+  await p.undo([{ thread_id: "gmail:A", account: "a@x", labels: [1, 7] }], []);
+  // ``restore``: the server must not clear @Action because a customer label goes on.
+  assert.deepEqual(plain(p.posts.map((q) => q.body)), [{ add: [1, 7], remove: [], restore: true }]);
+  assert.deepEqual(plain(p.sandbox.allThreads[0].labels.map((l) => l.id)), [1, 7]);
 });

@@ -153,19 +153,18 @@
   }
 
   // Restore every target thread to its pre-picker labels: re-add the originals (incl. the @-labels
-  // the server stripped on a customer-label apply) and remove the labels added this session. Customer
-  // labels are left out of the add set so re-adding never re-triggers the server's @-label strip; a
-  // pre-existing customer label is untouched (it was never removed), so it stays. One request per
+  // the server stripped on a customer-label apply) and remove the labels added this session. ``restore`` tells
+  // the server so: putting a customer label back must not strip the @-labels put back with it. One request per
   // thread, like the apply, and every one of them is sent before this returns to the click: sent in turn, a
   // reload right after Undo lost all but the first (a2927). One that fails doesn't hold back the others.
   // ``undoing`` (Move to) promises the threads whose archive was undone: the rest stay moved, so they get the
   // added labels back.
   async function undoLabelChange(snap, addedIds, undoing) {
-    const CUSTOMER = "organizations/customers/";
-    const write = async function (threadId, add, remove) {
+    const write = async function (threadId, add, remove, restore) {
       try {
         // postKept (keepalive) so a reload right after pressing Undo can't cancel the restore (a2923).
-        const res = await postKept("/api/threads/" + encodeURIComponent(threadId) + "/labels", { add: add, remove: remove });
+        const res = await postKept("/api/threads/" + encodeURIComponent(threadId) + "/labels",
+          { add: add, remove: remove, restore: restore });
         reflectServerLabels(threadId, res);
         drawThreadLabels([threadId]);
         return true;
@@ -177,17 +176,13 @@
     const landed = await Promise.all(snap.map(function (s) {
       const snapSet = new Set(s.labels);
       const remove = addedIds.filter(function (id) { return !snapSet.has(id); });
-      const add = s.labels.filter(function (id) {
-        const l = labelLookup(id);
-        return !(l && String(l.path || "").toLowerCase().indexOf(CUSTOMER) === 0);
-      });
-      return write(s.thread_id, add, remove);
+      return write(s.thread_id, s.labels, remove, true);
     }));
     let failed = landed.filter(function (ok) { return !ok; }).length;
     if (undoing) {
       const undone = await undoing;
       const moved = snap.filter(function (s, i) { return landed[i] && !undone.includes(s.thread_id); });
-      const putBack = await Promise.all(moved.map(function (s) { return write(s.thread_id, addedIds, []); }));
+      const putBack = await Promise.all(moved.map(function (s) { return write(s.thread_id, addedIds, [], false); }));
       if (putBack.includes(false)) showToast("Couldn't put the label back on what stayed moved.", "danger");
       // One that stayed moved and kept its label is as it should be: undoAction has said why.
       failed = snap.filter(function (s, i) { return !landed[i] && undone.includes(s.thread_id); }).length;
@@ -663,29 +658,30 @@
     });
   }
 
+  // One picker target per conversation, from labels the UI ALREADY holds -- the open conversation's messages, or
+  // the row's own label union -- so the picker opens instantly without fetching any message bodies (a2887).
+  function pickerTargetsFor(threadIds) {
+    return threadIds.map(function (id) {
+      if (currentThread && currentThread.thread_id === id) {
+        return { thread_id: id, account: currentThread.account || "", labels: threadLabelObjects(currentThread.messages || []) };
+      }
+      const row = pickerRowFor(id) || {};
+      return { thread_id: id, account: row.account || "", labels: (row.labels || []).slice() };
+    });
+  }
+
+  // The account every target shares, or "" for a mixed set.
+  function sharedAccount(targets) {
+    const accounts = new Set(targets.map(function (t) { return t.account; }).filter(Boolean));
+    return accounts.size === 1 ? Array.from(accounts)[0] : "";
+  }
+
   function doMoveTo(threadIds) {
     const ids = (threadIds || []).slice();
     if (!ids.length) return;
-    // Build a target per thread from labels the UI ALREADY holds -- the open conversation's messages,
-    // or the list row's own label union -- so "Move to" opens instantly without fetching any message
-    // bodies, just like the label picker (a2887).
-    const accounts = new Set();
-    const targets = ids.map(function (id) {
-      let account = "";
-      let labelObjs = [];
-      if (currentThread && currentThread.thread_id === id) {
-        account = currentThread.account || "";
-        labelObjs = threadLabelObjects(currentThread.messages || []);
-      } else {
-        const row = (typeof allThreads !== "undefined" && allThreads ? allThreads : [])
-          .find(function (t) { return t.thread_id === id; });
-        if (row) { account = row.account || ""; labelObjs = (row.labels || []).slice(); }
-      }
-      if (account) accounts.add(account);
-      return { thread_id: id, account: account, labels: labelObjs };
-    });
+    const targets = pickerTargetsFor(ids);
     openLabelPicker(targets, {
-      account: accounts.size === 1 ? Array.from(accounts)[0] : "",
+      account: sharedAccount(targets),
       moveTo: function (move) {
         // The label is already applied; refresh the sidebar counts, then archive as one undoable
         // action whose undo also reverts the label.

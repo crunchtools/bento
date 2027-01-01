@@ -822,28 +822,10 @@
     return pageThreads.map(function (t) { return t.thread_id; });
   }
 
-  // Bulk "Labels": open the shared label picker across every selected thread, the way the reader toolbar
-  // opens it for one thread (app-thread.js openLabels). Gathers each thread's messages (id + current labels)
-  // so a label applies across whole conversations, mirroring doMoveTo's gather; scopes the picker to one
-  // account when every target shares it. Reuses the existing openLabelPicker bulk path (app-picker.js).
-  async function openBulkLabelPicker(threadIds) {
-    const ids = (threadIds || []).slice();
-    if (!ids.length) return;
-    // Fetch every target's thread in parallel; a thread that can't be loaded is skipped (allSettled), and
-    // if NONE load the toast below is the honest outcome -- no per-iteration catch that only logs.
-    const results = await Promise.allSettled(ids.map(function (id) {
-      return getJSON("/api/threads/" + encodeURIComponent(id));
-    }));
-    let messages = [];
-    const accounts = new Set();
-    results.forEach(function (r) {
-      if (r.status !== "fulfilled" || !r.value) return;
-      messages = messages.concat(r.value.messages || []);
-      if (r.value.account) accounts.add(r.value.account);
-    });
-    if (!messages.length) { showToast("Couldn't load those conversations' labels.", "danger"); return; }
-    openLabelPicker(messages,
-      { account: accounts.size === 1 ? Array.from(accounts)[0] : "" });
+  // Bulk "Labels": the shared picker across every selected conversation, from the labels the page already holds.
+  function openBulkLabelPicker(threadIds) {
+    const targets = pickerTargetsFor(threadIds || []);
+    if (targets.length) openLabelPicker(targets, { account: sharedAccount(targets) });
   }
 
 
