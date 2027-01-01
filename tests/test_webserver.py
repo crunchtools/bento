@@ -3076,6 +3076,41 @@ def test_reply_all_seconds_after_his_own_answer_never_goes_to_himself_alone(
     assert draft["recipients_unread"] is False
 
 
+@pytest.mark.parametrize(
+    ("before", "to"),
+    [
+        ([_TO_GROUP], "ann@example.com"),
+        ([_TO_GROUP, _TO_ANN], "ann@example.com"),
+        ([_TO_YOU, "From: you@example.com\r\nTo: bob@example.com\r\n"], "bob@example.com"),
+        ([], ""),  # nobody is known yet, so nobody is filled in: least of all only himself
+    ],
+)
+def test_a_second_reply_seconds_after_the_first_never_goes_to_himself_alone(
+    app: BentoApp, before: list[str], to: str
+) -> None:
+    """Gmail's list names his new answer before Bento has read who it went to (a2963)."""
+    read = [
+        webserver.IngestMessage(
+            subject="Plans",
+            source_message_id=f"a{n}",
+            source_thread_id="a1",
+            eml=f"{headers}Date: Fri, 01 Jan 2027 06:0{n}:00 +0000\r\nSubject: Plans\r\n\r\nhi",
+        )
+        for n, headers in enumerate(before, 1)
+    ]
+    listed = webserver.IngestMessage(
+        from_address="you@example.com",
+        subject="Plans",
+        source_message_id="a9",
+        source_thread_id="a1",
+        date="Fri, 01 Jan 2027 06:09:00 +0000",
+    )
+    app._store.upsert_messages("you@example.com", [*read, listed])
+    body = json.dumps({"kind": "reply", "thread_id": "gmail:a1"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert (draft["to"], draft["cc"], draft["recipients_unread"]) == (to, "", True)
+
+
 def test_reply_all_past_his_own_answer_says_when_the_group_is_not_read(app: BentoApp) -> None:
     group = webserver.IngestMessage(
         from_address="ann@example.com",

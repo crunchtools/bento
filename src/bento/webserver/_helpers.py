@@ -385,26 +385,26 @@ def _own_unread(message: StoredMessage, account: str) -> bool:
 
 def _reply_all_to(messages: list[StoredMessage], account: str) -> StoredMessage:
     """The message a Gmail Reply all answers: the latest, unless that is his own to one person, like a private answer
-    to whoever wrote to the group. Then it is the group's message before it, or Reply all would reach one person.
-    His own message that isn't read yet names nobody to answer, so it is passed over (a2963)."""
-    known = [message for message in messages if not _own_unread(message, account)] or messages
-    for message in reversed(known):
+    to whoever wrote to the group. Then it is the group's message before it, or Reply all would reach one person."""
+    for message in reversed(messages):
         sent = [person["address"] for people in _recipients_json(message.eml, message.to).values() for person in people]
         everyone = {address.casefold() for address in [message.from_address, *sent]} - {account.casefold()}
         if len(everyone) > 1 or not sent:  # with nobody read, the editor says the list may be short
             return message
         if message.from_address.casefold() != account.casefold():
             break
-    return known[-1]
+    return messages[-1]
 
 
 def _reply_recipients(messages: list[StoredMessage], account: str, everyone: bool) -> dict[str, str]:
     """To and Cc for a reply in a Gmail conversation, as Gmail itself fills them in: the sender (or the Reply-To they
     asked for), and for Reply all everyone else on the message in Cc. A reply to one's own mail goes on to the
-    people it went to. A reply goes to exactly these people, so nobody may be missing. Reply all also names the
-    message it answers, since Gmail has no Reply all under one that went to one person, and says when Bento hasn't
-    read who that message, or a later one of his own, went to."""
-    message = _reply_all_to(messages, account) if everyone else messages[-1]
+    people it went to. A reply goes to exactly these people, so nobody may be missing. His own message that isn't read
+    yet names nobody to answer, so it is passed over, and the editor says to check the people (a2963). Reply all also
+    says so when Bento hasn't read who else got the message it answers, and names that message, since Gmail has no
+    Reply all under one that went to one person."""
+    known = [message for message in messages if not _own_unread(message, account)] or messages
+    message = _reply_all_to(known, account) if everyone else known[-1]
 
     def addresses(*pairs: list[dict[str, str]]) -> list[str]:
         return list(dict.fromkeys(p["address"] for people in pairs for p in people if "@" in p["address"]))
@@ -414,16 +414,14 @@ def _reply_recipients(messages: list[StoredMessage], account: str, everyone: boo
     reply_to = [address for _, address in getaddresses([str(value) for value in asked]) if "@" in address]
     mine = message.from_address.casefold() == account.casefold()
     to = addresses(sent["to"]) if mine else reply_to
-    nobody_known = everyone and _own_unread(message, account)
-    to = to or ([] if nobody_known else [message.from_address])
+    to = to or ([] if _own_unread(message, account) else [message.from_address])
     skip = {address.casefold() for address in [*to, account]}
     rest = addresses(sent["cc"]) if mine else addresses(sent["to"], sent["cc"])
     cc = [address for address in rest if address.casefold() not in skip] if everyone else []
-    later = messages[messages.index(message) + 1 :]
-    short = not any(sent.values()) or any(_own_unread(m, account) for m in later)
-    unread = {"recipients_unread": "yes"} if short else {}
-    answers = {"reply_to_message_id": message.message_id.removeprefix("gmail:"), **unread} if everyone else {}
-    return {"to": ", ".join(to), "cc": ", ".join(cc), **answers}
+    passed_over = any(_own_unread(m, account) for m in messages[messages.index(message) :])
+    unread = {"recipients_unread": "yes"} if passed_over or (everyone and not any(sent.values())) else {}
+    answers = {"reply_to_message_id": message.message_id.removeprefix("gmail:")} if everyone else {}
+    return {"to": ", ".join(to), "cc": ", ".join(cc), **answers, **unread}
 
 
 def _account_json(account: Account, settings: dict[str, object]) -> dict[str, object]:
