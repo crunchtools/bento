@@ -1796,7 +1796,9 @@ test("flow 22: a text that didn't go says why and survives a reload, and Retry s
   const deliver = async (outcome) => {
     let sends = [];
     await expect.poll(async () => {
-      sends = (await api("/api/sends/pending?account=messages&v=" + v)).sends;
+      // The text an earlier flow left in the queue may be handed out along with this one.
+      sends = (await api("/api/sends/pending?account=messages&v=" + v)).sends
+        .filter((draft) => draft.thread_id === "messages:c-solo");
       return sends.map((draft) => [draft.source, draft.thread_id, draft.body, !!draft.reply_to_message_id]);
     }).toEqual([["messages", "messages:c-solo", "on my way", true]]);
     await expect(bubble).toContainText("Waiting for you to press Send in Google Messages");
