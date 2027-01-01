@@ -319,7 +319,7 @@ _LINE_COLLECTED = (
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the
 # two can never drift in row shape. ``{clauses}`` takes extra AND-conditions on the latest-message
-# row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound, and the
+# row ``m``; ``{tail}`` takes the LIMIT. Values are always bound, and the
 # clauses' values twice: they stand once where the threads are chosen and once on the row (see _LATEST_ROW).
 _THREAD_ROW_SELECT = (
     """
@@ -394,6 +394,32 @@ ORDER BY timestamp DESC, m.rowid DESC
     .replace("{in_inbox}", _IN_INBOX)
     .replace("{unsourced_gmail}", _GMAIL_UNSOURCED.format(p="c."))
 )
+
+#: How many search results show at first, and how many more each "Load more" brings (a2988).
+SEARCH_PAGE = 25
+
+# A page of search results, and how many there are in all. The threads a platform's own search found for the phrase
+# (search_hits) come before the rest: they are often years old, and by date alone they'd sit under every newer match.
+# When they fill more than a page, the accounts take turns, so one account's many hits can't push another's few off
+# the first page. Each page of hits, and then everything else, reads newest first. ``{found}`` is _THREAD_ROW_SELECT.
+_SEARCH_PAGE_SELECT = """
+WITH found AS ({found}),
+marked AS (
+    SELECT found.*, thread_id IN (SELECT h.thread_id FROM messages h JOIN search_hits s ON s.message_id = h.message_id
+                                  WHERE s.query = ?) AS hit FROM found
+),
+turns AS (
+    SELECT marked.*, ROW_NUMBER() OVER (PARTITION BY hit, account ORDER BY timestamp DESC, thread_id) AS turn
+    FROM marked
+),
+placed AS (
+    SELECT turns.*, CASE WHEN hit THEN
+        (ROW_NUMBER() OVER (PARTITION BY hit ORDER BY turn, timestamp DESC, thread_id) - 1) / {page}
+        ELSE 0 END AS hit_page FROM turns
+)
+SELECT placed.*, COUNT(*) OVER () AS total FROM placed
+ORDER BY hit DESC, hit_page, timestamp DESC, thread_id LIMIT ? OFFSET ?
+""".replace("{page}", str(SEARCH_PAGE))
 
 # Search-query tokeniser: each token is an optional `operator:` prefix on either a "quoted phrase"
 # or a bare run of non-space characters.

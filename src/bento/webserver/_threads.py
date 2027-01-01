@@ -25,6 +25,7 @@ from bento.store import (
     CATEGORY_PATH_TOKENS,
     FOLDER_LABEL_PATHS,
     RESERVED_LABEL_PATHS,
+    SEARCH_PAGE,
     CountScope,
     LabelRow,
     ThreadDetail,
@@ -90,13 +91,15 @@ class ThreadsMixin(_Base):
         # Searches every enabled account unless account= scopes it; paged by limit/offset.
         q = _str_param(query, "q", "").strip()
         if q:
+            limit = _int_param(query, "limit", SEARCH_PAGE)
             offset = _int_param(query, "offset", 0)
-            rows = self._store.search_threads(q, accounts=accounts, limit=limit, offset=offset)
+            rows, total = self._store.search_page(q, accounts=accounts, limit=limit, offset=offset)
             return _json(
                 200,
                 {
                     "threads": self._thread_rows_json(rows),
                     "count": len(rows),
+                    "total": total,
                     "search": True,
                 },
             )

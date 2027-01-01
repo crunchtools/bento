@@ -25,6 +25,7 @@ from ._constants import (
     _NOT_REQUEST,
     _NOT_SNOOZED,
     _REQUEST_THREADS,
+    _SEARCH_PAGE_SELECT,
     _SLACK_TITLE_LINE_CHARS,
     _SNOOZED_NOW,
     _THREAD_META_SQL,
@@ -42,6 +43,7 @@ from ._constants import (
     CATEGORY_PATHS,
     NON_PRIMARY_CATEGORY_TOKENS,
     RESERVED_LABEL_PATHS,
+    SEARCH_PAGE,
     recent_ts,
 )
 from ._rows import (
@@ -1612,21 +1614,29 @@ class InboxMixin(_Base):
                 upserts = self._rows_to_threadrows(up_rows)
         return upserts, tombstones, next_cursor
 
-    def search_threads(  # noqa: C901, PLR0912 -- search_threads assembles SQL across independent filter facets
+    def search_threads(
         self, q: str, accounts: list[str] | None = None, limit: int = 100, offset: int = 0
     ) -> list[ThreadRow]:
+        """The rows of ``search_page``, without the total."""
+        return self.search_page(q, accounts=accounts, limit=limit, offset=offset)[0]
+
+    def search_page(  # noqa: C901, PLR0912 -- search_page assembles SQL across independent filter facets
+        self, q: str, accounts: list[str] | None = None, limit: int = SEARCH_PAGE, offset: int = 0
+    ) -> tuple[list[ThreadRow], int]:
         """Full-text + operator search across ALL stored mail (every account and source), returned
-        as thread rows newest-first, paged by ``limit``/``offset``. Searches anywhere by default
+        as thread rows paged by ``limit``/``offset``, and how many threads match in all (0 for a page past
+        the end). The threads a platform's own search found come first, then the rest, newest first (see
+        _SEARCH_PAGE_SELECT). Searches anywhere by default
         (not just the inbox) -- Gmail's box behaviour. ``accounts`` scopes to those addresses (the
         enabled set); the ``account:`` operator narrows further. An empty or all-noise query, or one
-        with no FTS when the build lacks FTS5, returns []. See parse_search_query for the syntax."""
+        with no FTS when the build lacks FTS5, finds nothing. See parse_search_query for the syntax."""
         if accounts is not None and not accounts:
-            return []
+            return [], 0
         parsed = parse_search_query(q)
         if parsed["empty"]:
-            return []
+            return [], 0
         if parsed["fts_match"] and not self._fts:
-            return []  # text search needs FTS5; a structured-only query can still run below
+            return [], 0  # text search needs FTS5; a structured-only query can still run below
         limit = max(1, min(limit, 1000))
         offset = max(0, offset)
         clauses = ""
@@ -1669,7 +1679,7 @@ class InboxMixin(_Base):
                 )
             ]
             if not scoped:
-                return []
+                return [], 0
             clauses += " AND m.account IN (" + ",".join("?" for _ in scoped) + ")"
             params.extend(scoped)
         if parsed["inbox"] is True:
@@ -1710,10 +1720,10 @@ class InboxMixin(_Base):
             params.append("%" + sub + "%")
         with self._lock:
             rows = self._conn.execute(
-                _THREAD_ROW_SELECT.format(clauses=clauses, tail="LIMIT ? OFFSET ?"),
-                [*params, *params, limit, offset],
+                _SEARCH_PAGE_SELECT.format(found=_THREAD_ROW_SELECT.format(clauses=clauses, tail="")),
+                [*params, *params, q.strip(), limit, offset],
             ).fetchall()
-            return self._rows_to_threadrows(rows)
+            return self._rows_to_threadrows(rows), int(rows[0]["total"]) if rows else 0
 
     def _participants_for(self, thread_ids: set[str]) -> dict[str, tuple[str, ...]]:
         """For each thread, the names for the inbox list's name column, deduped.

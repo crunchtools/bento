@@ -1698,6 +1698,63 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
   await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0, { timeout: 30_000 });
 });
 
+// Search used to stop at the newest 200 matches, so an old one a platform had found was cut off (a2988).
+test.describe("search paging", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+
+  test("flow 36: search shows 25 results, Load more adds 25, and a platform's old hit is listed first", async ({ page }) => {
+    const PHRASE = "Quaggaphrase"; // not in the seed
+    const { version: v } = await (await page.request.get("/api/version")).json();
+    const post = (path, data) => page.request.post(path + "?v=" + v, { data });
+    const slack = (n, ts) => ({ source_message_id: ts + ".000100", source_thread_id: "DQUAGGA" + n, from_name: "Robin " + n,
+      from_address: "", to: "Robin " + n, subject: PHRASE + " " + n, body_text: PHRASE + " " + n, chip: "DM", ts });
+    const local = Array.from({ length: 59 }, (_, n) => slack(n, 1_690_000_000 + n * 1000));
+    expect((await (await post("/api/ingest", { account: "slack", source: "slack", messages: local })).json()).stored).toBe(59);
+
+    await openList(page);
+    await page.fill("#search-input", PHRASE);
+    await page.press("#search-input", "Enter");
+    const rows = page.locator("li.bento-thread");
+    const more = page.locator(".bento-load-more button");
+    const range = page.locator(".bento-listbar__range");
+    await expect(rows).toHaveCount(25);
+    await expect(range).toHaveText("1–25 of 59");
+    await expect(more).toHaveText("Load more (34)");
+
+    await more.click();
+    await expect(rows).toHaveCount(50);
+    await expect(more).toHaveText("Load more (9)");
+
+    // Slack's own search brings back one older than all of them: it goes on top, and the rows loaded so far stay.
+    await post("/api/ingest", { account: "slack", source: "slack", view: "search", search_query: PHRASE,
+      messages: [slack("ancient", 1_500_000_000)] });
+    await expect.poll(async () => {
+      const status = async () => (await page.request.get("/api/search/status?q=" + PHRASE)).json();
+      for (const a of (await status()).accounts) {
+        if (a.state !== "done") {
+          await post("/api/search/report", { account: a.account, query: PHRASE, found: a.account === "slack" ? 1 : 0, done: true });
+        }
+      }
+      const s = await status();
+      return s.accounts.length > 0 && s.done;
+    }).toBe(true);
+    await expect(rows.first()).toContainText(PHRASE + " ancient", { timeout: 30_000 });
+    await expect(rows).toHaveCount(50);
+
+    // A failed Load more keeps the rows and can be pressed again.
+    const isSearch = (url) => url.pathname === "/api/threads" && url.searchParams.has("q");
+    await page.route(isSearch, (route) => route.abort());
+    await more.click();
+    await expect(page.locator("#bento-toast")).toContainText("Couldn't load more results.");
+    await expect(rows).toHaveCount(50);
+    await page.unroute(isSearch);
+    await more.click();
+    await expect(rows).toHaveCount(60);
+    await expect(range).toHaveText("1–60 of 60");
+    await expect(more).toHaveCount(0);
+  });
+});
+
 // a2875 part 3: starring a conversation has no optimistic Starred count, so the fix refreshes the
 // sidebar from the server after the star lands. The crux is that a GET /api/folders fires after the
 // star POST and the unified Starred badge then shows a non-zero count.

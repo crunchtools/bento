@@ -570,10 +570,57 @@
     }
   }
 
+  // Read the first ``searchWanted`` results again, from the top: matches the platforms found meanwhile go first, so
+  // asking only for the rows after the ones on screen would miss some and repeat others (a2988). False when the
+  // answer wasn't used, because the search was left or a later read is already on screen.
+  async function readSearchResults(q, seq) {
+    const mine = ++searchReadSeq;
+    const requestedAt = Date.now();
+    let threads = [];
+    let total = 0;
+    while (threads.length < searchWanted) {
+      // The server gives at most 1000 rows at a time.
+      const payload = await getJSON("/api/threads?limit=" + Math.min(searchWanted - threads.length, 1000)
+        + "&offset=" + threads.length + "&q=" + encodeURIComponent(q));
+      if (seq !== loadSeq || mine < searchShownSeq) return false;
+      const rows = (payload && payload.threads) || [];
+      if (!rows.length) break;
+      threads = threads.concat(rows);
+      total = payload.total;
+      if (threads.length >= total) break;
+    }
+    searchShownSeq = mine;
+    searchUnloaded = Math.max(0, total - threads.length);
+    searchResults = withUnsettledActions(threads, requestedAt);
+    return true;
+  }
+
+  async function loadMoreResults() {
+    if (searchLoadingMore) return;
+    const seq = loadSeq;
+    searchLoadingMore = true;
+    searchWanted += SEARCH_PAGE;
+    applyCurrentView();
+    try {
+      await readSearchResults(searchQuery, seq);
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      console.warn("Bento: loading more search results failed", err && err.name);
+      searchWanted -= SEARCH_PAGE;
+      showToast("Couldn't load more results.", "danger");
+    }
+    if (seq !== loadSeq) return; // a newer search or view has its own state
+    searchLoadingMore = false;
+    applyCurrentView();
+  }
+
   // Run a server-side search of ALL stored mail (Enter in the box). Replaces the list until cleared.
-  async function runSearch() {
+  // ``again`` re-reads the search on screen after an action, keeping as many results as were loaded.
+  async function runSearch(again) {
     const q = searchInput.value.trim();
     if (!q) { clearSearch(); return; }
+    if (!again || q !== searchQuery) searchWanted = SEARCH_PAGE;
+    searchLoadingMore = false;
     searchMode = true;
     searchQuery = q;
     pageIndex = 0;
@@ -583,18 +630,17 @@
     inboxRoot.textContent = "";
     inboxRoot.appendChild(el("div", "bento-status", "Searching…"));
     const seq = ++loadSeq;
-    const requestedAt = Date.now();
     // A fresh search drops any prior strip; the platform search below fills it once it has a submit set.
     searchStripRows = [];
     searchStripMeta = { done: false, atDeadline: false };
     try {
-      const payload = await getJSON("/api/threads?limit=200&q=" + encodeURIComponent(q));
+      await readSearchResults(q, seq);
       if (seq !== loadSeq) return;
-      searchResults = withUnsettledActions((payload && payload.threads) || [], requestedAt);
       applyCurrentView();
     } catch (err) {
       if (seq !== loadSeq) return;
       searchResults = [];
+      searchUnloaded = 0;
       inboxRoot.textContent = "";
       showError("Couldn't run the search.");
       return; // stored-hit search failed (offline): don't start a platform search on top of the error
@@ -602,12 +648,12 @@
     // In parallel with the stored hits: ask every account whose SOURCE can search its own web history to
     // run the same phrase, and fold older hits in as each reports. Guarded by `seq`, so a newer search or
     // clearSearch (both bump loadSeq) stops it. No searchable account -> nothing submitted, stored hits stand.
-    startPlatformSearch(q, seq, requestedAt);
+    startPlatformSearch(q, seq);
   }
 
   // Submit the phrase to each searchable account and drive the poll/merge loop (a2871). Descriptor-driven:
   // the submit set is bentoSearchableAccounts off the loaded declarations, never a source name.
-  function startPlatformSearch(q, seq, requestedAt) {
+  function startPlatformSearch(q, seq) {
     const submitted = bentoSearchableAccounts(enabledAccounts, BENTO_SOURCES);
     if (!submitted.length) return; // no source can search its own history here -> stored hits only
     // bentoRunPlatformSearch submits the searches (waiting, but bounded, so a status read can't beat them and
@@ -625,10 +671,7 @@
       refreshThreads: async function () {
         // Re-read the stored search so platform hits ingested server-side this tick merge in; the server
         // owns the row merge, so this is a plain re-fetch, not a client-side splice.
-        let payload = null;
-        try { payload = await getJSON("/api/threads?limit=200&q=" + encodeURIComponent(q)); } catch (e) { void e; return; }
-        if (loadSeq !== seq) return;
-        searchResults = withUnsettledActions((payload && payload.threads) || [], requestedAt);
+        try { await readSearchResults(q, seq); } catch (e) { void e; }
       },
       renderStrip: function (rows, meta) { searchStripRows = rows; searchStripMeta = meta; applyCurrentView(); },
       sleep: function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); },
@@ -753,16 +796,12 @@
     return strip;
   }
 
-  // Render server-search results: no client filter, no category tabs, just the header + paged list.
+  // Render server-search results: no client filter, no category tabs, just the header, the list and "Load more".
   function renderSearchView() {
     filteredThreads = searchResults;
-    const pageCount = Math.max(1, Math.ceil(filteredThreads.length / PAGE_SIZE));
-    if (pageIndex > pageCount - 1) pageIndex = pageCount - 1;
-    if (pageIndex < 0) pageIndex = 0;
-    const start = pageIndex * PAGE_SIZE;
-    pageThreads = filteredThreads.slice(start, start + PAGE_SIZE);
+    pageThreads = searchResults; // one growing list: "Load more" adds to it, and there are no pages to turn
     inboxRoot.textContent = "";
-    inboxRoot.appendChild(renderSearchHeader(filteredThreads.length));
+    inboxRoot.appendChild(renderSearchHeader(searchResults.length + searchUnloaded));
     // The platform-search strip sits under the header and survives each merge re-render (it reads the
     // shared strip model, repainted by the poll), so it shows even while there are no stored hits yet.
     const strip = renderSearchStatusStrip();
@@ -777,7 +816,20 @@
     ul.setAttribute("aria-label", "Search results");
     pageThreads.forEach(function (t) { ul.appendChild(renderThreadRow(t)); });
     inboxRoot.appendChild(ul);
+    if (searchUnloaded > 0) inboxRoot.appendChild(renderLoadMore());
     reapplyCursor();
+  }
+
+  function renderLoadMore() {
+    const wrap = el("div", "bento-load-more");
+    const btn = el("button", "pf-v6-c-button pf-m-link pf-m-small");
+    btn.type = "button";
+    btn.disabled = searchLoadingMore;
+    btn.appendChild(el("span", "pf-v6-c-button__text",
+      searchLoadingMore ? "Loading…" : "Load more (" + searchUnloaded + ")"));
+    btn.addEventListener("click", loadMoreResults);
+    wrap.appendChild(btn);
+    return wrap;
   }
 
   // Render allThreads through the search filter, then the category tab, one page at a time.
@@ -942,6 +994,12 @@
     listbar.appendChild(left);
 
     const right = el("div", "bento-listbar__right");
+    if (searchMode) { // one growing list, with "Load more" under it instead of pages
+      right.appendChild(el("span", "bento-listbar__range", "1–" + total + " of " + (total + searchUnloaded)));
+      listbar.appendChild(right);
+      syncToolbarSelection();
+      return listbar;
+    }
     const start = total > 0 ? pageIndex * PAGE_SIZE + 1 : 0;
     const end = Math.min(total, (pageIndex + 1) * PAGE_SIZE);
     const range = total > 0 ? start + "–" + end + " of " + total : "0 of 0";

@@ -108,6 +108,12 @@
   let searchMode = false;
   let searchResults = [];
   let searchQuery = "";
+  const SEARCH_PAGE = 25; // results shown at first, and how many more each "Load more" brings (a2988)
+  let searchWanted = SEARCH_PAGE; // how many results to show: a page, and one more per "Load more"
+  let searchUnloaded = 0; // matches the server holds beyond the ones in searchResults
+  let searchLoadingMore = false;
+  let searchReadSeq = 0; // numbers each read of the results ...
+  let searchShownSeq = 0; // ... and the one on screen, so a slow read can't replace a later one
   // Platform phrase search (a2871): the enabled accounts (with their source kind) cached from
   // /api/accounts so runSearch can pick the searchable ones without re-fetching; and the per-source
   // "searching…" strip model + its end-state meta, kept here so re-rendering the search view (threads

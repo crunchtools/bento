@@ -969,6 +969,9 @@ body { margin: 0; }
 }
 .bento-search-header__clear:hover { color: var(--pf-t--global--text--color--regular, #151515); }
 
+/* "Load more" under the search results (a2988). */
+.bento-load-more { display: flex; justify-content: center; padding-block: 0.75rem; }
+
 /* Platform phrase-search status strip (a2871): one row per source under the search header, each spinning
  * while that source searches its own history and settling to a done/couldn't-reach marker as it reports. */
 .bento-search-strip {

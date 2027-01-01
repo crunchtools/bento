@@ -144,7 +144,7 @@
   }
 
   function reloadLists() {
-    return searchMode ? runSearch() : loadThreads(pageIndex);
+    return searchMode ? runSearch(true) : loadThreads(pageIndex);
   }
 
   // Writes about the same conversation go out one after the other: sent together, a quick second press (or the Undo)

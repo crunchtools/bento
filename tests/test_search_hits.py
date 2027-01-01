@@ -123,3 +123,62 @@ def test_search_hits_are_bounded_to_recent_queries() -> None:
         assert f"phrase number {_MAX_SEARCH_HIT_QUERIES + 9}" in present
     finally:
         store.close()
+
+
+def _match(n: int, *, day: int, account: str = _ACCOUNT, source: str = "gmail") -> IngestMessage:
+    """A conversation that says "your presentation", ``day`` days after the start of 2020."""
+    return IngestMessage(
+        source=source,
+        source_message_id=f"{account}-m{n}",
+        source_thread_id=f"{account}-t{n}",
+        subject=f"{account} {n}",
+        from_address="sender@example.com",
+        snippet="About your presentation",
+        ts=1_577_836_800.0 + day * 86_400,
+    )
+
+
+def _search(app: BentoApp, tail: str = "") -> dict:
+    return json.loads(app.handle("GET", "/api/threads?q=your%20presentation" + tail, None, b"").body)
+
+
+def test_an_old_platform_hit_is_on_the_first_page_however_many_newer_matches_there_are(app: BentoApp) -> None:
+    """Scott's "your presentation" had 320 matches: an old hit came after the newest 200 and was cut (a2988)."""
+    if not app._store._fts:
+        pytest.skip("text search needs FTS5, absent in this build")
+    app._store.upsert_messages(_ACCOUNT, [_match(n, day=100 + n) for n in range(319)])
+    app._store.upsert_messages(_ACCOUNT, [_match(900, day=1)], search_query="your presentation")
+
+    first = _search(app)
+    assert f"{_ACCOUNT} 900" in [t["subject"] for t in first["threads"]]  # fails on ad8e2bc
+    assert (len(first["threads"]), first["total"]) == (25, 320)
+    # The hit, then the newest of the rest.
+    assert [t["subject"] for t in first["threads"]][:3] == [f"{_ACCOUNT} 900", f"{_ACCOUNT} 318", f"{_ACCOUNT} 317"]
+
+    # Page after page reaches every match once.
+    seen = [t["thread_id"] for start in range(0, 320, 25) for t in _search(app, f"&offset={start}")["threads"]]
+    assert len(seen) == len(set(seen)) == 320
+
+
+def test_one_accounts_many_hits_leave_room_for_anothers_few_on_the_first_page() -> None:
+    store = Store(":memory:")
+    try:
+        if not store._fts:
+            pytest.skip("text search needs FTS5, absent in this build")
+        phrase = "your presentation"
+        store.upsert_messages(_ACCOUNT, [_match(n, day=100 + n) for n in range(60)], search_query=phrase)
+        store.upsert_messages(
+            "linkedin", [_match(n, day=n, account="linkedin", source="linkedin") for n in range(3)], search_query=phrase
+        )
+        store.upsert_messages(_ACCOUNT, [_match(n, day=500 + n) for n in range(100, 110)])  # newer, but no hits
+
+        rows, total = store.search_page(phrase)
+        assert total == 73
+        assert [r.account for r in rows] == [_ACCOUNT] * 22 + ["linkedin"] * 3
+        assert [r.timestamp for r in rows] == sorted((r.timestamp for r in rows), reverse=True)
+        # Every hit comes before any match that isn't one, and none is listed twice.
+        everything = [r.subject for r in store.search_threads(phrase)]
+        assert len(set(everything)) == 73
+        assert everything[63:] == [f"{_ACCOUNT} {n}" for n in range(109, 99, -1)]
+    finally:
+        store.close()
