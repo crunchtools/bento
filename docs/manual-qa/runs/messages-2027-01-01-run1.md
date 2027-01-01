@@ -7,8 +7,8 @@
 - Script: manual-qa-FRAMEWORK.md, 11:42 UTC copy (B3 is archive only; no deletes), plus the B9 exception
 - Test contact: the owner himself. Every message went to the self-conversation
 - Tabs: two Messages tabs were open until the owner closed his, before 12:47. Scores for B1 to B7 and B10 come from the one-tab part; B8 ran with two
-- Status: complete, except the B9 re-score
-- **Basic: 4 pass, 6 fail, 0 blocked (4/10; baseline 0/10)**
+- Status: complete. B9 was re-scored on a later build, 6fe32f5; every other case stands on the builds above
+- **Basic: 5 pass, 5 fail, 0 blocked (5/10; baseline 0/10)**
 
 | Case | Result | Evidence |
 |---|---|---|
@@ -20,7 +20,7 @@
 | B6 | fail | in the self-conversation, as the owner has no group of his own numbers only. Step 1, Reply: about 3 s, once, with the right quote in Bento and in Google. Step 2, Reply all (a plain message): about 2 s, once in both. Step 3, Forward: the original's text was filled in, but it could not be sent to the owner, for the reason in B5 |
 | B7 | pass | on the owner's own message standing in for the contact's: the first emoji, then changed. Bento showed the change at once and Google about 3 s later; only the changed emoji was left on the message in both |
 | B8 | fail | picture: shown once and opened in a tab at its true size, 320x200. Text file: Bento showed only the word "File", with no name and nothing to open or download; Google shows its name, size and a download button |
-| B9 | fail | approved exception, added to the script during this run: Google Messages on the web has no message search, so B9 passes when Bento finds the phrase in its stored history, opens it and replies, and the strip says it can't be searched on the web. Found, opened, and a reply landed once in both, about 4 s after sending. The strip still said "the search didn't work on its page. Search again in a minute." Re-score when that wording (a2943) is live. Evidence: messages-2027-01-01-run1-B9-evidence.md |
+| B9 | pass | re-scored 13:30 to 13:36 UTC on 6fe32f5, as named by Josui Prime (web-page build id 01e574b8c4a7), under the approved exception for Google Messages, which has no message search on the web. With the Messages tab open, a search for "Test from me" (a text of 2026-12-29) found the self-conversation in stored history. The strip said "Google Messages can't be searched on the web; showing stored messages" from about 2 s on and still did 30 s later, never "Couldn't search". Opened from the result; one reply, in Bento once and in Google once as Delivered, within about 25 s. A first try was refused, "Not sent: Google Messages isn't open in Chrome", because the run's Messages tab had gone; that try never went out and was dismissed, one tab was opened, and the whole case was run again. Before this build (ad8e2bc): fail, on the strip's wording only. Evidence for that: messages-2027-01-01-run1-B9-evidence.md |
 | B10 | pass | with no conversation open in Google, Bento opened that exact conversation in the existing Messages tab within about 4 s; no new tab in the run's tab group |
 
 ## To file (this seat can't create Desk items: "403: admin only"; sent to Josui Prime)
@@ -31,7 +31,7 @@
 2. **Two Messages tabs: Bento can work in the one Google has switched off.** A mark-unread was settled as done in about 9 s while the live page still showed the conversation read. A send failed with "couldn't look through all of Google Messages' list", then went through on a retry once the session had moved back.
    From the code: findMessagesTab in background.js takes the first tab that answers; nothing there checks for Google's "Use Google Messages for web here?" notice. That Bento used the switched-off tab is inferred, not seen.
    Also seen with two tabs open: an older text came back as a second copy in the open conversation, one minute later than the real one, with Reply and React greyed, several times over about 10 minutes. A label put on the conversation landed on that copy, so it came and went with it.
-3. **B9:** filed by Josui Prime under a2943. Evidence: messages-2027-01-01-run1-B9-evidence.md
+3. **B9:** filed by Josui Prime under a2943; live, and B9 now passes. Evidence: messages-2027-01-01-run1-B9-evidence.md
 
 4. **B1 step 3: an archive still waiting in Bento runs after a newer text arrives, and puts that text away at Google.** One tab open.
    The self-conversation was archived in Bento at about 12:54:20 UTC. Google dropped it from its list within about 35 s, but Bento's archive stayed queued. A text was sent into the conversation at 12:55:05 and came back unread in Bento's inbox at 12:55:39. Bento went on showing "Waiting for Google Messages: archiving this", and by 12:57:10 the conversation was gone from Google's list and in its Archived list, holding the new text. Bento still showed it unread in the inbox more than a minute later.
@@ -67,4 +67,4 @@
 - The self-conversation is in the inbox in Bento and in Google, with no label. Before the run it was in Bento's Trash and archived in Google.
 - This run's test texts, one picture and one text file remain in it, with one reaction.
 - The unsent forward draft was discarded.
-- The run's Messages tab is left open, because it is now the only one Bento has.
+- The run's Messages tab was gone by the B9 re-score. The one opened for the re-score is left open, because it is now the only one Bento has.
