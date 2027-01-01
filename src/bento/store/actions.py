@@ -23,11 +23,13 @@ from ._constants import (
     ACTION_PICKUP,
     ACTION_REPORT_TIMEOUT,
     ACTION_RETRY_WINDOW,
+    ACTION_UNDO_WINDOW,
     GMAIL_LABEL_LEARN_MAX,
     RESERVED_LABEL_PATHS,
     recent_ts,
 )
 from ._rows import _CHAT_SOURCES, _action_retry_backoff, failure_counts, slack_conv_from_permalink
+from .gmail_drafts import new_gmail_id
 
 #: The error of a try the extension never reported on, and of a Messages mirror probe that clicked nothing.
 _NO_REPORT = "no report from the extension"
@@ -258,9 +260,10 @@ class ActionsMixin(_Base):
         holds the lock and commits."""
         action, thread_id = str(row["action"]), str(row["thread_id"])
         was = json.loads(row["undo"] or "{}")
-        if action == "react" and thread_id.startswith(("messenger:", "slack:", "linkedin:")):
+        if action == "react" and thread_id.startswith(("messenger:", "slack:", "linkedin:", "gmail:")):
             # A newer reaction on the message replaces this one, whatever its emoji: the older one tried again after
-            # it would undo it (a2899, a2915). Elsewhere each emoji is a reaction of its own.
+            # it would undo it (a2899, a2915), or in Gmail stay beside it for good (a2902). Elsewhere each emoji is
+            # a reaction of its own.
             newer = self._conn.execute(
                 "SELECT id, state, undo, prior FROM actions WHERE thread_id = ? AND id > ? AND action = 'react'"
                 " AND state IN ('queued', 'sent', 'done') AND result != 'superseded'"
@@ -658,7 +661,9 @@ class ActionsMixin(_Base):
         For Messenger, a reaction lives ONLY on Messenger -- there is no Bento-local state to change -- so this
         just records the action and, when the mirror is on, queues it (rides dry_run until confirmed, like the other
         Messenger writes). ``remove`` queues an un-react (toggle Scott's own reaction off) rather than an add; the emoji
-        still names which reaction to clear (batch 10). Returns None for an unknown emoji, a thread with no
+        still names which reaction to clear (batch 10). Gmail can't change or take back a reaction once it is sent, so
+        one to Gmail waits out ACTION_UNDO_WINDOW first, and another picked meanwhile goes in its place (a2902).
+        Returns None for an unknown emoji, a thread with no
         messages, or a thread of another source. The payload (which message, which emoji, add-or-remove) rides in
         ``undo`` for the extension to read back."""
         messenger_mirror = bool((self.get_settings().get("messenger_mirror") or {}).get("enabled", False))
@@ -680,8 +685,7 @@ class ActionsMixin(_Base):
             # message to react to until the conversation is opened, so refuse it (a2820).
             if source == "linkedin" and source_message_id.startswith("L"):
                 return None
-            # Gmail reactions are add-only: there is no native remove/change of a sent reaction. A remove
-            # before anything is sent is a cancel the UI handles inside Bento's undo window, never queued here.
+            # Gmail reactions are add-only: there is no native remove/change of a sent reaction.
             if source == "gmail" and remove:
                 return {"refused": "Gmail can't remove a sent reaction"}
             # Gmail (offered is None) takes any single emoji; the fixed-set sources gate on membership.
@@ -709,14 +713,18 @@ class ActionsMixin(_Base):
             shown = apply_own_reaction(prior, emoji, remove, source)
             react = {"source_message_id": source_message_id, "emoji": emoji, "remove": bool(remove), **place}
             restore = prior
-            if source in ("slack", "linkedin"):
+            if source in ("slack", "linkedin", "gmail"):
                 replaces = [] if remove else own_reactions_replaced(prior, emoji, source)
                 react["replaces"], restore = self._replace_reacts_locked(thread_id, react, replaces, prior, now)
+            due = ""
+            if source == "gmail":
+                react["gmail_id"] = new_gmail_id()
+                due = (datetime.fromisoformat(now) + ACTION_UNDO_WINDOW).isoformat()
             undo = {"react": react, "reactions_restore": {full_mid: restore}}
             cur = self._conn.execute(
                 "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
-                " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (actor, "react", thread_id, account, json.dumps([]), json.dumps(undo), state, now, now),
+                " undo, state, retry_after, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (actor, "react", thread_id, account, json.dumps([]), json.dumps(undo), state, due, now, now),
             )
             action_id = cur.lastrowid
             self._conn.because(f"action {action_id}")
@@ -733,16 +741,17 @@ class ActionsMixin(_Base):
             "emoji": emoji,
             "remove": bool(remove),
             "state": state,
+            "due": due,
         }
 
     def _replace_reacts_locked(
         self, thread_id: str, react: dict[str, Any], replaces: list[str], prior: str, now: str
     ) -> tuple[list[str], str]:
-        """Have a new Slack or LinkedIn reaction stand in for those on the same message that haven't landed. Those
-        still waiting are dropped. One on its way may or may not land, so like them it goes in what the new one takes
-        off at the source, and so does whatever it was itself to take off. Returns those emoji, ``replaces`` included,
-        and the reactions to go back to should the source refuse: what was there before the oldest one dropped. The
-        caller holds the lock."""
+        """Have a new Slack, LinkedIn or Gmail reaction stand in for those on the same message that haven't landed.
+        Those still waiting are dropped. One on its way may or may not land, so like them it goes in what the new one
+        takes off at the source (Gmail can't), and so does whatever it was itself to take off. Returns those emoji,
+        ``replaces`` included, and the reactions to go back to should the source refuse: what was there before the
+        oldest one dropped. The caller holds the lock."""
         waiting = self._conn.execute(
             "SELECT id, state, undo FROM actions WHERE thread_id = ? AND action = 'react'"
             " AND state IN ('queued', 'sent') AND json_extract(undo, '$.react.source_message_id') = ? ORDER BY id DESC",
@@ -992,6 +1001,22 @@ class ActionsMixin(_Base):
             entry["source"] = "slack"
             entry["slack_conv_id"] = conv
 
+    def _react_fields(self, entry: dict[str, Any], react: dict[str, Any]) -> None:
+        """Dress a queued reaction with the message and emoji it is for (kept in undo at queue time), so the
+        extension can find the bubble and pick the reaction. ``remove`` takes Scott's own off instead. In place."""
+        entry.update(
+            source_message_id=str(react.get("source_message_id") or ""),
+            emoji=str(react.get("emoji") or ""),
+            remove=bool(react.get("remove")),
+            # Slack's: the conversation and thread the message is in, and his own reactions this one replaces.
+            slack_conv_id=str(react.get("slack_conv_id") or ""),
+            slack_root_ts=str(react.get("slack_root_ts") or ""),
+            replaces=list(react.get("replaces") or []),
+        )
+        if self._gmail_thread_id(entry["thread_id"]) is not None:
+            # Without this the worker takes it for a Messenger reaction, which no Gmail tab answers (a2902).
+            entry.update(source="gmail", gmail_id=str(react.get("gmail_id") or ""))
+
     def pending_actions(self, account: str, reacts: bool | None = None) -> list[dict[str, Any]]:
         """Queued actions for one account, marked 'sent' as they are handed out so the same
         action is not applied twice. Each carries the Gmail thread ids to action, and -- for item 6
@@ -1089,20 +1114,8 @@ class ActionsMixin(_Base):
                 entry["linkedin_thread_id"] = li_tid
             # Slack archive/unarchive mirror: conversations.close/open for a DM or group DM (see _slack_mirror_field).
             self._slack_mirror_field(entry)
-            # A react names the target message and emoji (stashed in undo at queue time) so the
-            # extension can find the bubble and pick the reaction.
             if entry["action"] == "react":
-                react = undo.get("react") or {}
-                entry["source_message_id"] = str(react.get("source_message_id") or "")
-                entry["emoji"] = str(react.get("emoji") or "")
-                # remove=True un-reacts (clicks Scott's own checked emoji off); default add.
-                # The rest is Slack's: the conversation and thread the message is in, and his own this replaces.
-                entry.update(
-                    remove=bool(react.get("remove")),
-                    slack_conv_id=str(react.get("slack_conv_id") or ""),
-                    slack_root_ts=str(react.get("slack_root_ts") or ""),
-                    replaces=list(react.get("replaces") or []),
-                )
+                self._react_fields(entry, undo.get("react") or {})
             # The Gmail ids already known for every label path the action adds or removes.
             entry["label_ids"] = {
                 p: known_ids[p] for p in (*entry.get("add_labels", []), *entry["remove_labels"]) if p in known_ids

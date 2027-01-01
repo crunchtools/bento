@@ -206,3 +206,33 @@ test("labelling a row with no conversation open changes the row and touches no t
   assert.equal(p.drawn.bar, null);
   assert.equal(p.drawn.bodies, 0);
 });
+
+for (const search of [false, true]) {
+  test(`a reaction the site refuses goes back on the open conversation (${search ? "search" : "list"}, a2902)`, async () => {
+    const p = page({ search });
+    const [one, two] = p.sandbox.currentThread.messages;
+    one.reactions = [{ emoji: "\u{1F389}", count: 1, mine: true }];
+    two.reactions = [{ emoji: "\u2764", count: 2 }];
+    p.server = (url) => (url.startsWith("/api/actions/failures")
+      ? { cursor: "c", failures: [{ id: 9, action: "react", thread_id: TID, result: "HTTP 400" }] }
+      : { thread_id: TID, labels: [], messages: [{ message_id: "m1", reactions: [] }] });
+    await p.run("pollActionFailures()");
+    assert.deepEqual(one.reactions, []);
+    assert.equal(two.reactions.length, 1); // not in the answer (an older page), so left alone
+    assert.equal(p.drawn.bodies, 1);
+    assert.match(p.toasts.at(-1).text, /restored/);
+    assert.equal(p.reloads, search ? 0 : 1);
+  });
+}
+
+test("a refused reaction on another conversation leaves the open one alone (a2902)", async () => {
+  const p = page();
+  const asked = [];
+  p.server = (url) => {
+    asked.push(url);
+    return { cursor: "c", failures: [{ id: 9, action: "react", thread_id: "gmail:T2", result: "no" }] };
+  };
+  await p.run("pollActionFailures()");
+  assert.equal(asked.length, 1);
+  assert.equal(p.drawn.bodies, 0);
+});

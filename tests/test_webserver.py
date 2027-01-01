@@ -1762,8 +1762,19 @@ def test_gmail_react_endpoint_takes_any_emoji_and_refuses_a_remove(app: BentoApp
     )
     good = json.dumps({"thread_id": "gmail:t1", "source_message_id": "gm1", "emoji": "🦄"})
     assert app.handle("POST", "/api/messenger/react", None, good.encode()).status == 200
+    # It waits out the undo window, and the extension is woken when that ends, not before (a2902).
+    assert store.pending_actions("someone@example.com") == []
+    [wake] = app._sync._alarms
+    assert 6 < wake - time.monotonic() <= 8
+    app._sync._alarms.clear()
+    store._conn.execute("UPDATE actions SET retry_after = ''")
+    store._conn.commit()
     [pending] = store.pending_actions("someone@example.com")
     assert pending["action"] == "react" and pending["emoji"] == "🦄"
+    # Refused, it is tried again at once, so the word that it failed doesn't take minutes.
+    report = {"results": [{"id": pending["id"], "turn": pending["turn"], "ok": False, "error": "HTTP 400"}]}
+    assert app.handle("POST", "/api/actions/report", None, json.dumps(report).encode()).status == 200
+    assert len(app._sync._alarms) == 1
     remove = json.dumps({"thread_id": "gmail:t1", "source_message_id": "gm1", "emoji": "🦄", "remove": True})
     resp = app.handle("POST", "/api/messenger/react", None, remove.encode())
     assert resp.status == 409

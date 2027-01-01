@@ -9,6 +9,8 @@ row control but does not click) until dry_run is turned off; disabling the mirro
 from __future__ import annotations
 
 import json
+import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -17,7 +19,7 @@ import pytest
 
 from bento.eml import IngestMessage
 from bento.models import MESSENGER_ACCOUNT
-from bento.store import CountScope, Store
+from bento.store import ACTION_MAX_ATTEMPTS, CountScope, Store
 from bento.webserver import BentoApp
 
 _CID = "7700441122"
@@ -587,6 +589,71 @@ def _gmail_bubble(mid: str, thread: str) -> IngestMessage:
     )
 
 
+def _end_undo_window(store: Store) -> None:
+    """Have every action waiting out its time go out now."""
+    store._conn.execute("UPDATE actions SET retry_after = '' WHERE state = 'queued'")
+    store._conn.commit()
+
+
+def _shown(store: Store, thread: str) -> list[str]:
+    detail = store.get_thread(f"gmail:{thread}")
+    assert detail is not None
+    return [str(r["emoji"]) for r in detail.messages[0].reactions]
+
+
+def test_gmail_react_is_handed_out_as_gmails(store: Store) -> None:
+    # a2902: unmarked, the worker asked the Gmail tab for a Messenger reaction and nothing answered.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1")])
+    assert store.queue_messenger_react("gmail:19c1", "19c2", "🎉") is not None
+    _end_undo_window(store)
+    [entry] = store.pending_actions("someone@example.com")
+    assert (entry["source"], entry["thread_id"], entry["source_message_id"]) == ("gmail", "gmail:19c1", "19c2")
+    assert re.fullmatch(r"msg-a:r\d+", entry["gmail_id"])
+    # Tried again, it names the same message in Gmail.
+    store.hold_action_not_ready(entry["id"], "react timed out", turn=entry["turn"])
+    _end_undo_window(store)
+    [again] = store.pending_actions("someone@example.com")
+    assert again["gmail_id"] == entry["gmail_id"]
+
+
+def test_gmail_react_changed_in_the_undo_window_goes_out_once_as_the_last_pick(store: Store) -> None:
+    # a2902: Gmail can't change a sent reaction, so it waits, and the changed one takes its place.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1")])
+    first = store.queue_messenger_react("gmail:19c1", "19c2", "👍")
+    assert first is not None and first["due"] > datetime.now(UTC).isoformat()
+    assert store.pending_actions("someone@example.com") == []
+    second = store.queue_messenger_react("gmail:19c1", "19c2", "🎉")
+    assert second is not None
+    assert _shown(store, "19c1") == ["🎉"]
+    _end_undo_window(store)
+    [entry] = store.pending_actions("someone@example.com")
+    assert (entry["id"], entry["emoji"]) == (second["id"], "🎉")
+    # Refused for good, Bento goes back to before the first pick, which Gmail never had either.
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        store.complete_action(second["id"], ok=False, error="HTTP 400")
+        store.pending_actions("someone@example.com")
+    assert [f["id"] for f in store.failed_actions_since("")] == [second["id"]]
+    assert _shown(store, "19c1") == []
+
+
+def test_gmail_react_that_missed_gives_way_to_a_newer_one(store: Store) -> None:
+    # The first was with the tab when he changed it, then didn't land: it isn't tried again beside the second.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1")])
+    store.queue_messenger_react("gmail:19c1", "19c2", "👍")
+    _end_undo_window(store)
+    [first] = store.pending_actions("someone@example.com")
+    second = store.queue_messenger_react("gmail:19c1", "19c2", "🎉")
+    assert second is not None
+    store.hold_action_not_ready(first["id"], "no response from tab", turn=first["turn"])
+    _end_undo_window(store)
+    [entry] = store.pending_actions("someone@example.com")
+    assert entry["id"] == second["id"]
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        store.complete_action(second["id"], ok=False, error="HTTP 400")
+        store.pending_actions("someone@example.com")
+    assert _shown(store, "19c1") == []
+
+
 def test_gmail_react_takes_any_single_emoji_and_queues_it(store: Store) -> None:
     # S21: Gmail is not a fixed offered set -- any one emoji grapheme is accepted and queued for the
     # extension's sync send, even one no other source offers.
@@ -596,6 +663,7 @@ def test_gmail_react_takes_any_single_emoji_and_queues_it(store: Store) -> None:
     assert summary is not None
     assert summary["action"] == "react"
     assert summary["state"] == "queued"
+    _end_undo_window(store)
     pending = store.pending_actions("someone@example.com")
     assert len(pending) == 1 and pending[0]["action"] == "react"
     # A string that is not exactly one emoji is refused outright.

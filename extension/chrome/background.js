@@ -915,8 +915,7 @@ async function applyForAccount(tabId, address, oneByOne = false) {
   }
   if (!actions.length) return;
   // A react is a message-level write with its own content-script handler, so each goes out on
-  // BENTO_REACT_MESSENGER / _MESSAGES and is reported on its own; the row-menu actions (archive/unread/mute/delete/spam)
-  // ride BENTO_APPLY_ACTIONS. Only Messenger and Messages queue reacts.
+  // BENTO_GMAIL_REACT / BENTO_REACT_MESSAGES and is reported on its own; the rest ride BENTO_APPLY_ACTIONS.
   const reacts = actions.filter((a) => a.action === "react");
   const rest = actions.filter((a) => a.action !== "react");
   for (const react of reacts) await reportActionResults(stampTurns(await sendReact(tabId, react), [react]));
@@ -1072,15 +1071,15 @@ function injectMessenger(tabId) {
   });
 }
 
-// Ask the Messenger or Messages tab to react to one message; resolve a single per-action result. A missing tab
+// Ask the Messenger, Messages or Gmail tab to react to one message; resolve a single per-action result. A missing tab
 // or timeout resolves as failed on Messenger (no retry: a react never double-fires). The Messages page reads
 // whether the reaction is already there before pressing, so there a miss is safely held and asked again. dry_run rides through so the content
 // script finds and verifies the emoji without clicking.
 function sendReact(tabId, action) {
   const texts = action.source === "messages";
   const gmail = action.source === "gmail";
-  // A transport miss is held (retry) for the sources whose tab may just be busy or reloading; Gmail reacts
-  // through its sync service, so a miss there retries too.
+  // A transport miss is held (retry) for the sources whose tab may just be busy or reloading. Gmail's is too: each
+  // try names the same message (gmail_id), so one that landed unheard isn't a second reaction.
   const retry = texts || gmail;
   const reactType = gmail ? "BENTO_GMAIL_REACT" : texts ? "BENTO_REACT_MESSAGES" : "BENTO_REACT_MESSENGER";
   return new Promise((resolve) => {
@@ -1091,12 +1090,14 @@ function sendReact(tabId, action) {
       resolve([{ id: action.id, ok: false, retry: retry, error: "react timed out" }]);
     }, texts ? MESSAGES_ACTION_MS : ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS);
     const react = {
-      thread_id: action.thread_id,
+      // The Gmail page knows a conversation by its bare id, like the message.
+      thread_id: gmail ? String(action.thread_id || "").replace(/^gmail:/, "") : action.thread_id,
       source_message_id: action.source_message_id,
       emoji: action.emoji,
       dry_run: action.dry_run,
       remove: action.remove,
     };
+    if (gmail) react.gmail_id = action.gmail_id;
     chrome.tabs.sendMessage(tabId, { type: reactType, react: react }, (resp) => {
       if (done) return;
       done = true;

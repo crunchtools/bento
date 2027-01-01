@@ -636,9 +636,9 @@ function draftRequest(req, now) {
     // reply-style message carrying the emoji, captured live (spec 003 §4, S21). Op 2 is that message -- the
     // length-78 shape a reply uses, with [70] the emoji and [74]=4, Gmail's reaction marker; op 3 marks the
     // thread (^io_re, ^io_fwd) over the parent. One POST, like a reply. There is NO remove op: Gmail offers
-    // none (clicking your own chip only re-syncs the view), so the server refuses a Gmail un-react; a remove
-    // inside Bento's undo window is a cancel before this ever runs. req: {thread, parent, emoji, from, name},
-    // ids decimal.
+    // none (clicking your own chip only re-syncs the view), so the server refuses a Gmail un-react, and
+    // holds a new one for Bento's undo window first. req: {thread, parent, emoji, from, name, gmail_id}, thread
+    // and parent decimal. ``gmail_id`` is the message id Bento chose (msg-a:r<n>), the same on every try.
 
     // GUESS (a2850): op 3's exact label nesting and the reaction message id were read from an elided capture;
     // op 2's [70]/[74]/emoji are from the capture verbatim. The manual-QA B7 run confirms the whole shape.
@@ -646,10 +646,11 @@ function draftRequest(req, now) {
       var thread = nativeId("thread", req.thread);
       var parent = nativeId("msg", req.parent);
       var now = Date.now();
-      var number = BigInt(now).toString(36);
+      var id = /^msg-a:r\d+$/.test(req.gmail_id || "") ? req.gmail_id : "msg-a:r" + now;
+      var number = BigInt(id.slice(7)).toString(36);
       var nullArray = function (n) { return new Array(n).fill(null); };
       var message = nullArray(78);
-      message[0] = "msg-a:r" + now;
+      message[0] = id;
       message[1] = [1, req.from, req.name || ""].concat(nullArray(6), [req.from]);
       message[6] = now;
       message[8] = [null, [[0, req.emoji]], null, null, null, null, 1];

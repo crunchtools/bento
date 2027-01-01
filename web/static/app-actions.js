@@ -581,6 +581,20 @@
     }, 3000);
   }
 
+  // Reactions the source refused and the server took back: show what the open conversation has now (a2902). Only
+  // the conversation itself draws them, and nothing else rereads it while it stays open.
+  async function showServerReactions(threadIds) {
+    const open = currentThread && currentThread.thread_id;
+    if (!open || threadIds.indexOf(open) === -1) return;
+    const fresh = await getJSON("/api/threads/" + encodeURIComponent(open));
+    if (!currentThread || currentThread.thread_id !== open) return;
+    const byId = new Map((fresh.messages || []).map(function (m) { return [m.message_id, m.reactions]; }));
+    (currentThread.messages || []).forEach(function (m) {
+      if (byId.has(m.message_id)) m.reactions = byId.get(m.message_id);
+    });
+    setViewMode(viewMode);
+  }
+
   // Poll for actions the source refused (server already rolled Bento back); toast and refresh. Covers Gmail
   // AND the Messenger/Messages mirror (a mute/archive/… the extension couldn't actuate), so the wording is
   // source-neutral -- the failure must surface whatever the source (a2795 M19).
@@ -601,8 +615,10 @@
         );
         const relabels = failures.filter(function (f) { return f.action === "relabel" || f.action === "delabel"; });
         await showServerLabels(relabels.map(function (f) { return f.thread_id; }));
-        // Refused labels are already put right where they show, and loadThreads would leave a search.
-        if (!searchMode || relabels.length < n) loadThreads();
+        const reacts = failures.filter(function (f) { return f.action === "react"; });
+        // Refused labels and reactions are put right where they show, and loadThreads would leave a search.
+        if (!searchMode || relabels.length + reacts.length < n) loadThreads();
+        await showServerReactions(reacts.map(function (f) { return f.thread_id; }));
       }
     } catch (err) { console.warn("Bento: action-failure poll failed", err); }
   }

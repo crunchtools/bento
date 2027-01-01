@@ -378,7 +378,7 @@ class ActionsMixin(_Base):
         if "refused" in summary:
             return _json(409, {"error": summary["refused"]}, origin)
         if summary["state"] == "queued":
-            self._wake_for([""])
+            self._wake_for([summary["due"]])
         return _json(200, {"reacted": summary}, origin)
 
     def _actions_pending(self, query: dict[str, list[str]]) -> Response:
@@ -463,13 +463,14 @@ class ActionsMixin(_Base):
                 summary = self._store.complete_action(raw_id, ok, err, gmail_labels, turn=turn)
             if summary is not None:
                 done += 1
-                self._wake_for_slack(summary)
+                self._wake_for_retry(summary)
         return _json(200, {"recorded": done}, origin)
 
-    def _wake_for_slack(self, summary: dict[str, Any]) -> None:
-        """Have a Slack action that didn't land tried again when it is due: nothing else looks at the queue for
-        minutes, and Scott expects it within seconds."""
-        if summary["state"] == "queued" and summary["thread_id"].startswith("slack:"):
+    def _wake_for_retry(self, summary: dict[str, Any]) -> None:
+        """Have a Slack action or a Gmail reaction that didn't land tried again when it is due: nothing else looks at
+        the queue for minutes, and Scott expects it, or the word that it failed, within seconds."""
+        gmail_react = summary["action"] == "react" and summary["thread_id"].startswith("gmail:")
+        if summary["state"] == "queued" and (gmail_react or summary["thread_id"].startswith("slack:")):
             self._wake_for([summary.get("due", "")])
 
     def _bodies_pending(self, query: dict[str, list[str]]) -> Response:

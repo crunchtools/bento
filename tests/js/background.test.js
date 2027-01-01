@@ -1275,6 +1275,32 @@ test("a reaction goes to the tab showing the chat, waits without one, and is nev
   assert.deepEqual([none[0], none[1].ok, none[1].retry], [[], false, true]);
 });
 
+test("a Gmail reaction asks the Gmail page, by its own ids, and is held when the page doesn't answer (a2902)", async () => {
+  // As /api/actions/pending hands it out (test_gmail_react_is_handed_out_as_gmails in test_messenger_actions.py).
+  const react = { id: 8, turn: 1, action: "react", source: "gmail", thread_id: "gmail:19c0000000000001",
+    source_message_id: "19c0000000000002", emoji: "\u{1F389}", remove: false, gmail_id: "msg-a:r42" };
+  const outcome = async (answer) => {
+    const { worker, reports } = loadApplyWorker([react]);
+    const asked = [];
+    worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+      if (message.type === "BENTO_PING") { cb({ ok: true }); return; } // the worker's own start-up check
+      asked.push([tabId, plain(message)]);
+      cb(message.type === "BENTO_GMAIL_REACT" ? answer : undefined); // the Gmail page knows no other reaction
+    };
+    await worker.applyForAccount(5, "you@example.com");
+    const [{ ok, retry }] = plain(reports)[0];
+    return { asked, ok, retry };
+  };
+  const landed = await outcome({ ok: true, retry: false, error: "" });
+  assert.deepEqual([landed.ok, landed.asked.length, landed.asked[0][0]], [true, 1, 5]);
+  const { type, react: sent } = landed.asked[0][1];
+  assert.equal(type, "BENTO_GMAIL_REACT");
+  assert.deepEqual([sent.thread_id, sent.source_message_id, sent.emoji, sent.gmail_id],
+    ["19c0000000000001", "19c0000000000002", "\u{1F389}", "msg-a:r42"]);
+  const quiet = await outcome(undefined);
+  assert.deepEqual([quiet.ok, quiet.retry], [false, true]);
+});
+
 // Drive learnLabelIds with a fake server and a fake Gmail tab; returns what was asked and posted.
 async function learnLabels(toLearn, tabAnswer) {
   const worker = loadWorkerRecording([]);

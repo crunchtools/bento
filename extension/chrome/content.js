@@ -2658,7 +2658,7 @@ var BENTO_ACTION_LABELS = {
       }
       // Gmail stamps the authenticated sender on the reaction send, so from/name only keep the payload
       // well-formed; the account address is this tab's own.
-      gm("react", { thread: reactThread, parent: reactParent, emoji: want.emoji,
+      gm("react", { thread: reactThread, parent: reactParent, emoji: want.emoji, gmail_id: want.gmail_id,
         from: currentAccountAddress(), name: "" }).then(function (resp) {
         sendResponse({ ok: resp.status === 200, retry: resp.status === 0, error: resp.error || "" });
       }, function (err) {

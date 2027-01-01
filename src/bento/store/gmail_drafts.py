@@ -28,6 +28,12 @@ _DRAFT_ID_BITS = 62
 _NS_PER_MS = 1_000_000
 
 
+def new_gmail_id() -> str:
+    """An id for a message Bento is about to write in Gmail. Gmail's own web client makes them up in this form, so
+    Bento knows it before it writes, and a second try names the same message."""
+    return f"msg-a:r{secrets.randbits(_DRAFT_ID_BITS) + 1}"
+
+
 def copied_words(draft: sqlite3.Row) -> str:
     """What a draft's Gmail copy carries, as stored with the copy: a copy is the draft's own only while this
     is the same for both, recipients included."""
@@ -59,8 +65,7 @@ class GmailDraftsMixin(_Base):
                 return copy is not None
             content = copied_words(draft)
             if copy is None:
-                # Gmail's own web client makes up a draft's id in this form, so Bento knows it before it writes.
-                gmail_id = f"msg-a:r{secrets.randbits(_DRAFT_ID_BITS) + 1}"
+                gmail_id = new_gmail_id()
                 self._conn.execute(
                     "INSERT INTO gmail_drafts (draft_id, account, gmail_thread_id, gmail_id, content)"
                     " VALUES (?, ?, ?, ?, ?)",

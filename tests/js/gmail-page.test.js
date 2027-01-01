@@ -627,6 +627,16 @@ test("a Gmail reaction is sent as one reply-style message carrying the emoji (a2
   assert.equal(message[74], 4); // Gmail's reaction marker
 });
 
+test("a Gmail reaction tried again names the same message, so it can't be a second reaction (a2902)", async () => {
+  const page = gmailPage({ mail: conversation("^i"), find: () => true });
+  const react = { thread_id: T, source_message_id: M1, emoji: "🎉", gmail_id: "msg-a:r123456789012" };
+  await page.ask({ type: "BENTO_GMAIL_REACT", react });
+  await page.ask({ type: "BENTO_GMAIL_REACT", react });
+  const sent = page.posts.map((p) => p[1][0][0][1][1][1][0][0]);
+  assert.deepEqual(sent.map((m) => m[0]), ["msg-a:r123456789012", "msg-a:r123456789012"]);
+  assert.equal(sent[0][15], sent[1][15]); // the Message-ID too
+});
+
 test("a Gmail react dry-run reports availability without sending, and a remove is refused (a2850 S21)", async () => {
   const page = gmailPage({ mail: conversation("^i"), find: () => true });
   // No Add-reaction button on the target message -> unavailable; a dry-run never POSTs.
