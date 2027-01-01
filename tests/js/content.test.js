@@ -436,7 +436,7 @@ test("pickControl: the last text match wins (footer controls sit after per-messa
   assert.deepEqual(pickControl(dupes, "reply"), { index: 1, kind: "reply", fallback: false });
 });
 
-const { confirmMutate, gmailWindowQuery, gmailFolders, draftHtml, sameText, recipients, sendProblem, fitSource } = require("../../extension/chrome/content.js");
+const { confirmMutate, gmailWindowQuery, gmailFolders, draftHtml, sameText, recipients, mailtoLink, sendProblem, fitSource } = require("../../extension/chrome/content.js");
 
 // --- confirmMutate: whole-conversation Gmail actions (a2821 / GL-05) ---------
 // Gmail applies a label change only to the message ids named, so an archive must name EVERY message
@@ -500,6 +500,15 @@ test("recipients: each address once, and nothing at all when an entry isn't one"
   assert.deepEqual(recipients('"not@this.one" <ann@example.com>'), ["ann@example.com"]);
   assert.deepEqual(recipients(" "), []);
   for (const line of ["Kim", "ann@example.com, Kim", "ann@", "ann@example.com bob@example.com", "Ann <>"]) assert.equal(recipients(line), null);
+});
+
+test("mailtoLink: everyone is in a field Gmail decodes, and no address or subject can add a field", () => {
+  const link = mailtoLink({ to: '"Lee, Kim" <kim+a&bcc=eve@example.com>, o\'neil@example.com', cc: "Cy <cy@example.com>", subject: "A&B? #1 +é&bcc=eve@example.com" });
+  assert.ok(link.startsWith("mailto:?to=")); // Gmail drops a person named before the "?" in encoded form
+  const fields = [...new URLSearchParams(link.slice("mailto:?".length).replace(/\+/g, "%2B"))];
+  assert.deepEqual(fields, [["to", "kim+a&bcc=eve@example.com,o'neil@example.com"], ["cc", "cy@example.com"], ["subject", "A&B? #1 +é&bcc=eve@example.com"]]);
+  assert.equal(mailtoLink({ to: "ann@example.com", cc: "", subject: "" }), "mailto:?to=ann%40example.com&subject=");
+  assert.equal(mailtoLink({ to: "Kim", cc: "" }), "");
 });
 
 test("sendProblem: only exactly the people and the subject Bento shows may be sent", () => {

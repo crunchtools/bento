@@ -362,6 +362,15 @@ function bentoSamePeople(a, b) {
   return !!a && !!b && a.length === b.length && a.every(function (address) { return bentoHasAddress(b, address); });
 }
 
+// The link that has Gmail open a new message to these people, or "" when a line holds something that isn't an
+// address. Gmail decodes the fields after "?" but not the part before it, so To goes in as a field. Pure, node-tested.
+function bentoMailtoLink(draft) {
+  var to = bentoRecipients(draft.to), cc = bentoRecipients(draft.cc);
+  if (!to || !cc) return "";
+  return "mailto:?to=" + encodeURIComponent(to.join(",")) + (cc.length ? "&cc=" + encodeURIComponent(cc.join(",")) : "") +
+    "&subject=" + encodeURIComponent(draft.subject || "");
+}
+
 // Whether the draft in a compose (``shown``) is still exactly the copy Bento saved in Gmail (``held``): the same
 // draft, people, subject and words. Pure, node-tested.
 function bentoIsCopy(held, shown) {
@@ -2141,15 +2150,24 @@ var BENTO_ACTION_LABELS = {
   }
 
   // Open the compose the draft needs: resolves {body} with its body element, or {why} it couldn't.
-  // A new message uses Gmail's Compose button; a reply opens the thread (by clicking its list row,
-  // not the dead hash route) and presses Reply / Reply all / Forward on its latest message.
+  // A new message opens with its people already in it (see pressMailto), or empty from Gmail's Compose button
+  // if Gmail ignores that; a reply opens the thread (by clicking its list row, not the dead hash route) and
+  // presses Reply / Reply all / Forward on its latest message.
   function openCompose(draft, before) {
     if (draft.kind === "compose") {
+      var filled = pressMailto(bentoMailtoLink(draft));
       var button = q(document, '[gh="cm"]');
-      if (button) press(button);
-      else location.hash = location.hash.split("?")[0] + "?compose=new";
+      if (!filled && button) press(button);
+      else if (!filled) location.hash = location.hash.split("?")[0] + "?compose=new";
       return waitFor(function () { return q(document, COMPOSE_BODY); }, 9000).then(function (body) {
-        return body ? { body: body } : { why: "Gmail's compose window did not open" };
+        if (!body) return { why: "Gmail's compose window did not open" };
+        if (!filled) return { body: body };
+        // The people arrive a moment after the window does. Filling it before then would put them in twice.
+        return waitFor(function () {
+          var compose = composeWindow(body, composeOf(body) || body);
+          return bentoSamePeople(bentoRecipients(draft.to), shownIn(compose, "to")) &&
+            bentoSamePeople(bentoRecipients(draft.cc), shownIn(compose, "cc"));
+        }, 3000).then(function () { return { body: body }; });
       });
     }
     var hex = draft.gmail_thread_id || String(draft.thread_id || "").replace(/^gmail:/, "");
@@ -2160,6 +2178,30 @@ var BENTO_ACTION_LABELS = {
         return found && !found.el ? useOpenDraft(draft, found, before) : pressReply(draft, found);
       });
     });
+  }
+
+  // Press a mailto: link, as if it were one in an email: Gmail opens a new message with its people and subject set,
+  // in this tab, hidden or not. Returns whether Gmail took it. If it didn't, the link must not open by itself, since
+  // that would be a new tab; cancelling the press any earlier than window makes Gmail ignore it.
+  function pressMailto(href) {
+    var link = document.createElement("a");
+    var taken = true;
+    function last(event) {
+      if (event.target !== link || event.defaultPrevented) return;
+      taken = false;
+      event.preventDefault();
+    }
+    link.href = href;
+    document.body.appendChild(link);
+    window.addEventListener("click", last);
+    try {
+      onlyUnseen();
+      link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window })); // press()'s can't be cancelled
+    } finally {
+      window.removeEventListener("click", last);
+      link.remove();
+    }
+    return taken;
   }
 
   // Press the Reply, Reply all or Forward ``control`` and wait for its box.
@@ -2261,10 +2303,21 @@ var BENTO_ACTION_LABELS = {
     return waitFor(function () { return q(compose, field); }, 3000);
   }
 
-  // Make one box hold exactly ``wanted``: take everyone out, then add them one at a time. Resolves false when
-  // the box can't be typed in. Whether it worked is judged later, from what Gmail then shows.
+  // Paste addresses into a box. Typing them fails in a tab Gmail loaded while hidden: it makes the chip for the
+  // first person it knows but leaves the words in the field too, and neither Enter nor blur clears them (a2906).
+  function pasteInto(input, addresses) {
+    onlyUnseen();
+    focusOn(input);
+    var clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", addresses.join(", "));
+    input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: clipboardData, bubbles: true, cancelable: true }));
+  }
+
+  // Make one box hold exactly ``wanted``: take everyone out, then paste them in. Resolves false when the box
+  // can't be changed, "untaken" when Gmail took nobody or left words in it. Who it took is judged before Send.
   function setRecipients(compose, name, wanted) {
-    if (bentoSamePeople(wanted, shownIn(compose, name))) return Promise.resolve(true);
+    function right() { return bentoSamePeople(wanted, shownIn(compose, name)); }
+    if (right()) return Promise.resolve(true);
     return recipientInput(compose, name).then(function (input) {
       if (!input) return false;
       var box = recipientBox(compose, name);
@@ -2280,25 +2333,9 @@ var BENTO_ACTION_LABELS = {
       }
       return clear().then(function (cleared) {
         if (!cleared) return false;
-        return wanted.reduce(function (chain, address) {
-          return chain.then(function (ok) {
-            if (!ok) return false;
-            focusOn(input);
-            setInputValue(input, address);
-            pressKey(input, "Enter", 13);
-            function took() { return bentoHasAddress(shownIn(compose, name) || [], address); }
-            // A hidden tab can let Enter go by with the address still typed; Gmail also takes one when the box
-            // loses focus.
-            return waitFor(took, 3000).then(function (done) {
-              // A chip with some other address is for the last look before Send to refuse.
-              if (done || !input.value.trim()) return true;
-              onlyUnseen();
-              input.dispatchEvent(new FocusEvent("blur"));
-              input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
-              return waitFor(function () { return took() || !input.value.trim(); }, 3000);
-            });
-          });
-        }, Promise.resolve(true)).then(function (ok) { return ok || "typed"; });
+        if (!wanted.length) return true;
+        pasteInto(input, wanted);
+        return waitFor(right, 3000).then(function () { return count() && !input.value.trim() ? true : "untaken"; });
       });
     });
   }
@@ -2308,10 +2345,10 @@ var BENTO_ACTION_LABELS = {
   // whose subject is changed, so a subject that already matches is left alone.
   function fillCompose(draft, compose, bodyEl) {
     return setRecipients(compose, "to", bentoRecipients(draft.to)).then(function (toOk) {
-      if (toOk === "typed") return "Gmail didn't take an address typed in To";
+      if (toOk === "untaken") return "Gmail didn't take the addresses for To";
       if (!toOk) return "To field not found or not editable (fields: " + fieldLabels(compose) + ")";
       return setRecipients(compose, "cc", bentoRecipients(draft.cc)).then(function (ccOk) {
-        if (ccOk === "typed") return "Gmail didn't take an address typed in Cc";
+        if (ccOk === "untaken") return "Gmail didn't take the addresses for Cc";
         if (!ccOk) return "Cc field not found or not editable (fields: " + fieldLabels(compose) + ")";
         var subject = q(compose, SUBJECT_FIELD);
         if (!subject) return "Subject field not found";
@@ -2657,6 +2694,7 @@ if (typeof module !== "undefined" && module.exports) {
     gmailSearchHash: bentoGmailSearchHash,
     pickControl: bentoPickControl,
     recipients: bentoRecipients,
+    mailtoLink: bentoMailtoLink,
     sendProblem: bentoSendProblem,
     isCopy: bentoIsCopy,
     gmailWindowQuery: bentoGmailWindowQuery,

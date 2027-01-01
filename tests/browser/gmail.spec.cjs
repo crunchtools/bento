@@ -1,7 +1,9 @@
 // Bento's Gmail send, run in a real browser against a stand-in for Gmail's page: who a message goes to, and
 // that Send is not pressed when that isn't exactly who Bento shows. The stand-in keeps recipients the way
 // Gmail does (read from it, a2821): a box per field, a chip per person, a reply's boxes folded behind a
-// one-line summary, Enter to add and Backspace to take out. It never reaches the real Gmail.
+// one-line summary, a paste to add and Backspace to take out. Words typed in a box stay there next to the chip they
+// make, and a mailto: link opens a new message whose people arrive a moment later, both as seen in a Gmail loaded
+// while hidden (a2906). It never reaches the real Gmail.
 const { test, expect } = require("@playwright/test");
 const fs = require("fs");
 const path = require("path");
@@ -12,14 +14,15 @@ const DRAFT = { id: 1, kind: "reply", source: "gmail", account: "me@example.com"
   to: "ann@example.com", cc: "", subject: "Re: Plans", body: "Sounds good" };
 
 // Runs in the page. ``open`` is the draft already in the conversation's reply box; ``stuck`` makes the boxes
-// ignore typing; ``swap`` is a wrong suggestion Gmail takes instead of what was typed; ``fixedSubject`` makes
+// ignore typing and pasting, ``unpasted`` only pasting; ``links`` is what Gmail does with a mailto: link: it "opens" it,
+// "ignores" it, or opens it "empty"; ``swap`` is a wrong suggestion Gmail takes instead of what was given; ``fixedSubject`` makes
 // the subject go back to Gmail's own; ``unlisted`` is the search the conversation is shown only after, "never" for
 // none; ``dead`` makes its row do nothing; ``controls`` are the reply buttons Gmail draws; ``deaf`` makes Send do
 // nothing. ``worker`` is Bento's: it "answers", "refuses" when asked about pressing Send, or is "gone". ``look`` is
 // when Scott opens the tab: once the reply box is "open", or as Bento asks to "press"; with ``types`` he types there.
 // ``edit`` is the body changing at that last moment. ``slow`` stops the page's own timers, as in a long-hidden tab.
 // ``again`` asks for the same message a second time while the first is under way.
-function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted, dead, controls, deaf, worker = "answers", look, types, edit, slow }) {
+function standIn({ thread, defaults, open, stuck, unpasted, links = "opens", swap, fixedSubject, unlisted, dead, controls, deaf, worker = "answers", look, types, edit, slow }) {
   if (dead || deaf || unlisted === "never") { // Bento waits these out: let the page's clock run ten times as fast
     const [now, later, began] = [Date.now, window.setTimeout, Date.now()];
     Date.now = () => began + (now() - began) * 10;
@@ -75,10 +78,15 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted, 
       box(name).addEventListener("keydown", (e) => {
         const chips = box(name).querySelectorAll('[role="option"]');
         if (stuck) return;
-        if (e.key === "Enter" && e.target === input && input.value) { chip(name, swap || input.value); input.value = ""; }
+        if (e.key === "Enter" && e.target === input && input.value) chip(name, swap || input.value);
         if (e.key !== "Backspace") return;
         if (e.target === input && !input.value) chosen = chips[chips.length - 1];
         else if (e.target !== input && chosen) { chosen.remove(); chosen = null; }
+      });
+      input.addEventListener("paste", (e) => {
+        if (stuck || unpasted) return;
+        e.preventDefault();
+        e.clipboardData.getData("text/plain").split(",").forEach((a) => chip(name, swap || a.trim()));
       });
     };
     typing("to");
@@ -120,7 +128,24 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted, 
     listed.remove();
     window.addEventListener("hashchange", () => { if (location.hash.includes(unlisted) && !main.children.length) main.append(listed); });
   }
-  document.querySelector('[gh="cm"]').addEventListener("click", () => window.compose({}, true));
+  document.querySelector('[gh="cm"]').addEventListener("click", () => { window.buttoned = true; window.compose({}, true); });
+  window.strays = []; // links left for Chrome to open, each a new tab
+  window.addEventListener("click", (e) => later(() => { if (e.target.href && !e.defaultPrevented) window.strays.push(e.target.href); }), true);
+  document.addEventListener("click", (e) => {
+    if (!/^mailto:/.test(e.target.href || "") || e.defaultPrevented || links === "ignores") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const fields = new URLSearchParams(e.target.href.split("?")[1]);
+    const list = (name) => (fields.get(name) || "").split(",").filter(Boolean).map((a) => swap || a);
+    window.compose({ subject: fields.get("subject") }, true);
+    const cell = document.querySelector('[role="dialog"]');
+    if (links === "empty") return;
+    later(() => {
+      if (list("cc").length) cell.querySelector("[aria-label^='Add Cc']").click();
+      ["to", "cc"].forEach((name) => list(name).forEach((a) => cell.querySelector(`div[name="${name}"] [role="listbox"]`)
+        .append(make(`<div role="option" data-hovercard-id="${a}">x</div>`))));
+    }, 400);
+  });
 }
 
 // Hand Bento's Gmail script one draft to send; {result, sent, discarded}: its answer, what Gmail sent, and the
@@ -176,11 +201,29 @@ test("a new message and a forward go to exactly their To and Cc too", async ({ p
   }
 });
 
+test("a new message opens with its people in it, and is filled in by hand when Gmail won't do that (a2906)", async ({ context }) => {
+  const draft = { kind: "compose", to: '"Lee, Kim" <kim+bento@example.com>, bob@example.com', cc: "cy@example.com", subject: "A&B? +1" };
+  await together(context, [
+    [draft, {}, undefined],
+    [draft, { unpasted: true }, undefined], // nothing but the link puts anyone in
+    [draft, { links: "ignores" }, true],
+    [draft, { links: "empty" }, undefined],
+  ], async (out, page, buttoned) => {
+    expect(sentTo(out)).toEqual([[["kim+bento@example.com", "bob@example.com"], ["cy@example.com"]]]);
+    expect(out.sent[0].subject).toBe("A&B? +1");
+    expect(await page.evaluate(() => [window.buttoned, window.strays])).toEqual([buttoned, []]);
+    await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
+  });
+});
+
 test("Send is not pressed when Gmail shows anyone else, or its recipients can't be read", async ({ context }) => {
   await together(context, [
     [{ to: "kim@example.com" }, { swap: "kimberly@example.com" }, /aren't the ones Bento shows/],
     [{}, { defaults: { to: ["ann@example.com"], bcc: ["eve@example.com"] } }, /aren't the ones Bento shows/],
     [{ to: "kim@example.com" }, { stuck: true }, /^To field not found or not editable/],
+    [{ kind: "compose", to: "kim@example.com" }, { swap: "kimberly@example.com" }, /aren't the ones Bento shows/],
+    [{ kind: "forward", to: "kim@example.com" }, { unpasted: true }, /^Gmail didn't take the addresses for To$/],
+    [{ cc: "kim@example.com" }, { unpasted: true }, /^Gmail didn't take the addresses for Cc$/],
     [{ to: "Kim" }, {}, /isn't an email address/],
     [{ to: "" }, {}, /nobody in To/],
   ], (out, _page, why) => notSent(out, why));
