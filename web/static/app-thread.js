@@ -514,7 +514,17 @@
       const img = el("img", "bento-msg__photo");
       img.src = p.url; // same-origin media endpoint; set as a property, never innerHTML
       img.loading = "lazy";
-      img.alt = "Photo"; // no caption text available
+      img.alt = p.name || "Photo";
+      if (p.opens) { // a Slack picture is also a file, which isn't listed again below: this is how it opens
+        const link = el("a", "bento-msg__photolink");
+        link.href = p.opens;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.title = p.name;
+        link.appendChild(img);
+        gallery.appendChild(link);
+        continue;
+      }
       gallery.appendChild(img);
     }
     if (gallery.childNodes.length) host.appendChild(gallery);
@@ -687,8 +697,8 @@
 
     const idblock = el("div", "bento-msg__idblock");
     const nameRow = el("div", "bento-msg__namerow");
-    const name = (m.from_name || "").trim();
     const addr = (m.from_address || "").trim();
+    const name = (m.from_name || "").trim() || (addr === "self" ? selfIdent.name || "me" : "");
     nameRow.appendChild(el("span", "bento-msg__name", name || addr || "(unknown sender)"));
     // Chat sources have no email addresses; from_address is only ever the internal "self" marker (or
     // a phone number for Messages), so never render it as an address (it would show "<self>" on

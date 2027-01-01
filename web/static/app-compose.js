@@ -217,10 +217,10 @@
   }
 
   // Re-fetch the open draft and repaint, so one that turned maybe_sent mid-edit shows its warning and new label
-  // without losing the editor (a2828). Safe to re-fill: the user's latest text was just saved to the server.
+  // without losing the editor (a2828).
   async function reloadOpenDraft() {
     const fresh = await getJSON("/api/drafts/" + currentDraft.id);
-    if (currentDraft && currentDraft.id === fresh.id) { currentDraft = fresh; fillEditorFields(fresh); }
+    if (currentDraft && currentDraft.id === fresh.id) { currentDraft = fresh; paintEditorMode(fresh); }
   }
 
   function fillEditorFields(d) {
@@ -228,6 +228,12 @@
     editorCc.value = d.cc || "";
     editorSubject.value = d.subject || "";
     editorBody.value = d.body || "";
+    paintEditorMode(d);
+  }
+
+  // Everything about the editor that follows from the draft's kind and account. An editor that is already open is
+  // repainted with this alone: what is in the fields by then is newer than any draft just read (a2922).
+  function paintEditorMode(d) {
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
     // Chat sources have no email recipient/subject fields. A NEW message whose source picks its recipient
     // (requires_picker: Slack, Google Messages, Messenger, LinkedIn) keeps To visible as a picker over known
@@ -320,7 +326,7 @@
         await loadRecipients(currentDraft.source, editorFrom.value);
         if (!currentDraft) return; // closed while the names loaded
       }
-      fillEditorFields(currentDraft);
+      paintEditorMode(currentDraft);
     }
     scheduleEditorSave();
   }
@@ -411,7 +417,7 @@
     // service's own New-message search; every other picker source must resolve to one existing conversation,
     // else the editor stays open (spec 003 §4.3, S10/D3).
     if (sendDescriptor.requires_picker && currentDraft.kind === "compose") {
-      await loadRecipients(fieldSource, currentDraft.account);
+      await loadRecipients(fieldSource, editorFrom.value); // the draft may not have caught up with From yet
       if (!currentDraft) return; // closed while the names loaded
       const target = pickerTargetNow(sendDescriptor);
       if (target.error) { showToast(target.error, "danger"); return; }
@@ -455,7 +461,7 @@
       if (bentoIsChatSource(saved.source) && saved.kind === "reply") showSendingReply(saved);
       closeEditor();
     } catch (err) {
-      showToast("Couldn't queue that send.", "danger");
+      showToast(err.reason ? "Not sent: " + err.reason + "." : "Couldn't queue that send.", "danger");
     } finally {
       editorSend.disabled = false;
     }

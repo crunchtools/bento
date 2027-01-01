@@ -792,6 +792,31 @@ test("scrape+enrich: a file-block image is captured as an attachment; emoji outs
   assert.equal(page.enrichOpts.cdn.test("https://files.slack.com/x"), true); // the Slack CDN gate was passed in
 });
 
+test("enrich: Slack is asked about each new DM message, and about a channel's only when it has a file (a2922)", async () => {
+  const told = async (o) => {
+    const places = [];
+    const page = slackPage({ ...o, api: { ...fakeApi({ [CHAN]: CHANNEL_KIND }), arrived: (list) => { places.push(...list); } } });
+    await page.enrich(page.scrape().messages);
+    return plain(places);
+  };
+  const withFile = drawn(REPLY);
+  withFile.append(new Node({ "data-qa": "message_file" }));
+  assert.deepEqual(await told({ conv: DM, sidebar: drawn(ROOT) }), [{ cid: DM, root: "", dm: true, ts: Number(ROOT) }]);
+  assert.deepEqual(await told({ conv: DM, sidebar: drawn(REPLY, linkTo(DM, REPLY, "?thread_ts=" + ROOT + "&cid=" + DM)) }),
+    [{ cid: DM, root: ROOT, dm: true, ts: Number(REPLY) }]);
+  assert.deepEqual(await told({ conv: CHAN, sidebar: new Node({}, [drawn(ROOT), withFile]) }),
+    [{ cid: CHAN, root: REPLY, dm: false, ts: Number(REPLY) }]);
+});
+
+test("scrape: a picture sent with no words, under a line of his own, is there and carries his name (a2922)", () => {
+  const grouped = new Node({ "data-qa": "message_container", "data-ts": REPLY }, [new Node({ "data-qa": "message_file" })]);
+  const page = slackPage({ conv: DM, api: fakeApi({}), sidebar: new Node({}, [
+    new Node({ "data-qa": "channel_name", text: "Jordan Example (you)" }),
+    new Node({ "data-qa": "user-button", "aria-label": "User: Jordan Example, away" }), grouped]) });
+  const [row] = plain(page.scrape().messages);
+  assert.deepEqual([row.from_name, row.from_address, row.to], ["Jordan Example", "self", "me"]);
+});
+
 test("mediaId: stable and colon-free for a Slack message's Nth attachment (a2850 S14)", () => {
   assert.equal(mediaId("1735241234.001200", 0), mediaId("1735241234.001200", 0));
   assert.notEqual(mediaId("1735241234.001200", 0), mediaId("1735241234.001200", 1));

@@ -151,6 +151,8 @@ function bentoSlackMediaId(sourceMessageId, index) {
   // count of images skipped (not on a capturable origin) for the counts-only diagnostic.
   var slackPhotoRefs = {};
   var slackPhotosSkipped = 0;
+  // Also by message id: where each one that Slack itself should be asked about is, for BentoSlackApi.arrived.
+  var slackPlaces = {};
 
   // Collapse an exact doubled string: Slack renders the sender name and the
   // timestamp with an offscreen a11y copy alongside the visible one, so a naive
@@ -487,6 +489,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
   function scrapeSlack() {
     slackPhotoRefs = {}; // this pass's attachment refs, rebuilt from the open conversation (S14)
     slackPhotosSkipped = 0;
+    slackPlaces = {};
     // Conversation name, tried from most to least specific.
     var channelName =
       text(q(document, '[data-qa="channel_name"]')) ||
@@ -535,9 +538,14 @@ function bentoSlackMediaId(sourceMessageId, index) {
         );
         // The message TEXT only, with paragraph/list breaks preserved.
         var bodyText = blockText(box);
+        // What Slack drew of its files. GUESS (a2850): the selectors are confirmed against a real image post in the
+        // manual-QA run.
+        var blocks = box.querySelectorAll(
+          '[data-qa="message_file"], [data-qa="file_image_thumbnail"], .p-file_image_thumbnail, .c-message_kit__attachments'
+        );
         // Grouped follow-on messages omit the sender; keep them if they have
-        // text, skip a box that has neither.
-        if (!fromName && !bodyText) continue;
+        // text or a file, skip a box that has none of these.
+        if (!fromName && !bodyText && !blocks.length) continue;
 
         // Own ts: unique per message, the de-dup key and the message id. Without one the message isn't in
         // Slack yet; it is collected once it is.
@@ -563,17 +571,18 @@ function bentoSlackMediaId(sourceMessageId, index) {
         var threadId = kind.type === "channel" ? paneRoot || place.root || tsStr : cid;
 
         var snippet = toSnippet(bodyText);
+        // Scott's own, where the page says so: in a self-DM every line is, even one it left without a name.
+        var own = selfDmTo === "me" || (!!fromName && fromName === loggedInUserName());
         var msg = {
           source: "slack",
           // Per-MESSAGE id = this message's own ts string (unique per message).
           source_message_id: tsStr || null,
           // Thread grouping id (see above).
           source_thread_id: threadId,
-          from_name: fromName,
+          from_name: fromName || (own ? loggedInUserName() : ""),
           // Best-effort "self" marker (so the server titles a DM by the other party); "" when the
-          // sender is unknown (follow-on) or isn't the logged-in user. In a self-DM EVERY line is
-          // Scott's own, so mark it self even on a follow-on the DOM left without a sender name.
-          from_address: (selfDmTo === "me" || (fromName && fromName === loggedInUserName())) ? "self" : "",
+          // sender is unknown (follow-on) or isn't the logged-in user.
+          from_address: own ? "self" : "",
           // Recipient line: "me" for a self-DM (the signal that keeps a note-to-self in the inbox),
           // otherwise left for the web-API backfill / server to resolve from the conversation members.
           to: selfDmTo,
@@ -602,21 +611,21 @@ function bentoSlackMediaId(sourceMessageId, index) {
 
         // Attachment capture (S14): the <img>s Slack drew inside this message's file blocks, keyed by the
         // message id for Bento.enrichPhotos to fetch and serve from /api/media. Scoped to the file blocks so
-        // emoji and avatars (which live elsewhere) are never captured as attachments. GUESS (a2850): the
-        // file-block selectors are confirmed against a real image post in the manual-QA run.
-        if (msg.source_message_id && box && box.querySelectorAll) {
-          var fileImgs = [];
-          var blocks = box.querySelectorAll(
-            '[data-qa="message_file"], [data-qa="file_image_thumbnail"], .p-file_image_thumbnail, .c-message_kit__attachments'
-          );
-          Array.prototype.forEach.call(blocks, function (b) {
-            var imgs = b.tagName === "IMG" ? [b] : (b.querySelectorAll ? b.querySelectorAll("img") : []);
-            Array.prototype.forEach.call(imgs, function (img) {
-              if (Bento.photoSrc(img, SLACK_CDN)) fileImgs.push(img);
-              else slackPhotosSkipped++;
-            });
+        // emoji and avatars (which live elsewhere) are never captured as attachments.
+        var fileImgs = [];
+        Array.prototype.forEach.call(blocks, function (b) {
+          var imgs = b.tagName === "IMG" ? [b] : b.querySelectorAll("img");
+          Array.prototype.forEach.call(imgs, function (img) {
+            if (Bento.photoSrc(img, SLACK_CDN)) fileImgs.push(img);
+            else slackPhotosSkipped++;
           });
-          if (fileImgs.length) slackPhotoRefs[msg.source_message_id] = fileImgs;
+        });
+        if (fileImgs.length) slackPhotoRefs[tsStr] = fileImgs;
+        // A channel can be busy and each of its messages is a read of its own, so there only for one with a file.
+        var inDm = kind.type !== "channel";
+        if (tsNum !== null && (inDm || blocks.length)) {
+          var root = inDm ? place.root : threadId;
+          slackPlaces[tsStr] = { cid: cid, root: root === tsStr && inDm ? "" : root, dm: inDm, ts: tsNum };
         }
 
         messages.push(msg);
@@ -1002,6 +1011,9 @@ function bentoSlackMediaId(sourceMessageId, index) {
   // sweep force-sends, which Slack never uses).
   function enrichSlack(rows) {
     var api = window.BentoSlackApi;
+    if (api && typeof api.arrived === "function") {
+      api.arrived(rows.map(function (row) { return slackPlaces[row.source_message_id]; }).filter(Boolean));
+    }
     var canMentions = !!(api && typeof api.resolveMentionsInText === "function");
     function fix(row, field) {
       if (!canMentions || !row || !row[field] || row[field].indexOf("<@") < 0) return null;

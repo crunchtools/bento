@@ -74,6 +74,7 @@ class DraftsMixin(_Base):
         "subject",
         "body",
         "slack_channel",
+        "slack_conv_id",
         "reply_to_message_id",
     )
 

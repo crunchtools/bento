@@ -2085,3 +2085,10 @@ path = "web/static/app-composer.js"
 pattern = "replyBar"
 justification = "Builds one element, the \"Replying to\" bar; inlining it into the box's redraw would bury the three lines that decide whether the bar changes at all."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/slack-api.js"
+pattern = "readArrivals"
+justification = "arrived() notes which conversations to read and starts one read at a time; readArrivals() is that read, which goes on for as long as more are noted. The same split as freshen() and lightRead() beside it."
+classification = "by_design"

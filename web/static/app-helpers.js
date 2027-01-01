@@ -431,15 +431,20 @@
     return postJSON2("POST", url, body);
   }
 
-  // POST/PATCH JSON and parse the JSON reply; throws on a non-2xx so callers can toast.
+  // POST/PATCH JSON and parse the JSON reply; throws on a non-2xx so callers can toast, with the server's own
+  // ``reason`` when it gave one.
   function postJSON2(method, url, body) {
     return fetch(url, {
       method: method,
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(body),
-    }).then(function (resp) {
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      return resp.json();
+    }).then(async function (resp) {
+      if (resp.ok) return resp.json();
+      const said = await resp.json().catch(function (err) { // not every refusal is JSON
+        console.warn("Bento: no reason came with HTTP " + resp.status, err);
+        return null;
+      });
+      throw Object.assign(new Error("HTTP " + resp.status), { reason: (said && said.error) || "" });
     });
   }
 

@@ -1685,6 +1685,7 @@ async function sendSlackDraft(draft) {
   if (sent.retry) sendAgainSoon();
   const isThread = /^\d+\.\d+$/.test(draft.slack_channel || "");
   if (!sent.ok || !draft.slack_conv_id || !(isThread || draft.slack_channel === draft.slack_conv_id)) return sent;
+  if (!isThread && /^#/.test(draft.to || "")) return sent; // Compose into a whole channel: only a DM is read back whole
   // Have it read back into Bento, and anything new with it. The conversation is written down first: the tab is
   // on its way back to where it was, and the page that takes the request may not be the last (slack-api.js
   // looks at what is written down each time it loads, and strikes it out). Only ids are kept, until they are read.

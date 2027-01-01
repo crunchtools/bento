@@ -417,6 +417,54 @@ test("light read: a DM someone has just written in is read back once, with its f
     { id: "F0DOC", name: "Plan", mime: "application/vnd.google-apps.document", size: 0, link: "", url: "" }]);
 });
 
+test("arrived: a message the page has just drawn is read from Slack at once, with its files and sender, and only once (a2922)", async () => {
+  const now = Date.now() / 1000;
+  const ts = (now - 60).toFixed(6);
+  const file = { id: "F0PIC", name: "cat.png", mimetype: "image/png", size: 12, url_private: "https://files.slack.com/files-pri/T0TEAM01-F0PIC/cat.png" };
+  const slack = loadApi(Object.assign({}, healthy, {
+    "conversations.history": () => ({ messages: [{ ts, user: "U0ALEX", text: "", files: [file] }] }),
+  }));
+  const place = { cid: "D0ABC123", root: "", dm: true, ts: Number(ts) };
+  const reading = slack.api.arrived([{ ...place, ts: now - 90 }, place]);
+  assert.equal(slack.api.reading(), true); // so a send doesn't take the page elsewhere meanwhile
+  await reading;
+  assert.equal(slack.api.reading(), false);
+  const [row, ...others] = slack.rows();
+  assert.equal(others.length, 0);
+  assert.deepEqual([row.source_thread_id, row.source_message_id, row.from_name, row.files[0].name], ["D0ABC123", ts, "Alex Rivera", "cat.png"]);
+  await slack.api.arrived([place]);
+  await slack.api.arrived([{ ...place, cid: "D0OLD", ts: now - 7200 }]); // history is the full read's
+  assert.equal(slack.calls.filter((m) => m === "conversations.history").length, 1);
+  assert.ok(!slack.calls.includes("search.messages"));
+});
+
+test("arrived: one in a thread is read from that thread, and a group DM's stays in the group DM (a2922)", async () => {
+  const ts = (Date.now() / 1000 - 60).toFixed(6);
+  const root = (Date.now() / 1000 - 600).toFixed(6);
+  const slack = loadApi(Object.assign({}, healthy, {
+    "conversations.info": () => ({ channel: { id: "C0GROUP", name: "general", is_channel: true } }), // as a grid says of either
+    "conversations.replies": (p) => ({ messages: [{ ts, thread_ts: p.ts, user: "U0ALEX", text: "hi" }] }),
+  }));
+  await slack.api.arrived([{ cid: "C0GROUP", root, dm: true, ts: Number(ts) }]);
+  await slack.api.arrived([{ cid: "C0CHAN", root: ts, dm: false, ts: Number(ts) }]);
+  assert.deepEqual(slack.rows().map((r) => [r.source_thread_id, r.chip]), [["C0GROUP", "Group DM"], [ts, "#general"]]);
+  assert.ok(!slack.calls.includes("conversations.history"));
+});
+
+test("arrived: when Slack won't answer, nothing is filed and the next one is still read (a2922)", async () => {
+  let down = true;
+  const ts = (Date.now() / 1000 - 60).toFixed(6);
+  const slack = loadApi(Object.assign({}, healthy, {
+    "conversations.history": () => (down ? unanswered() : { messages: [{ ts, user: "U0ALEX", text: "hi" }] }),
+  }));
+  const place = { cid: "D0ABC123", root: "", dm: true, ts: Number(ts) };
+  await slack.api.arrived([place]);
+  assert.deepEqual([slack.rows().length, slack.api.reading()], [0, false]);
+  down = false;
+  await slack.api.arrived([place]);
+  assert.equal(slack.rows().length, 1);
+});
+
 // As the worker writes down a send: one entry each.
 const noteSent = (slack, sent) => { slack.browser.stored["bentoSlackSent:" + sent.cid + ":" + sent.at] = sent; };
 

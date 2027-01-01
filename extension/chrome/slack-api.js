@@ -1398,16 +1398,25 @@
     return keys.filter(isDue).map(function (key) { return Object.assign({ key: key }, all[key]); });
   }
 
-  // Read the latest of one conversation, for what the searches don't show. ``sent.root`` is a channel thread's first
-  // message, "" for a DM or group DM. Resolves whether it could be read.
+  function kitFor(accountId, token) {
+    if (!_kits[accountId]) {
+      var meta = Object.create(null);
+      _kits[accountId] = { meta: meta, readTo: Object.create(null), nameOf: makeNameResolver(token), membersOf: makeMembersResolver(token, meta, null) };
+    }
+    return _kits[accountId];
+  }
+
+  // Read the latest of one conversation, for what the searches don't show. ``sent.root`` is a thread's first message, ""
+  // for a whole DM or group DM; ``sent.dm`` says a thread is in one of those. Resolves whether it could be read.
   async function readBack(sent, accountId, accountName, token, uid, kit, run) {
-    var meta = await channelMeta(kit.meta, null, sent.cid, token, !sent.root, run);
+    var inDm = !sent.root || sent.dm === true;
+    var meta = await channelMeta(kit.meta, null, sent.cid, token, inDm, run);
     if (!meta.type) { bump(run, "unfiled"); return false; }
     var answer = sent.root
       ? await call("conversations.replies", token, { channel: sent.cid, ts: sent.root, limit: 200,
         oldest: Math.floor((Date.now() - SENT_REPLIES_MS) / 1000) })
       : await call("conversations.history", token, { channel: sent.cid, limit: LIGHT_PAGE });
-    var members = sent.root ? null : await kit.membersOf(sent.cid);
+    var members = inDm ? await kit.membersOf(sent.cid) : null;
     ingest(accountId, accountName,
       await toRows(answer.messages || [], meta, sent.cid, sent.root || "", members, kit.nameOf, uid, run));
     return true;
@@ -1438,11 +1447,7 @@
       if (acct.guess || done[acct.id]) continue; // one token reads a whole grid
       done[acct.id] = true;
       var name = accountLabel(acct);
-      var kit = _kits[acct.id];
-      if (!kit) {
-        var meta = Object.create(null);
-        kit = _kits[acct.id] = { meta: meta, readTo: Object.create(null), nameOf: makeNameResolver(token), membersOf: makeMembersResolver(token, meta, null) };
-      }
+      var kit = kitFor(acct.id, token);
       var uid = await myUserId(token);
       var sent = (await sentConversations()).filter(function (s) { return s.account === acct.id; });
       for (var c = 0; c < sent.length; c++) {
@@ -1499,6 +1504,44 @@
       return freshen();
     });
     return _light;
+  }
+
+  // ---- What the page has just drawn ------------------------------------------
+  // The page shows a message as it is said, but not which files it has nor, on a line grouped under the one above it,
+  // who wrote it. So its conversation is read from Slack there and then, not at the next light read (a2922).
+  var _arrivals = Object.create(null); // thread root, or conversation id -> the newest { cid, root, dm, ts } to read for
+  var _arriving = null;
+  function arrived(places) {
+    places.forEach(function (place) {
+      var key = place.root || place.cid;
+      if (place.ts * 1000 < Date.now() - SENT_KEEP_MS) return; // history, which the full read has
+      if (!_arrivals[key] || _arrivals[key].ts < place.ts) _arrivals[key] = place;
+    });
+    if (!_arriving && Object.keys(_arrivals).length) {
+      _arriving = readArrivals().catch(function (err) {
+        console.warn("Bento: reading a new Slack message failed", err); // the next light read has it
+      }).then(function () { _arriving = null; });
+    }
+    return _arriving;
+  }
+
+  async function readArrivals() {
+    var team = signedInTeams()[0]; // the workspace open in this page
+    var acct = team && await accountFor(team);
+    if (!acct || acct.guess) return;
+    var run = { light: true, tally: {}, timeouts: timeouts };
+    var uid = await myUserId(team.token);
+    for (var keys; (keys = Object.keys(_arrivals)).length;) {
+      var place = _arrivals[keys[0]];
+      delete _arrivals[keys[0]];
+      var kit = kitFor(acct.id, team.token);
+      if (place.ts <= (kit.readTo[keys[0]] || 0)) continue;
+      try {
+        if (await readBack(place, acct.id, accountLabel(acct), team.token, uid, kit, run)) kit.readTo[keys[0]] = place.ts;
+      } catch (e) { giveUpIfStalled(run); bump(run, "arrived_failed"); }
+      bump(run, "arrived_read");
+    }
+    reportDiag(Object.assign({ slack_arrived: 1 }, run.tally));
   }
 
   var BACKFILL_THROTTLE_MS = 2 * 3600 * 1000; // at most one auto-backfill every 2h per browser.
@@ -1576,9 +1619,9 @@
 
   window.BentoSlackApi = {
     startedWith: window.Bento,
-    probe: probe, dryRun: dryRun, backfill: backfill, freshen: freshen, call: call, allTeams: allTeams, search: search,
+    probe: probe, dryRun: dryRun, backfill: backfill, freshen: freshen, arrived: arrived, call: call, allTeams: allTeams, search: search,
     // Whether a read is under way in this page, which taking the page elsewhere would cut off.
-    reading: function () { return !!(_running || _light); },
+    reading: function () { return !!(_running || _light || _arriving); },
     // What this page has settled about a conversation: its { type, chip }, or null when it hasn't yet.
     known: function (cid) { return _known[cid] || null; },
     settleType: settleType,

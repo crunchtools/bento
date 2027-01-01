@@ -38,7 +38,7 @@ function editor(ask) {
     document: { getElementById: (id) => (id === "editor-to-list" ? list : null), createElement: () => ({}) },
   }, pageGlobals));
   vm.runInContext(SOURCE, page);
-  vm.runInContext(`const fillForReal = fillEditorFields; fillEditorFields = scheduleEditorSave = function () {}; currentDraft = { id: 1, kind: "compose" };
+  vm.runInContext(`const fillForReal = fillEditorFields; const paintForReal = paintEditorMode; fillEditorFields = paintEditorMode = scheduleEditorSave = function () {}; currentDraft = { id: 1, kind: "compose" };
     accountKindByAddress = { fb: "messenger", li: "linkedin", mail: "gmail" };`, page);
   return {
     page,
@@ -189,7 +189,7 @@ test("compose (Slack): a strict picker keeps Send disabled until the To resolves
     editorStatus: {}, editorSend: send, EDITOR_TITLES: {},
   });
   page.page.document.getElementById = (id) => (id === "editor-to-list" ? page.list : { textContent: "" });
-  vm.runInContext("fillEditorFields = fillForReal; editorFrom.value = 'slk'; accountKindByAddress.slk = 'slack';", page.page);
+  vm.runInContext("fillEditorFields = fillForReal; paintEditorMode = paintForReal; editorFrom.value = 'slk'; accountKindByAddress.slk = 'slack';", page.page);
   await page.pick("slk"); // loads the Slack recipients and fills the fields
   vm.runInContext("fillEditorFields(currentDraft);", page.page);
   assert.equal(send.disabled, true, "no recipient picked yet -> Send disabled");
@@ -214,7 +214,7 @@ async function texting(names) {
     postJSON2: (method, url, body) => { patched.push(body.thread_id); return Promise.reject(new Error("far enough")); },
   });
   page.page.document.getElementById = (id) => ({ "editor-to-list": page.list, "editor-to-why": why }[id] || { textContent: "" });
-  vm.runInContext("fillEditorFields = fillForReal; accountKindByAddress.txt = 'messages'; accountKindByAddress.slk = 'slack';", page.page);
+  vm.runInContext("fillEditorFields = fillForReal; paintEditorMode = paintForReal; accountKindByAddress.txt = 'messages'; accountKindByAddress.slk = 'slack';", page.page);
   await page.pick("txt");
   return { page, send, label, why, patched,
     type: (to) => { page.page.editorTo.value = to; vm.runInContext("updatePickerSendState()", page.page); },
@@ -309,7 +309,7 @@ function openDraft(draft, answer, fresh = draft) {
     closed: () => { log.closed += 1; },
   });
   page.document.getElementById = () => ({});
-  vm.runInContext("fillEditorFields = fillForReal; closeEditor = closed; currentDraft = draft; editorFrom.value = draft.account; fillEditorFields(draft);", page);
+  vm.runInContext("fillEditorFields = fillForReal; paintEditorMode = paintForReal; closeEditor = closed; currentDraft = draft; editorFrom.value = draft.account; fillEditorFields(draft);", page);
   return Object.assign(log, { send: () => vm.runInContext("sendEditor()", page), save: () => vm.runInContext("saveEditor()", page),
     retry: (confirmed) => { page.confirmed = confirmed; return vm.runInContext("retryChatDraft(draft.id, confirmed)", page); } });
 }
@@ -350,6 +350,46 @@ test("editor: a draft that turned doubtful while open is not sent by a button th
   assert.match(page.toasts.pop(), /may already have been sent/);
   assert.match(page.status(), /may already have been sent/);
   assert.equal(page.label.textContent, "Send again (may arrive twice)");
+});
+
+test("compose: what is typed while another account's names load is kept (a2922)", async () => {
+  let answer;
+  const page = editor(() => new Promise((resolve) => { answer = resolve; }));
+  const field = () => ({ value: "", closest: () => ({}), setAttribute: () => null, removeAttribute: () => null });
+  Object.assign(page.page, { editorTo: field(), editorCc: field(), editorSubject: field(), editorBody: field(), editorStatus: {},
+    editorSend: { querySelector: () => ({}) } });
+  page.page.document.getElementById = (id) => (id === "editor-to-list" ? page.list : { textContent: "" });
+  vm.runInContext("fillEditorFields = fillForReal; paintEditorMode = paintForReal;", page.page);
+  const picked = page.pick("fb");
+  page.page.editorTo.value = "Ned Porter";
+  page.page.editorBody.value = "on my way";
+  answer(MESSENGER);
+  await picked;
+  assert.deepEqual([page.page.editorTo.value, page.page.editorBody.value], ["Ned Porter", "on my way"]);
+  assert.equal(page.page.editorTo.placeholder, "Who to message"); // and it did become a Messenger message
+});
+
+test("compose: Send looks the name up in the account now in From, saved yet or not (a2922)", async () => {
+  const urls = [];
+  const page = editor((url) => { urls.push(url); return byUrl(url); });
+  Object.assign(page.page, { editorTo: { value: "Ned Porter" }, editorSend: {}, postJSON2: () => Promise.reject(new Error("far enough")) });
+  vm.runInContext("currentDraft.account = 'mail'", page.page);
+  await page.pick("li");
+  await vm.runInContext("sendEditor()", page.page);
+  assert.match(urls.pop(), /source=linkedin&account=li$/);
+});
+
+test("editor: a send the server refuses says why, in the server's words (a2922)", async () => {
+  const refusing = (reason) => (method, url) => {
+    if (url.endsWith("/send")) throw Object.assign(new Error("HTTP 403"), { reason });
+    return holding(MAIL)(method, url);
+  };
+  const told = openDraft(MAIL, refusing("pick a conversation Bento already knows"));
+  await told.send();
+  assert.deepEqual([told.toasts, told.closed], [["Not sent: pick a conversation Bento already knows."], 0]);
+  const untold = openDraft(MAIL, refusing(""));
+  await untold.send();
+  assert.deepEqual(untold.toasts, ["Couldn't queue that send."]);
 });
 
 test("editor: a save refused because the message is on its way sends nothing more (a2828)", async () => {

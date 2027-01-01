@@ -291,14 +291,7 @@ class ThreadsMixin(_Base):
                     # worker fills it), and a one-line note of this message's attachments.
                     "summary": m.summary,
                     "attachments": m.attachments,
-                    # Each attached file by name, with the Bento url that opens it.
-                    "files": self._files_json(m),
-                    # Photos (Messages step 3): each stored media ref as a Bento-served url the reader
-                    # renders inline. The bytes come from Bento's own /api/media, never a Google CDN.
-                    "photos": [
-                        {"id": p["id"], "mime": p.get("mime", ""), "url": "/api/media?id=" + quote(p["id"], safe="")}
-                        for p in self._pictures(m)
-                    ],
+                    **self._attached_json(m),
                     "newsletter": self._newsletter_state(detail.account, m.message_id, m.source, m.from_address, m.eml),
                     "labels": [_chip_json(label) for label in self._store.labels_for_message(m.message_id)],
                 }
@@ -320,12 +313,23 @@ class ThreadsMixin(_Base):
             for n, (name, kept, link) in enumerate(named)
         ]
 
-    def _pictures(self, m: StoredMessage) -> list[dict[str, str]]:
-        """The pictures to draw in a message: a Slack one's own image files at full size once Bento has them, else
-        what was read off the page."""
-        images = {str(f["id"]): str(f["mime"]) for f in m.files if f["mime"] in SAFE_IMAGE_MIME_TYPES}
-        held = self._store.files_held(list(images))
-        return [{"id": "slack-" + i, "mime": mime} for i, mime in images.items() if i in held] or list(m.photos)
+    def _attached_json(self, m: StoredMessage) -> dict[str, list[dict[str, str]]]:
+        """``photos``, the pictures to draw in a message, each served by Bento itself, and ``files``, whatever else is
+        attached, by name. A Slack picture is a file too, so the picture carries that file's ``name`` and where it
+        ``opens``, and the list leaves it out (a2922). It is drawn from the file once Bento has it, and until then from
+        what was read off the page, which has a message's pictures in the order of its files."""
+        files = self._files_json(m)
+        images = [n for n, f in enumerate(m.files) if str(f["mime"]).startswith("image/")]
+        drawable = [n for n in images if files[n]["url"] and m.files[n]["mime"] in SAFE_IMAGE_MIME_TYPES]
+        pictures = [{"id": f"slack-{m.files[n]['id']}", "mime": str(m.files[n]["mime"])} for n in drawable]
+        shown = drawable if drawable else images[: len(m.photos)]
+        photos = [
+            {"id": p["id"], "mime": p.get("mime", ""), "url": "/api/media?id=" + quote(p["id"], safe="")}
+            for p in pictures or m.photos
+        ]
+        for photo, n in zip(photos, shown, strict=False):
+            photo |= {"name": files[n]["name"], "opens": files[n]["url"] or files[n]["link"]}
+        return {"photos": photos, "files": [f for n, f in enumerate(files) if n not in shown]}
 
     def _thread_summarize(self, path: str, origin: str | None) -> Response:
         """Generate (or return the cached) per-message summaries for an OPEN thread -- the Summary
@@ -753,6 +757,9 @@ class ThreadsMixin(_Base):
         raw_thread = parsed.get("thread_id")
         if isinstance(raw_thread, str):
             fields["thread_id"] = raw_thread
+            # Where in Slack that is, which its send goes by; "" for any other source or an unknown one (a2922).
+            pre = self._draft_prefill("compose", raw_thread)
+            fields |= {key: pre.get(key, "") for key in ("slack_channel", "slack_conv_id")}
         draft = self._store.update_draft(draft_id, **fields)
         if draft is not None and "refused" in draft:
             return _json(409, {"error": draft["refused"]}, origin)

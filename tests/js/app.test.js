@@ -412,6 +412,8 @@ global.bentoReportSpamControl = reportSpamControl; // real control under test (t
 global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
 global.bentoMediaTiles = mediaTiles; // real
 global.bentoIsAttachmentLine = isAttachmentLine; // real
+global.bentoIsMediaPlaceholder = isMediaPlaceholder; // real
+global.selfIdent = { name: "", address: "" };
 global.bentoSlackThreadUrl = slackThreadUrl; // real helper under test (toolbar Open in Slack)
 global.bentoLinkedinThreadUrl = linkedinThreadUrl; // real helper under test (toolbar Open in LinkedIn)
 global.bentoAvatarTextColor = avatarTextColor; // real
@@ -594,6 +596,21 @@ test("thread card (Slack): React offers six emoji and Reply is live", () => {
     const button = buttonNamed(card, name);
     assert.ok(button && !button.disabled, name);
   }
+});
+
+test("thread card (Slack): a picture is there once and opens its file; Scott's own line never says 'self' (a2922)", () => {
+  const saved = global.selfIdent;
+  global.selfIdent = { name: "Jordan Example", address: "" };
+  const opens = "/api/attachment?id=slack%3A1.2&n=0";
+  const card = renderMessageCard({ source: "slack", from_name: "", from_address: "self", message_id: "slack:1.2", files: [{ name: "notes.txt", url: "/n", link: "" }],
+    photos: [{ id: "slack-F1", mime: "image/png", url: "/api/media?id=slack-F1", name: "cat.png", opens }] }, true, false);
+  global.selfIdent = saved;
+  const nodes = walkNodes(card);
+  const withClass = (name) => nodes.filter((n) => (n.className || "").split(" ").includes(name));
+  assert.deepEqual(withClass("bento-msg__file").map((n) => n.textContent), ["notes.txt"]);
+  assert.deepEqual(withClass("bento-msg__photo").map((n) => n.alt), ["cat.png"]);
+  assert.deepEqual(withClass("bento-msg__photolink").map((n) => n.href), [opens]);
+  assert.deepEqual(withClass("bento-msg__name").map((n) => n.textContent), ["Jordan Example"]);
 });
 
 test("thread card: More is greyed with its reason on every source, since there is nothing behind it", () => {

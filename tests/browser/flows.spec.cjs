@@ -554,6 +554,29 @@ test("flow 9d: at phone width Compose says why Send is off, and takes a typed ph
   expect((await queued).status()).toBe(200); // the server takes a whole number with no conversation behind it
 });
 
+// a2922: picking From reads that account's names first, and the answer used to put the old draft back over what he typed.
+test("flow 9l: what is typed in Compose while the names load is still there, and goes out", async ({ page }) => {
+  page.setDefaultTimeout(15_000);
+  await openList(page);
+  await page.locator("#compose-btn").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  let letThrough;
+  const held = new Promise((resolve) => { letThrough = resolve; });
+  await page.route("**/api/recipients?source=messages**", async (route) => { await held; await route.continue(); });
+  const asked = page.waitForRequest((r) => r.url().includes("/api/recipients?source=messages"));
+  const answered = page.waitForResponse((r) => r.url().includes("/api/recipients?source=messages"));
+  await page.locator("#editor-from").selectOption("messages");
+  await asked;
+  await page.locator("#editor-to").fill("(330) 555-0123");
+  await page.locator("#editor-body").fill("on my way");
+  letThrough();
+  await answered;
+  await expect(page.locator("#editor-to")).toHaveAttribute("list", "editor-to-list"); // it has become a text by now
+  await expect(page.locator("#editor-to")).toHaveValue("(330) 555-0123");
+  await expect(page.locator("#editor-body")).toHaveValue("on my way");
+  await expect(page.locator("#editor-send")).toBeEnabled();
+});
+
 // Slack is a sending source: a Slack thread is presented exactly like a Gmail thread AND offers a
 // reply (Slack posts it back into the thread). Same email-shaped header with a "to …" line (the DM
 // members), no participants row, the same toolbar, plus an "Open in Slack" link. (a2769)
@@ -1629,12 +1652,15 @@ test("flow 20: starring refreshes the sidebar's Starred count from the server (a
   // The Starred badge counts UNREAD starred conversations (Gmail-style, a2882), so star an UNREAD row or the
   // badge stays 0. Unread rows carry .is-unread; the seed makes every third gmail thread unread.
   const top = page.locator("li.bento-thread.is-unread").filter({ has: page.locator('[aria-label="Star"]') }).first();
-  const refreshed = page.waitForResponse(
-    (r) => new URL(r.url()).pathname === "/api/folders" && r.request().method() === "GET",
-    { timeout: 30_000 },
-  );
+  // The page asks for the counts once by itself too, last of all its start-up reads: only a request made after the
+  // server has taken the star is this refresh (a2922).
+  let starred = false;
+  page.on("response", (r) => {
+    if (new URL(r.url()).pathname === "/api/actions" && r.request().method() === "POST") starred = true;
+  });
+  const refreshed = page.waitForRequest((r) => starred && new URL(r.url()).pathname === "/api/folders", { timeout: 30_000 });
   await top.locator('[aria-label="Star"]').click();
-  const resp = await refreshed; // the star triggered a sidebar count refresh
+  const resp = await (await refreshed).response(); // the star triggered a sidebar count refresh
   const folders = await resp.json();
   expect(Number(folders.all_inboxes.starred)).toBeGreaterThan(0);
   // The unified Starred row under All inboxes now carries a count badge (absent at zero).
