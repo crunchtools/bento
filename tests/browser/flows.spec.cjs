@@ -2540,11 +2540,27 @@ async function openLongChat(page, source) {
   await openList(page);
   await page.fill("#search-input", `${source}longchat`);
   await page.press("#search-input", "Enter");
+  // The thread's own id, caught from the detail GET the open fires, so a test can name it in a held line.
+  const detailAsked = page.waitForRequest(
+    (r) => /^\/api\/threads\/[^/]+$/.test(new URL(r.url()).pathname) && r.method() === "GET", { timeout: 30_000 });
   await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  const threadId = decodeURIComponent(new URL((await detailAsked).url()).pathname.replace("/api/threads/", ""));
   const content = page.locator("#detail-content");
   const card = content.locator(".bento-msg").nth(20);
   await expect(card).toBeVisible();
+  // Start from the same clean card every time, so this is safe to reopen on a server that already ran it
+  // (a CI retry or a repeat reuses one DB): clear any reaction of ours left on it from a past run (a3085).
+  const mine = card.locator(".bento-reaction.is-mine");
+  if (await mine.count()) {
+    const emoji = (await mine.locator(".bento-reaction__emoji").first().innerText()).trim();
+    // Wait for the cleanup's own react answer too, so a flow's first waitForResponse can't catch it late.
+    const cleared = page.waitForResponse((r) => r.url().includes("/api/messenger/react"));
+    await card.locator('.bento-msg__react button[aria-label="React"]').click();
+    await card.locator(`button[aria-label="React ${emoji}"]`).click();
+    await cleared;
+    await expect(mine).toHaveCount(0);
+  }
   await content.evaluate((el) => {
     const remove = Element.prototype.remove;
     Element.prototype.remove = function () { remove.call(this); void el.scrollHeight; };
@@ -2561,7 +2577,7 @@ async function openLongChat(page, source) {
   }));
   await readPartway();
   expect(await content.evaluate((el) => el.scrollTop)).toBeGreaterThan(500);
-  return { card, top, before: await top(), readPartway };
+  return { card, top, before: await top(), readPartway, threadId };
 }
 
 for (const source of ["slack", "linkedin"]) {
@@ -2590,6 +2606,39 @@ for (const source of ["slack", "linkedin"]) {
     expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
   });
 }
+
+// a3085: the held-actions banner ("what the site hasn't taken yet") sits above the scrolling message list,
+// so its height is part of what holds the messages down. A background poll that adds or clears a held line
+// must not move the conversation under a reader parked partway up. Timing-free: we drive the failures feed
+// directly, so this fails deterministically without the renderHeld fix, at no particular CPU speed.
+test.describe("the held-actions banner leaves a long conversation in place (a3085)", () => {
+  test.use({ serviceWorkers: "block" }); // the worker's own GETs would slip past page.route (as in flows 41/42)
+  for (const source of ["slack", "linkedin"]) {
+    test(`flow 40h: the held-actions banner appearing then clearing leaves a long ${source} conversation where it was`, async ({ page }) => {
+      let held = [];
+      await page.route("**/api/actions/failures**", (route) => route.fulfill({
+        status: 200, contentType: "application/json",
+        body: JSON.stringify({ cursor: String(Date.now()), held: held, failures: [] }) }));
+      await page.route("**/api/messenger/react", (route) =>
+        route.fulfill({ status: 200, contentType: "application/json", body: "{}" }));
+      const { card, top, before, threadId } = await openLongChat(page, source);
+      const bannerHeight = () => page.locator("#detail-held").evaluate((el) => (el.hidden ? 0 : Math.round(el.getBoundingClientRect().height)));
+      const line = { thread_id: threadId, action: "react", emoji: "👍", reason: "waiting: the site hasn't taken it yet" };
+      // Reacting starts the 3s watch that re-reads the failures feed, so the banner we control updates
+      // promptly. The reaction stays on the measured card, below its top, and does not move it.
+      await card.locator('.bento-msg__react button[aria-label="React"]').click();
+      await card.locator('button[aria-label="React 👍"]').click();
+
+      held = [line]; // the banner appears on the next poll
+      await expect.poll(bannerHeight, { timeout: 25_000 }).toBeGreaterThan(0);
+      expect(Math.abs((await top()) - before), "the banner appeared above the reader").toBeLessThanOrEqual(2);
+
+      held = []; // and clears on the next poll
+      await expect.poll(bannerHeight, { timeout: 25_000 }).toBe(0);
+      expect(Math.abs((await top()) - before), "the banner cleared above the reader").toBeLessThanOrEqual(2);
+    });
+  }
+});
 
 // a3051: so did a send that failed, and Retry, Edit and Dismiss on it.
 test.describe("a failed send in a long conversation", () => {
