@@ -1782,6 +1782,30 @@ test("drainSearches runs a Gmail account's phrase search in its tab and ingests 
   assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], ["scott@example.com", 2, true]);
 });
 
+test("drainSearches: a search that throws mid-run (a failed ingest) still reports settled, never left spinning (pre-review item 5)", async () => {
+  const worker = loadWorker([{ id: 7 }], { 7: { account: "scott@example.com", session: true } });
+  const reports = [];
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type === "BENTO_WHOAMI") return cb({ account: "scott@example.com", session: true });
+    if (message.type === "BENTO_SEARCH") return cb({ rows: [{ source_message_id: "m1" }] }); // a hit, so postRows runs
+    return cb && cb();
+  };
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: ["scott@example.com"] }) };
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "quarterly plan" }] }) };
+    if (path.startsWith("/api/ingest")) throw new Error("offline"); // the network blips while posting the hits
+    if (path.startsWith("/api/search/report")) { reports.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  await drainedReports(reports, 1);
+  // The chip settles as a failed attempt -- never an honest-looking "0 found", never left spinning "searching".
+  assert.deepEqual(
+    [reports[0].account, reports[0].done, reports[0].asked, reports[0].reason],
+    ["scott@example.com", true, false, "failed"]
+  );
+});
+
 test("drainSearches runs a Slack workspace's phrase search in its tab and ingests the hits (a2848 S19)", async () => {
   // Slack uses a different tab resolver and a URL-shaped account than Gmail, so cover its route too.
   const account = "https://app.slack.com/client/T0ACME/";

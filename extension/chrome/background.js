@@ -1504,41 +1504,50 @@ async function wakeSearchTab(driver) {
 async function runSearch(account, query) {
   const driverId = bentoDriverIdForAccount(account);
   const driver = driverId ? BENTO_DRIVERS[driverId] : null;
-  let tabId;
-  if (driver && driver.search) tabId = await searchTabFor(driverId, account);
-  // A reloadable source (Messenger, LinkedIn) whose only tab is asleep: wake it in place and retry once, rather
-  // than dead-ending on "asleep". Gated on reloadOnUpdate so Google Messages never reloads (#46), and on a fixed
-  // account so a sleeping tab can't be another account's (a2943's rule for noSearchTabReason).
-  if (driver && driver.search && tabId === undefined && driver.reloadOnUpdate && driver.account === "fixed") {
-    if (await wakeSearchTab(driver)) tabId = await searchTabFor(driverId, account);
-  }
   let rows = [];
   let unchecked = []; // conversations the service lists as matches, with no match to show, as {name, url, unread}
   let reason = driver && driver.search ? "no_tab" : "failed"; // why it wasn't searched; "" once it was
-  if (tabId !== undefined) {
-    // ``account`` rides along for a driver whose search is per-account (Slack scopes its own search to it); a
-    // fixed-account source (Gmail reads the one mailbox, the chat sources their one account) simply ignores it.
-    const ask = () => messageTab(tabId, { type: driver.search.message, query: query, account: account }, driver.search.timeoutMs || SEARCH_TIMEOUT_MS);
-    // The search read STARTS when we first ask the tab, before the page is driven and scraped: stamp it here
-    // (a2985), not after, and keep it across the busy-retry loop -- a re-ask of the same search is one read.
-    const observedAt = isoStamp(Date.now());
-    // A tab busy with one of Bento's own jobs hasn't searched: ask again, for as long as such a job may take (a2916).
-    const until = Date.now() + MESSAGES_ACTION_MS;
-    let { resp } = await ask();
-    while (resp && resp.error === "busy" && Date.now() < until) ({ resp } = await ask());
-    rows = resp && Array.isArray(resp.rows) ? resp.rows : [];
-    unchecked = resp && Array.isArray(resp.unchecked) ? resp.unchecked : [];
-    if (resp && resp.home) bringLinkedinHome(tabId, resp.home, resp.at);
-    // The phrase rides along so the server records these as hits for it: a deep-body match the platform
-    // found but Bento holds only the preview of must still list (a2966). Over the loopback, never logged.
-    if (rows.length) await postRows(account, rows, false, false, driverId, "search", query, observedAt);
-    // Hits are hits, whatever else the tab said. Without any, only an answer free of an error is a real "0 found".
-    if (rows.length) reason = "";
-    else if (!resp) reason = "no_answer";
-    else if (resp.error) reason = resp.error === "busy" ? "busy" : "failed"; // the page's own words stay in its console
-    else reason = "";
+  try {
+    let tabId;
+    if (driver && driver.search) tabId = await searchTabFor(driverId, account);
+    // A reloadable source (Messenger, LinkedIn) whose only tab is asleep: wake it in place and retry once, rather
+    // than dead-ending on "asleep". Gated on reloadOnUpdate so Google Messages never reloads (#46), and on a fixed
+    // account so a sleeping tab can't be another account's (a2943's rule for noSearchTabReason).
+    if (driver && driver.search && tabId === undefined && driver.reloadOnUpdate && driver.account === "fixed") {
+      if (await wakeSearchTab(driver)) tabId = await searchTabFor(driverId, account);
+    }
+    if (tabId !== undefined) {
+      // ``account`` rides along for a driver whose search is per-account (Slack scopes its own search to it); a
+      // fixed-account source (Gmail reads the one mailbox, the chat sources their one account) simply ignores it.
+      const ask = () => messageTab(tabId, { type: driver.search.message, query: query, account: account }, driver.search.timeoutMs || SEARCH_TIMEOUT_MS);
+      // The search read STARTS when we first ask the tab, before the page is driven and scraped: stamp it here
+      // (a2985), not after, and keep it across the busy-retry loop -- a re-ask of the same search is one read.
+      const observedAt = isoStamp(Date.now());
+      // A tab busy with one of Bento's own jobs hasn't searched: ask again, for as long as such a job may take (a2916).
+      const until = Date.now() + MESSAGES_ACTION_MS;
+      let { resp } = await ask();
+      while (resp && resp.error === "busy" && Date.now() < until) ({ resp } = await ask());
+      rows = resp && Array.isArray(resp.rows) ? resp.rows : [];
+      unchecked = resp && Array.isArray(resp.unchecked) ? resp.unchecked : [];
+      if (resp && resp.home) bringLinkedinHome(tabId, resp.home, resp.at);
+      // The phrase rides along so the server records these as hits for it: a deep-body match the platform
+      // found but Bento holds only the preview of must still list (a2966). Over the loopback, never logged.
+      if (rows.length) await postRows(account, rows, false, false, driverId, "search", query, observedAt);
+      // Hits are hits, whatever else the tab said. Without any, only an answer free of an error is a real "0 found".
+      if (rows.length) reason = "";
+      else if (!resp) reason = "no_answer";
+      else if (resp.error) reason = resp.error === "busy" ? "busy" : "failed"; // the page's own words stay in its console
+      else reason = "";
+    }
+    if (reason === "no_tab") reason = await noSearchTabReason(driver);
+  } catch (err) {
+    // Whatever broke mid-search -- a postRows network blip, a tab call -- the search must still be reported
+    // SETTLED below, or the page's chip spins "searching" forever (a2923); record it as a failed attempt.
+    console.warn("Bento: search failed", err && err.name); // the error, never the phrase
+    rows = [];
+    unchecked = [];
+    reason = "failed";
   }
-  if (reason === "no_tab") reason = await noSearchTabReason(driver);
   // The query rides back only to name which search; it is Scott's own phrase, over the loopback, never logged.
   const report = { account: account, query: query, found: rows.length, done: true };
   if (reason) Object.assign(report, { asked: false, reason: reason }); // a search that ran carries neither key
