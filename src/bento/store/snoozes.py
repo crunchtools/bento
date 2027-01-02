@@ -23,16 +23,54 @@ class SnoozesMixin(_Base):
     """Snoozing and waking threads, and the snoozed-until queries."""
 
     def _wake_snoozes_locked(self, threads: set[str]) -> None:
-        """New mail wakes a snoozed thread early, as in Gmail: drop a pending snooze on any touched
-        thread holding a message newer than the snooze itself. The caller holds the lock."""
+        """New mail wakes a snoozed thread early, as in Gmail: a pending snooze on any touched thread
+        holding a message newer than the snooze itself is woken. A snooze that archived its thread at
+        the source (a non-Gmail thread, actor 'snooze') is woken by being marked due NOW rather than
+        dropped, so the next poll or list read unarchives it at the source through due_source_snoozes --
+        it returns to the inbox on the platform as well as in Bento (Scott: every snooze uses the
+        platform's own archive). A Gmail snooze, or one that never archived at the source, is simply
+        dropped; Gmail wakes its own. The caller holds the lock."""
         if not threads:
             return
+        # A source-archived snooze (non-Gmail, actor 'snooze' archive) is marked due NOW so
+        # due_source_snoozes unarchives it there; every other early-woken snooze is simply dropped.
         self._conn.executemany(
-            "DELETE FROM snoozes WHERE thread_id = ? AND until > strftime('%Y-%m-%dT%H:%M:%S', 'now')"
+            "UPDATE snoozes SET until = strftime('%Y-%m-%dT%H:%M:%S', 'now') WHERE thread_id = ?"
+            " AND until > strftime('%Y-%m-%dT%H:%M:%S', 'now')"
             " AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = snoozes.thread_id"
-            " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) > snoozes.created_at)",
+            " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) > snoozes.created_at)"
+            " AND thread_id NOT LIKE 'gmail:%'"
+            " AND EXISTS (SELECT 1 FROM actions a WHERE a.thread_id = snoozes.thread_id"
+            " AND a.actor = 'snooze' AND a.action = 'archive' AND a.created_at >= snoozes.created_at)",
             [(tid,) for tid in threads],
         )
+        self._conn.executemany(
+            "DELETE FROM snoozes WHERE thread_id = ?"
+            " AND until > strftime('%Y-%m-%dT%H:%M:%S', 'now')"
+            " AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = snoozes.thread_id"
+            " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) > snoozes.created_at)"
+            " AND NOT (thread_id NOT LIKE 'gmail:%'"
+            " AND EXISTS (SELECT 1 FROM actions a WHERE a.thread_id = snoozes.thread_id"
+            " AND a.actor = 'snooze' AND a.action = 'archive' AND a.created_at >= snoozes.created_at))",
+            [(tid,) for tid in threads],
+        )
+
+    def due_source_snoozes(self) -> list[str]:
+        """The non-Gmail threads whose snooze has run out (or was woken early by new mail) and that a
+        snooze archived at the source: their snooze row is dropped here and the caller unarchives them
+        at the source, so they come back to the inbox on the platform as well as in Bento (Scott: every
+        snooze uses the platform's own archive). A gmail: thread is never returned -- Gmail wakes its own
+        snoozes natively."""
+        with self._tx():
+            rows = self._conn.execute(
+                "SELECT s.thread_id FROM snoozes s WHERE s.until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')"
+                " AND s.thread_id NOT LIKE 'gmail:%'"
+                " AND EXISTS (SELECT 1 FROM actions a WHERE a.thread_id = s.thread_id"
+                " AND a.actor = 'snooze' AND a.action = 'archive' AND a.created_at >= s.created_at)"
+            ).fetchall()
+            due = [str(r["thread_id"]) for r in rows]
+            self._conn.executemany("DELETE FROM snoozes WHERE thread_id = ?", [(t,) for t in due])
+        return due
 
     def snooze_thread(self, thread_id: str, until: str) -> bool:
         """Snooze a thread until ``until`` (an ISO timestamp, normalised to UTC), replacing any
@@ -131,14 +169,18 @@ class SnoozesMixin(_Base):
             ).fetchall()
             return self._rows_to_threadrows(rows)
 
-    def count_snoozed_threads(self, account: str) -> int:
-        """How many of ``account``'s threads are snoozed and not yet due (the Snoozed badge)."""
+    def count_snoozed_threads(self, account: str, *, unread_only: bool = False) -> int:
+        """How many of ``account``'s threads are snoozed and not yet due (the Snoozed badge). With
+        ``unread_only`` the badge counts only those carrying an unread message, as Gmail's nav
+        does -- unread conversations, not all of them (a2882)."""
+        unread = " AND thread_id IN (SELECT thread_id FROM messages WHERE unread = 1)" if unread_only else ""
+        # `unread` is a constant SQL fragment, never caller input; account is bound.
+        query = (
+            "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE account = ? AND thread_id IN"  # noqa: S608
+            f" (SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now')){unread}"
+        )
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE account = ? AND thread_id IN"
-                " (SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now'))",
-                (account,),
-            ).fetchone()
+            row = self._conn.execute(query, (account,)).fetchone()
         return int(row[0]) if row else 0
 
     def snoozed_until(self, thread_id: str) -> str:

@@ -440,7 +440,7 @@ def test_the_first_action_goes_out_promptly_when_its_own_wake_has_passed(app: Be
     [two] = _press(app, "unread", thread)
     app._sync._alarms.clear()  # both went by while the second held the first back
     _undo(app, two)
-    assert app._sync._request_gen == 1
+    assert app._sync.wait_for_request(timeout=1)
     assert [a["action"] for a in _handed_out(app._store)] == ["read"]
 
 
@@ -451,7 +451,7 @@ def test_a_revived_action_does_not_wait_for_another_conversation(app: BentoApp) 
     [two] = _press(app, "unread", thread)
     _press(app, "archive", _seed(app, _THREADS["gmail"]))  # held for a while yet
     _undo(app, two)
-    assert app._sync._request_gen == 1
+    assert app._sync.wait_for_request(timeout=1)
     assert [a["action"] for a in _handed_out(app._store)] == ["read"]
 
 

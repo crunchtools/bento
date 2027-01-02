@@ -14,8 +14,9 @@ Nothing here reads the network or the store. A descriptor is pure declaration.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 #: The Basic tier: what a source must do to be trustworthy and useful (spec §4.3).
@@ -59,6 +60,33 @@ def existing_thread_id(thread_id: str, source_id: str) -> str | None:
     return None
 
 
+def new_person_id(thread_id: str, source_id: str) -> str | None:
+    """The service's own id of the person behind ``<source>:new:<id>``, the thread id a new message carries when
+    Scott picked its recipient from the service's people search and no conversation is known; else ``None``."""
+    prefix = source_id + ":new:"
+    rest = thread_id[len(prefix) :] if thread_id.startswith(prefix) else ""
+    return rest if re.fullmatch(r"[\w-]+", rest, re.ASCII) else None
+
+
+def new_people_ids(thread_id: str, source_id: str) -> list[str] | None:
+    """The ids of everyone behind ``<source>:new:<id>,<id>``, the thread id a new message carries when Scott picked
+    its recipients from the service's people search: one person, or several for a group (a2937). ``None`` when any
+    part isn't an id or a person is there twice."""
+    prefix = source_id + ":new:"
+    ids = thread_id[len(prefix) :].split(",") if thread_id.startswith(prefix) else []
+    whole = ids and all(new_person_id(prefix + one, source_id) for one in ids) and len(set(ids)) == len(ids)
+    return ids if whole else None
+
+
+def new_phone_number(thread_id: str, source_id: str) -> str | None:
+    """The number behind ``<source>:new:<digits>``, in E.164 form ("+13305550123"): the thread id a new text
+    carries when Scott typed a phone number Bento has no conversation for (a2911). ``None`` for anything else,
+    so a short code or a name never passes for one. Country code 1 must be a whole North American number."""
+    digits = new_person_id(thread_id, source_id) or ""
+    valid = re.fullmatch(r"1[2-9]\d{2}[2-9]\d{6}|[2-9]\d{7,14}", digits, re.ASCII)
+    return f"+{digits}" if valid else None
+
+
 @dataclass(frozen=True)
 class Recovery:
     """How the framework keeps one source's tab awake (spec §4.1). These mirror the
@@ -71,6 +99,37 @@ class Recovery:
     open_tab: bool  # a missing tab may be opened in the background at the account URL
     open_cap: int  # auto-open attempts before "gave up, click to open" (0 when !open_tab)
     open_backoff_s: int  # first wait before a second open; doubles each attempt
+
+
+@dataclass(frozen=True)
+class Placement:
+    """How one source reconciles Bento inbox placement from a read of its OWN list (a2892).
+
+    The reference is the Messenger complete-walk mechanism (a2884): a list read brings back any chat
+    the source shows is back, drops any in-inbox thread the read did not see (gone at the source), and
+    gates the removal on a per-account high-water mark so a shrunk or second-tab read can't sweep. a2892
+    lifts that, plus every other ``source == "…"`` ladder the placement path carried (the webserver
+    dispatch, ``set_inbox_truth``, the removal-floor helper, ingest membership), into this one
+    declaration, so the store and the server name no source -- each reads the descriptor instead.
+
+    ``complete_list_read`` is the opt-in: a source that can prove it read its whole list declares it, and
+    its placement follows the platform after a full read. A source with no complete read leaves it False
+    and its placement stays whatever its ingest already does -- the reasons/strings below are then unused.
+    The ``_sweep`` fields drive the generalized authoritative sweep (``sweep_if_authoritative``); the
+    others name the mechanism a source uses instead when it reconciles through ``set_inbox_truth``."""
+
+    complete_list_read: bool = False  # the source can prove it read its whole list (the opt-in)
+    authoritative_sweep: bool = False  # a seen-set walk drives bring-back + gone-at-source + the high-water gate
+    per_thread_places: bool = False  # the source also hands an explicit {thread_id: "inbox"|"away"} verdict
+    message_requests: bool = False  # the source has a message-requests tab to reconcile (Messenger M22)
+    dom_list: bool = False  # membership is the whole drawn DOM list, so an ADD is NOT window-floored
+    client_floor: bool = False  # a removal is bounded by a floor the client sends (the chat sources, Slack)
+    server_view_membership: bool = False  # ingest infers inbox membership from the rendered view (Gmail)
+    server_view_restore: bool = False  # the source's own inbox view can vouch-restore a stranded thread (Gmail)
+    #: ``inbox_reason`` the authoritative sweep stamps when its walk brings a thread back / sweeps it out.
+    #: Meaningful only when ``authoritative_sweep`` is set; the other sources stamp through ``set_inbox_truth``.
+    bring_back_reason: str = ""
+    gone_reason: str = "gone-at-source"
 
 
 @dataclass(frozen=True)
@@ -93,6 +152,9 @@ class SourceDescriptor:
     mirror_actions: tuple[str, ...] = ()  # actions mirrored to the source's own controls
     archive_is_local: bool = False  # archive stamps archived_at (chat sources)
     opposites: tuple[tuple[str, ...], ...] = ()  # verb sets that undo each other
+    #: How this source reconciles inbox placement from a read of its own list (a2892). Default is the
+    #: no-op placement (no complete read); the five built-ins each declare their own.
+    placement: Placement = field(default_factory=Placement)
     #: The source's own send guard, run inside ``send_draft`` after the armed-token check:
     #: given the draft row, returns a refusal string or ``None``. ``None`` (the default) means the
     #: source adds no guard beyond the armed-token check. Declared per source so the single send
@@ -123,9 +185,19 @@ class SourceDescriptor:
     #: reply would and a wrong recipient stays impossible (spec §4.3).
     requires_picker: bool = False
     #: True when, within that picker, a typed name can START a genuinely new conversation (Messenger's
-    #: own search finds the person), vs. choosing only an existing conversation (Slack, Google Messages,
+    #: own search finds the person), vs. choosing only an existing conversation (Google Messages,
     #: where a typed name is not an identity). The compose picker reads this, never a source name.
     picker_new_from_search: bool = False
+    #: True when that search must be answered with a pick (LinkedIn, Slack: many people share a name, and strangers
+    #: come first). The compose editor then shows who the service found, and only the person Scott picked can
+    #: be written to: the draft carries their own id (``new_people_ids``), never just a typed name.
+    picker_people_search: bool = False
+    #: Whether several people picked there make one group conversation. False takes one person at a time (Slack).
+    picker_people_group: bool = True
+    #: True when a typed phone number can start a new conversation (Google Messages' Start chat, a2911). A typed
+    #: name still can't: the draft carries the number itself (``new_phone_number``), and the extension sends only
+    #: once the service shows that same number back.
+    picker_new_from_number: bool = False
     #: Which reaction set the web react control offers. ``"any"`` means the source takes any single
     #: emoji (Gmail), so the picker is a free emoji input validated with ``is_single_emoji`` instead
     #: of the quick six. ``None`` (the default) means the source has no any-emoji input: it either
@@ -170,6 +242,9 @@ class SourceDescriptor:
             "health_cadence_s": self.health_cadence_s,
             "requires_picker": self.requires_picker,
             "picker_new_from_search": self.picker_new_from_search,
+            "picker_people_search": self.picker_people_search,
+            "picker_people_group": self.picker_people_group,
+            "picker_new_from_number": self.picker_new_from_number,
             # True where the source has a web history search Bento can drive; the web UI submits a platform
             # phrase search for the account off this flag, never a source name (B9 user-facing, a2871).
             "search": self.has_search,

@@ -10,7 +10,7 @@ from urllib.parse import quote, unquote
 # The package namespace is the monkeypatch seam for summarize_message (tests patch
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
-from bento.eml import list_attachments
+from bento.eml import FILE_SOURCES, NO_BODY, SAFE_IMAGE_MIME_TYPES, html_to_text, list_attachments
 from bento.newsletter import (
     NewsletterDigester,
     NewsletterMessage,
@@ -20,10 +20,13 @@ from bento.newsletter import (
     resolve_article_url,
 )
 from bento.sources import KNOWN_SOURCES, SOURCES
+from bento.sources._contract import new_person_id
 from bento.store import (
     CATEGORY_PATH_TOKENS,
     FOLDER_LABEL_PATHS,
     RESERVED_LABEL_PATHS,
+    SEARCH_PAGE,
+    CountScope,
     LabelRow,
     ThreadDetail,
     ThreadRow,
@@ -52,10 +55,13 @@ from ._helpers import (
     _label_update_fields,
     _recipients_json,
     _reply_recipients,
+    _size_words,
     _str_param,
 )
 
 if TYPE_CHECKING:
+    from bento.store import StoredMessage
+
     from ._protocol import AppProtocol
 
     _Base = AppProtocol
@@ -73,6 +79,9 @@ class ThreadsMixin(_Base):
     _resolve_url = staticmethod(resolve_article_url)
 
     def _api_threads(self, query: dict[str, list[str]]) -> Response:
+        # A snooze that has come due unarchives its thread at the source on whichever of the extension's
+        # pending-accounts poll or a thread-list read happens first, so it is back in the inbox here.
+        self._wake_due_source_snoozes()
         limit = _int_param(query, "limit", 200)
         since = self._window_since()
         # account scopes a view to one account; absent means every enabled account (All inboxes).
@@ -82,13 +91,15 @@ class ThreadsMixin(_Base):
         # Searches every enabled account unless account= scopes it; paged by limit/offset.
         q = _str_param(query, "q", "").strip()
         if q:
+            limit = _int_param(query, "limit", SEARCH_PAGE)
             offset = _int_param(query, "offset", 0)
-            rows = self._store.search_threads(q, accounts=accounts, limit=limit, offset=offset)
+            rows, total = self._store.search_page(q, accounts=accounts, limit=limit, offset=offset)
             return _json(
                 200,
                 {
                     "threads": self._thread_rows_json(rows),
                     "count": len(rows),
+                    "total": total,
                     "search": True,
                 },
             )
@@ -235,6 +246,7 @@ class ThreadsMixin(_Base):
     def _thread_detail_json(self, detail: ThreadDetail) -> dict[str, object]:
         """One thread's full detail as JSON -- the /api/threads/<id> shape. Shared by that endpoint
         and the GET /api/sync change feed, so the cache stores exactly what an open thread fetches."""
+        react_refusals = self._store.gmail_react_refusals(detail.thread_id)
         return {
             "thread_id": detail.thread_id,
             "source": detail.source,
@@ -242,7 +254,13 @@ class ThreadsMixin(_Base):
             "title": detail.title,
             "account": detail.account,
             "summary": detail.summary,
-            "labels": [_chip_json(label) for label in self._store.labels_for_thread(detail.thread_id)],
+            # The conversation's own labels, which can sit on a row its messages don't include: a chat's hidden
+            # list line, or an older page (a2991). A folder label there can be stale, so those stay out.
+            "labels": [
+                _chip_json(label)
+                for label in self._store.labels_for_thread(detail.thread_id)
+                if label.path not in RESERVED_LABEL_PATHS
+            ],
             # Slack: everyone who posted, for the header's participants line.
             "participants": list(detail.participants),
             # Thread paging: the total message count and the "Load older" cursor. ``older_cursor`` is ""
@@ -253,11 +271,17 @@ class ThreadsMixin(_Base):
             # Whether this open thread is an e2ee Messenger chat: the toolbar greys "Report spam" off a
             # non-e2ee chat (matching the list row), so currentThread must carry it (a2795 live-QE #8).
             "e2ee": detail.e2ee,
+            # Whether Messenger has it in its archive, for the address "Open in Messenger" goes to (a3048).
+            "archived": detail.archived,
             # Whether this is Scott's Messenger self-chat: the toolbar greys Report spam off it (Messenger's
             # self-chat row menu has no Report), so currentThread must carry it (a2795 M23b).
             "self_chat": detail.self_chat,
             # Whether the thread is unread, so the toolbar offers Mark read or Mark unread, whichever applies.
             "unread": detail.unread,
+            # Some of it is held only as Gmail's preview line, which ``body_text`` below then repeats: the page has the
+            # rest fetched as it opens (a2978).
+            "preview_only": detail.source == "gmail"
+            and bool(self._store.thread_needing_body(detail.thread_id, limit=1)),
             "messages": [
                 {
                     "message_id": m.message_id,
@@ -275,6 +299,8 @@ class ThreadsMixin(_Base):
                     "body_html": m.body_html,
                     "eml": m.eml,
                     "reactions": list(m.reactions),
+                    # Why Scott can't pick a reaction for this message any more, "" while he can (a2924).
+                    "react_refusal": react_refusals.get(m.message_id, ""),
                     # The quoted message this one replies to (Messenger), for the small quote above the reply.
                     "reply_to": m.reply_to,
                     "media": list(m.media),
@@ -285,26 +311,51 @@ class ThreadsMixin(_Base):
                     # worker fills it), and a one-line note of this message's attachments.
                     "summary": m.summary,
                     "attachments": m.attachments,
-                    # Each attached file by name, with the Bento url that opens it.
-                    "files": [
-                        {
-                            "name": f.name,
-                            "url": f"/api/attachment?id={quote(m.message_id, safe='')}&n={f.index}" if f.kept else "",
-                        }
-                        for f in (list_attachments(m.eml) if m.source == "gmail" else [])
-                    ],
-                    # Photos (Messages step 3): each stored media ref as a Bento-served url the reader
-                    # renders inline. The bytes come from Bento's own /api/media, never a Google CDN.
-                    "photos": [
-                        {"id": p["id"], "mime": p.get("mime", ""), "url": "/api/media?id=" + quote(p["id"], safe="")}
-                        for p in m.photos
-                    ],
+                    **self._attached_json(m),
                     "newsletter": self._newsletter_state(detail.account, m.message_id, m.source, m.from_address, m.eml),
                     "labels": [_chip_json(label) for label in self._store.labels_for_message(m.message_id)],
                 }
                 for m in detail.messages
             ],
         }
+
+    def _files_json(self, m: StoredMessage) -> list[dict[str, str]]:
+        """A message's files by name. ``url`` opens one in Bento, "" when Bento hasn't its contents; a Slack one then
+        still has its ``link`` to open it there, and a Google Messages one its ``size`` in words."""
+        if m.source in FILE_SOURCES:
+            held = self._store.files_held([str(f["id"]) for f in m.files])
+            named = [(str(f["name"]), f["id"] in held, str(f["link"])) for f in m.files]
+        else:
+            named = [(f.name, f.kept, "") for f in (list_attachments(m.eml) if m.source == "gmail" else [])]
+        opens = f"/api/attachment?id={quote(m.message_id, safe='')}&n="
+        files = [
+            {"name": name, "url": f"{opens}{n}" if kept else "", "link": link}
+            for n, (name, kept, link) in enumerate(named)
+        ]
+        if m.source == "messages":
+            for shown, file in zip(files, m.files, strict=True):
+                shown["size"] = _size_words(int(file["size"]))
+        return files
+
+    def _attached_json(self, m: StoredMessage) -> dict[str, list[dict[str, str]]]:
+        """``photos``, the pictures to draw in a message, each served by Bento itself, and ``files``, whatever else is
+        attached, by name. A Slack picture is a file too, so the picture carries that file's ``name`` and where it
+        ``opens``, and the list leaves it out (a2922). It is drawn from the file once Bento has it, and until then from
+        what was read off the page, which has a message's pictures in the order of its files."""
+        files = self._files_json(m)
+        # A LinkedIn picture is never one of its files. An image that is was sent as a file, and is listed as one.
+        named = m.files if m.source == "slack" else ()
+        images = [n for n, f in enumerate(named) if str(f["mime"]).startswith("image/")]
+        drawable = [n for n in images if files[n]["url"] and m.files[n]["mime"] in SAFE_IMAGE_MIME_TYPES]
+        pictures = [{"id": f"slack-{m.files[n]['id']}", "mime": str(m.files[n]["mime"])} for n in drawable]
+        shown = drawable if drawable else images[: len(m.photos)]
+        photos = [
+            {"id": p["id"], "mime": p.get("mime", ""), "url": "/api/media?id=" + quote(p["id"], safe="")}
+            for p in pictures or m.photos
+        ]
+        for photo, n in zip(photos, shown, strict=False):
+            photo |= {"name": files[n]["name"], "opens": files[n]["url"] or files[n]["link"]}
+        return {"photos": photos, "files": [f for n, f in enumerate(files) if n not in shown]}
 
     def _thread_summarize(self, path: str, origin: str | None) -> Response:
         """Generate (or return the cached) per-message summaries for an OPEN thread -- the Summary
@@ -327,11 +378,14 @@ class ThreadsMixin(_Base):
         generated = 0
         any_body = False
         unavailable = False
+        # A mail held only as its preview has that for a body here. Summarised now, that could land after the real text
+        # did and stand for it, so it waits (a2978).
+        previews = {item["message_id"] for item in self._store.thread_needing_body(thread_id, limit=200)}
         for m in reversed(detail.messages):
             if m.summary:
                 continue
             body = (m.body_text or "").strip()
-            if not body:
+            if not body or m.message_id in previews:
                 continue  # a shell with no body yet: wait for the backfill
             any_body = True
             if generated >= _SUMMARIZE_ON_OPEN_CAP:
@@ -538,20 +592,27 @@ class ThreadsMixin(_Base):
     def _recipients(self, query: dict[str, list[str]]) -> Response:
         """Known conversations for a compose recipient picker, for any chat source (plan §3.4). The
         one generic endpoint the picker reads: ``?source=&account=&q=``. A source the registry does
-        not know, or one without a picker, returns an empty list -- no source names here."""
+        not know, or one without a picker, returns an empty list -- no source names here. A source that takes a typed
+        phone number also gets ``numbers``, those that have a conversation already (see ``texted_numbers``)."""
         source = _str_param(query, "source", "")
         if source not in KNOWN_SOURCES:
             return _json(200, {"recipients": []})
         account = _str_param(query, "account", "")
         q = _str_param(query, "q", "")
-        return _json(200, {"recipients": self._store.recipients(source=source, account=account, q=q)})
+        offered: dict[str, object] = {"recipients": self._store.recipients(source=source, account=account, q=q)}
+        if SOURCES[source].picker_new_from_number:
+            offered["numbers"] = self._store.texted_numbers(source)
+        return _json(200, offered)
 
     def _draft_prefill(self, kind: str, thread_id: str) -> dict[str, str]:
         """Build To/Cc/Subject/account and the Gmail thread id for a reply/forward off a thread.
         Empty dict for a blank compose or an unknown thread."""
         detail = self._store.get_thread(thread_id)
         if detail is None:
-            return {}
+            # Someone picked from Slack's people search has no conversation yet, so the send names the person. Never
+            # blank: an extension too old to open the DM would take that as "whatever Slack has open" (a2941).
+            person = new_person_id(thread_id, "slack")
+            return {"slack_channel": f"new:{person}"} if person else {}
         messages = detail.messages or []
         last = messages[-1] if messages else None
         base_subject = detail.subject or (last.subject if last else "")
@@ -596,29 +657,34 @@ class ThreadsMixin(_Base):
                 # Everyone on the last message's To, minus our own account.
                 others = [a.strip() for a in (last.to or "").split(",") if a.strip()]
                 fields["cc"] = ", ".join(a for a in others if account.lower() not in a.lower())
-            if detail.source == "gmail" and last is not None:
-                fields |= _reply_recipients(last, account, everyone=kind == "reply_all")
-                if kind == "reply_all" and not any(_recipients_json(last.eml, last.to).values()):
-                    fields["recipients_unread"] = "yes"
+            if detail.source == "gmail" and messages:
+                fields |= _reply_recipients(messages, account, everyone=kind == "reply_all")
         elif kind == "forward":
             fields["subject"] = base_subject if base_subject.lower().startswith("fwd:") else f"Fwd: {base_subject}"
         return fields
 
-    def _chat_forward(self, origin: str | None, source: str, source_thread_id: str, forward_to: str) -> Response:
+    def _chat_forward(self, origin: str | None, source_thread_id: str, message_id: str, forward_to: str) -> Response:
         """A forward on a chat source: a compose into the conversation the user picked (``forward_to``),
         carrying the source message's text under a "Forwarded from <label>" line. One send path, no
         native forward dialog -- so LinkedIn forwards like the rest, as a new message into the picked
-        conversation. The label is the source conversation's title; the body is its latest message."""
+        conversation. The label is the source conversation's name, never its title, which can quote another
+        message (a2940); the body is ``message_id``'s, or the latest message's. With no ``forward_to`` it is a
+        new message on that account, and the editor's To picks."""
         src = self._store.get_thread(source_thread_id)
-        if src is None or not src.messages:
+        found = [m for m in src.messages if message_id in ("", m.message_id)] if src is not None else []
+        if src is None or not found or found[-1].body_text.strip() in ("", NO_BODY):
             return _json(400, {"error": "nothing to forward"}, origin)
+        source = src.source
+        body = f"Forwarded from {src.chat_name or 'a conversation'}\n\n{found[-1].body_text}"
+        if not forward_to:
+            draft = self._store.create_draft(account=src.account, source=source, kind="compose", body=body)
+            return _json(200, draft, origin)
         # The forward target is a picked conversation, exactly like a requires_picker compose: a well-formed
         # but stale or forged forward_to names nothing Bento holds, so refuse at create rather than store a
         # draft that composes into the void (the send path's picker guard only covers kind="compose"; a
         # forward draft would otherwise slip past it -- gatehouse #137).
         if self._store.get_thread(forward_to) is None:
             return _json(400, {"error": "pick a conversation Bento already knows"}, origin)
-        text = src.messages[-1].body_text
         pre = self._draft_prefill("compose", forward_to)
         account = pre.get("account") or (self._store.enabled_account_addresses()[:1] or [""])[0]
         draft = self._store.create_draft(
@@ -628,7 +694,7 @@ class ThreadsMixin(_Base):
             thread_id=forward_to,
             slack_channel=pre.get("slack_channel", ""),
             slack_conv_id=pre.get("slack_conv_id", ""),
-            body=f"Forwarded from {src.title}\n\n{text}",
+            body=body,
         )
         return _json(200, draft, origin)
 
@@ -659,12 +725,11 @@ class ThreadsMixin(_Base):
         # source (and so routed and guarded as read-only), never defaulted to 'gmail' (a2807).
         acct = self._store.get_account(account)
         source = pick("source", "") or derived or (acct.kind if acct is not None else "gmail")
-        # A forward on a chat source is a new message into the conversation the user picked (forward_to),
-        # prefilled with the source message's text. Bento composes it down the one send path; no driver
-        # calls the platform's own forward. Gmail keeps its native in-thread forward (handled below).
-        forward_to = pick("forward_to")
-        if kind == "forward" and source != "gmail" and forward_to:
-            return self._chat_forward(origin, source, thread_id, forward_to)
+        # A forward on a chat source is a new message into the conversation the user picked (forward_to), or picks
+        # next in the editor, prefilled with the source message's text. Bento composes it down the one send path; no
+        # driver calls the platform's own forward. Gmail keeps its native in-thread forward (handled below).
+        if kind == "forward" and source != "gmail":
+            return self._chat_forward(origin, thread_id, pick("message_id"), pick("forward_to"))
         # A compose whose source picks its recipient from known conversations (requires_picker) must
         # name the resolved conversation; without one it could never be a valid send, so refuse it when
         # the source was chosen explicitly. An account-kind compose still opens as a scratch draft so the
@@ -674,27 +739,87 @@ class ThreadsMixin(_Base):
         chosen = SOURCES.get(explicit) if isinstance(explicit, str) else None
         if kind == "compose" and not thread_id and chosen is not None and chosen.requires_picker:
             return _json(400, {"error": "pick a conversation Bento already knows", "requires_picker": True}, origin)
+        # Reply on one Slack message goes in that message's thread. A channel thread's draft names its thread already;
+        # one in a DM or group DM would go to the conversation itself, so it is refused rather than sent there (a2910).
+        slack_channel, reply_to = pick("slack_channel"), pick("reply_to_message_id")
+        message_id = pick("message_id")
+        if source == "slack" and kind == "reply" and message_id:
+            in_thread = "." in slack_channel
+            slack_channel = self._store.slack_reply_root(thread_id, message_id) or (slack_channel if in_thread else "")
+            if not slack_channel:
+                return _json(400, {"error": "Bento can't tell which Slack thread that message is in"}, origin)
+            reply_to = message_id.removeprefix("slack:")
         draft = self._store.create_draft(
             account=account,
             source=source,
             kind=kind,
             thread_id=thread_id,
             gmail_thread_id=pre.get("gmail_thread_id", ""),
-            slack_channel=pick("slack_channel"),
+            slack_channel=slack_channel,
             slack_conv_id=pre.get("slack_conv_id", ""),
             to_addr=pick("to"),
             cc_addr=pick("cc"),
             subject=pick("subject"),
             body=pick("body"),
-            reply_to_message_id=pick("reply_to_message_id"),
+            reply_to_message_id=reply_to,
         )
         # Reply all on a message Bento has only the summary of: the editor says the list may be short.
-        return _json(200, {**draft, "recipients_unread": "recipients_unread" in pre}, origin)
+        return _json(200, {**self._with_original(draft), "recipients_unread": "recipients_unread" in pre}, origin)
 
     def _draft_get(self, raw_id: str) -> Response:
         draft_id = self._as_int(raw_id)
         draft = self._store.get_draft(draft_id) if draft_id is not None else None
-        return _json(200, draft) if draft else _json(404, {"error": "no such draft"})
+        return _json(200, self._with_original(draft)) if draft else _json(404, {"error": "no such draft"})
+
+    def _with_original(self, draft: dict[str, object]) -> dict[str, object]:
+        """The draft with what the editor shows of the message it is about: ``forwarded`` for a mail forward, and
+        ``replying_to`` for a Slack reply."""
+        return self._with_replying_to(self._with_forwarded(draft))
+
+    def _with_replying_to(self, draft: dict[str, object]) -> dict[str, object]:
+        """The draft, and for a Slack reply where it goes as ``replying_to``: the conversation and, when it answers
+        one message, who wrote that and its words (a2910)."""
+        if draft["kind"] != "reply" or draft["source"] != "slack":
+            return draft
+        detail = self._store.get_thread(str(draft["thread_id"]))
+        if detail is None:
+            return draft
+        answered = f"slack:{draft['reply_to_message_id']}"
+        found = next((m for m in detail.messages if m.message_id == answered), None)
+        mine = found is not None and found.from_address == "self"
+        return {
+            **draft,
+            "replying_to": {
+                "conversation": detail.chat_name,
+                "from": "" if found is None else "yourself" if mine else found.from_name,
+                "text": "" if found is None else found.body_text.strip() or found.subject,
+            },
+        }
+
+    def _with_forwarded(self, draft: dict[str, object]) -> dict[str, object]:
+        """The draft, and for a mail forward the message it carries as ``forwarded``, for the editor to show (a2914).
+        Gmail's own Forward adds the conversation's latest message under what Scott wrote, so it is only shown and is
+        never part of the draft's body, which would send it twice."""
+        if draft["kind"] != "forward" or draft["source"] != "gmail":
+            return draft
+        detail = self._store.get_thread(str(draft["thread_id"]))
+        if detail is None or not detail.messages:
+            return draft
+        last = detail.messages[-1]
+        body = last.body_text.strip()
+        if body in ("", NO_BODY):
+            body = html_to_text(last.body_html).strip() if last.body_html else ""
+        return {
+            **draft,
+            "forwarded": {
+                "from": f"{last.from_name} <{last.from_address}>" if last.from_name else last.from_address,
+                "date": last.date,
+                "subject": last.subject,
+                "to": last.to,
+                "attachments": last.attachments,
+                "body": body,
+            },
+        }
 
     def _draft_update(self, raw_id: str, origin: str | None, body: bytes) -> Response:
         draft_id = self._as_int(raw_id)
@@ -725,6 +850,9 @@ class ThreadsMixin(_Base):
         raw_thread = parsed.get("thread_id")
         if isinstance(raw_thread, str):
             fields["thread_id"] = raw_thread
+            # Where in Slack that is, which its send goes by; "" for any other source or an unknown one (a2922).
+            pre = self._draft_prefill("compose", raw_thread)
+            fields |= {key: pre.get(key, "") for key in ("slack_channel", "slack_conv_id")}
         draft = self._store.update_draft(draft_id, **fields)
         if draft is not None and "refused" in draft:
             return _json(409, {"error": draft["refused"]}, origin)
@@ -800,7 +928,7 @@ class ThreadsMixin(_Base):
             return parsed
         raw_token = parsed.get("token")
         token = raw_token if isinstance(raw_token, str) else ""
-        result = self._store.send_draft(draft_id, token)
+        result = self._store.send_draft(draft_id, token, verify_new_people=self.new_people_verified)
         if result is None:
             return _json(404, {"error": "no such draft"}, origin)
         if "refused" in result:
@@ -834,25 +962,41 @@ class ThreadsMixin(_Base):
     )
 
     def _folder_count(self, folder_id: str, address: str, since: str | None, kind: str = "gmail") -> int:
-        """The count badge for one per-account folder. Gmail Inbox mirrors Gmail's nav number --
-        unread conversations in Primary. Slack has no read state, so its Inbox badge is the count of
-        conversations IN the inbox (the number that means something without unread). All Mail /
-        Archived queries membership; a system folder queries its reserved label (0 until the sweep
-        has backed it). Counts honour the ACCOUNT's own lookback window."""
+        """The count badge for one per-account folder, Gmail's nav rule: UNREAD conversations, hidden
+        at zero (a2882). Gmail Inbox is Primary's unread; a chat Inbox (no per-channel read state for
+        Slack, but DMs/Messages/Messenger/LinkedIn do carry unread) is its inbox threads with an
+        unread message. Gmail's All Mail, Sent and Trash carry no badge at all; a chat account's
+        Archived (the same membership query, relabelled) shows its unread like any folder. Snoozed and
+        every system/label folder show unread too -- except Drafts, which keeps its total, as Gmail
+        does. Counts honour the ACCOUNT's own lookback window."""
         since = self._window_since_for(address)
-        if folder_id == "inbox":
-            if kind in ("slack", "messages", "messenger", "linkedin"):
-                return self._store.count_threads(inbox_only=True, since=since, accounts=[address])
-            return self._store.count_primary_unread(address, "gmail", since=since)
-        if folder_id == "allmail":
-            return self._store.count_threads(since=since, accounts=[address])
-        if folder_id == "snoozed":
-            return self._store.count_snoozed_threads(address)
-        label_path = FOLDER_LABEL_PATHS.get(folder_id)
-        label_id = self._store.label_id_by_path(label_path) if label_path else None
-        if label_id is None:
+        chat = kind in ("slack", "messages", "messenger", "linkedin")
+        # Gmail's All Mail, Sent and Trash carry no badge at all (a chat account's Archived -- folder_id
+        # 'allmail' too -- does show unread, so it is NOT included here).
+        if folder_id in ("sent", "trash") or (folder_id == "allmail" and not chat):
             return 0
-        return self._store.count_threads(since=since, accounts=[address], label_id=label_id)
+        if folder_id == "inbox" and not chat:
+            return self._store.count_primary_unread(address, "gmail", since=since)
+        if folder_id == "snoozed":
+            return self._store.count_snoozed_threads(address, unread_only=True)
+        # A system/user folder counts its reserved label; Inbox and Archived ('allmail') count membership,
+        # not a label. An unknown or not-yet-backed label is 0.
+        label_id: int | None = None
+        if folder_id not in ("inbox", "allmail"):
+            label_path = FOLDER_LABEL_PATHS.get(folder_id)
+            label_id = self._store.label_id_by_path(label_path) if label_path else None
+            if label_id is None:
+                return 0
+        # Drafts keeps its total; every other badge counts unread conversations only.
+        return self._store.count_threads(
+            CountScope(
+                inbox_only=folder_id == "inbox",
+                since=since,
+                accounts=[address],
+                label_id=label_id,
+                unread_only=folder_id != "drafts",
+            )
+        )
 
     def _api_folders(self) -> Response:
         """The nav, Gmail "All inboxes" style: the All-inboxes view (the union of every enabled
@@ -866,7 +1010,9 @@ class ThreadsMixin(_Base):
         # with the rows the view shows (a2864). 0 until the sweep has backed the Starred label.
         starred_label_id = self._store.label_id_by_path(FOLDER_LABEL_PATHS["starred"])
         starred_count = (
-            self._store.count_threads(since=since, accounts=enabled, label_id=starred_label_id)
+            self._store.count_threads(
+                CountScope(since=since, accounts=enabled, label_id=starred_label_id, unread_only=True)
+            )
             if starred_label_id is not None
             else 0
         )
@@ -903,7 +1049,9 @@ class ThreadsMixin(_Base):
                 "all_inboxes": {
                     "id": "allinboxes",
                     "label": "All inboxes",
-                    "count": self._store.count_threads(inbox_only=True, since=since, accounts=enabled),
+                    "count": self._store.count_threads(
+                        CountScope(inbox_only=True, since=since, accounts=enabled, unread_only=True)
+                    ),
                     # Unified Starred count (the reserved Starred label across every enabled account).
                     "starred": starred_count,
                     # Unified LABELS section: every label in use by any account, merged by path.
@@ -946,10 +1094,15 @@ class ThreadsMixin(_Base):
         if not isinstance(raw_ids, list) or not isinstance(until, str):
             return _json(400, {"error": "thread_ids and until are required"}, origin)
         thread_ids = [t for t in raw_ids if isinstance(t, str)]
-        if until:
-            done = sum(1 for tid in thread_ids if self._store.snooze_thread(tid, until))
-        else:
-            done = sum(1 for tid in thread_ids if self._store.unsnooze_thread(tid))
+        done = 0
+        for tid in thread_ids:
+            if not (self._store.snooze_thread(tid, until) if until else self._store.unsnooze_thread(tid)):
+                continue
+            done += 1
+            # Every snooze uses the platform's own archive, and waking it its unarchive (Scott). A Gmail
+            # thread snoozes natively (queued to the extension by snooze_thread), so it is left alone here.
+            if self._store._gmail_thread_id(tid) is None:
+                self._store.perform_action("archive" if until else "unarchive", tid, actor="snooze")
         log.info("snooze until=%r applied to %d thread(s)", until, done)
         if done:
             self._sync.poke()  # wake the parked extension long-poll to mirror it in Gmail promptly
@@ -1013,3 +1166,29 @@ class ThreadsMixin(_Base):
         # to drain it. Cheap no-op when nothing was queued.
         self._sync.poke()
         return _json(200, {"label_ids": ids}, origin)
+
+    def _thread_labels(self, path: str, origin: str | None, body: bytes) -> Response:
+        """POST /api/threads/<id>/labels {add, remove, restore?}: apply a label change to the WHOLE thread in one
+        request. The picker sends this once per thread instead of one POST per message, so a long chat
+        tags as fast as a short one. Returns ``message_labels`` ({message_id: [ids]}) for the detail
+        chips and ``label_ids`` (the thread's label union) for the list row, so the client reflects the
+        change from the row's own labels without re-fetching the thread's message bodies. ``restore`` marks an
+        Undo: a customer label put back leaves the triage labels alone."""
+        thread_id = unquote(path[len("/api/threads/") : -len("/labels")])
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        per_message = self._store.set_thread_labels(
+            thread_id,
+            _int_list(parsed.get("add")),
+            _int_list(parsed.get("remove")),
+            restore=parsed.get("restore") is True,
+        )
+        if per_message is None:
+            return _json(404, {"error": "no such thread"}, origin)
+        # The thread's label union, path-ordered like the row chips (one query, not a client re-union).
+        union = [label.id for label in self._store.labels_for_thread(thread_id)]
+        # Filing under a customer label may have queued a Gmail delabel (item 6); wake the extension
+        # to drain it. Cheap no-op when nothing was queued.
+        self._sync.poke()
+        return _json(200, {"message_labels": per_message, "label_ids": union}, origin)

@@ -13,7 +13,10 @@ addresses only, never the query itself.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, cast
+
+from bento.sources import SOURCES
 
 from ._helpers import (
     Response,
@@ -39,6 +42,34 @@ _MAX_PENDING_ACCOUNTS = 1000
 #: Bound the transient per-query progress map, oldest query evicted first. The web UI polls the status
 #: of its current query only, so a handful is plenty; a restart drops it and the UI re-polls.
 _MAX_STATUS_QUERIES = 100
+
+#: Why the worker could not search an account, as the web UI words it. Anything else a report says is
+#: dropped, so no free text from a page reaches the status view.
+_UNASKED_REASONS = frozenset({"busy", "no_tab", "asleep", "no_answer", "failed"})
+
+
+#: Conversations named to the web UI for one account's search; the worker opens ten and lists a page of twenty.
+_MAX_UNCHECKED = 50
+_MAX_NAME_LEN = 120
+_MAX_URL_LEN = 500
+
+
+def _unchecked_of(reported: object, url_pattern: str) -> list[dict[str, str | bool]]:
+    """The conversations a service lists as matches but Bento could not check, as ``{name, url, unread}``.
+
+    They come from a page, so only a named one whose address is the service's own is kept: the UI links to it."""
+    kept: list[dict[str, str | bool]] = []
+    for each in reported if isinstance(reported, list) else []:
+        name, url = (each.get("name"), each.get("url")) if isinstance(each, dict) else (None, None)
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and isinstance(url, str)
+            and len(url) <= _MAX_URL_LEN
+            and re.match(url_pattern, url)
+        ):
+            kept.append({"name": name.strip()[:_MAX_NAME_LEN], "url": url, "unread": each.get("unread") is True})
+    return kept[:_MAX_UNCHECKED]
 
 
 class SearchMixin(_Base):
@@ -72,7 +103,8 @@ class SearchMixin(_Base):
         keep the one in-flight run rather than starting a parallel one. Without this, a resubmit resets the
         status to queued and the earlier run's late ``done`` report then marks the new submission done, so
         the UI stops polling before the newer run reports (gatehouse r5112000231). A fresh run for the same
-        phrase+account only starts once the previous one has finished (state ``done`` or never tracked).
+        phrase+account only starts once the previous one has settled (state ``done`` or ``unasked``, or never
+        tracked) -- ``unasked`` in particular must resubmit, since the tab never actually ran it (a2923).
         """
         if (self._search_status.get(query, {}).get(account) or {}).get("state") in ("queued", "running"):
             return _json(200, {"queued": True}, origin)
@@ -91,8 +123,9 @@ class SearchMixin(_Base):
 
     def _note_search(self, query: str, account: str, state: str, found: int = 0) -> None:
         """Record where this account's search of ``query`` stands, for the status view. ``queued`` on
-        submit, ``running`` when handed to the worker, ``done`` on the worker's report. Bounded: the
-        oldest query is evicted once the map is full (it is transient progress, not a store)."""
+        submit, ``running`` when handed to the worker, ``done`` on the worker's report, ``unasked`` when the
+        worker could not run it (a2923). Bounded: the oldest query is evicted once the map is full (it is
+        transient progress, not a store)."""
         bucket = self._search_status.setdefault(query, {})
         was_present = account in bucket
         bucket[account] = {"state": state, "found": found}
@@ -129,9 +162,18 @@ class SearchMixin(_Base):
         return _json(200, {"searches": [{"query": q} for q in sorted(queries)]})
 
     def _search_report(self, origin: str | None, body: bytes) -> Response:
-        """POST /api/search/report: ``{account, query, found, done}``. The results are ingested
-        separately via /api/ingest, so nothing is persisted or logged here; a ``done`` report only
-        advances the in-memory status so the web UI can show this source finished and how many it found."""
+        """POST /api/search/report: ``{account, query, found, done}``, optionally ``asked``. The results
+        are ingested separately via /api/ingest, so nothing is persisted or logged here; a ``done`` report
+        only advances the in-memory status so the web UI can show this source finished and how many it found.
+
+        ``asked: False`` (strictly the boolean) means the account was never searched, so it settles to
+        ``unasked`` with nothing found, and the UI says so rather than an honest-looking "found nothing"
+        (a2923). ``reason``, one of ``_UNASKED_REASONS``, rides along to the status so the UI can say why
+        (a2927). A non-boolean ``asked``, or its absence (an older extension never sends it), is ignored and
+        the report settles to ``done`` exactly as before.
+
+        ``unchecked`` names the conversations the service lists as matches but the worker could not check, so
+        "nothing found" is not claimed of them (a2968). Scott reads them in the status; they are never logged."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -139,19 +181,31 @@ class SearchMixin(_Base):
         query = parsed.get("query")
         found = parsed.get("found")
         if parsed.get("done") and isinstance(account, str) and isinstance(query, str):
-            count = found if isinstance(found, int) and not isinstance(found, bool) else 0
-            self._mark_search(query, account, "done", count)
+            if parsed.get("asked") is False:
+                self._mark_search(query, account, "unasked", 0)
+                reason = parsed.get("reason")
+                tracked = self._search_status.get(query, {}).get(account)
+                if tracked and isinstance(reason, str) and reason in _UNASKED_REASONS:
+                    tracked["reason"] = reason
+            else:
+                count = found if isinstance(found, int) and not isinstance(found, bool) else 0
+                known, tracked = self._store.get_account(account), self._search_status.get(query, {}).get(account)
+                descriptor = SOURCES.get(known.kind) if known else None
+                unchecked = _unchecked_of(parsed.get("unchecked"), descriptor.url_pattern) if descriptor else []
+                if tracked and unchecked:
+                    tracked["unchecked"] = unchecked
+                # Last: a page polling meanwhile stops at "done", and would say there are no older matches.
+                self._mark_search(query, account, "done", count)
         return _json(200, {"ok": True}, origin)
 
     def _search_status_view(self, query: dict[str, list[str]]) -> Response:
         """GET /api/search/status?q=PHRASE: how each account's platform search of this exact phrase stands,
         so the web UI shows a per-source "searching…" state and a clear end. ``done`` is true once every
-        account submitted for the phrase has reported (and trivially when none was, so the UI stops waiting)."""
+        account submitted for the phrase has settled -- reported ``done`` or ``unasked`` (the worker could not
+        search it, a2923; ``reason`` says why when it told us) -- and trivially when none was, so the UI stops
+        waiting either way."""
         q = _str_param(query, "q", "")
         bucket = self._search_status.get(q, {})
-        accounts = [
-            {"account": account, "state": status["state"], "found": status["found"]}
-            for account, status in sorted(bucket.items())
-        ]
-        done = all(status["state"] == "done" for status in bucket.values())
+        accounts = [{"account": account, **status} for account, status in sorted(bucket.items())]
+        done = all(status["state"] in ("done", "unasked") for status in bucket.values())
         return _json(200, {"accounts": accounts, "done": done})

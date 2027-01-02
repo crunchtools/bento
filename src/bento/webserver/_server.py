@@ -7,7 +7,9 @@ import gzip
 import os
 import re
 import signal
+import socket
 import ssl
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
@@ -45,6 +47,19 @@ class _BentoHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], app: BentoApp) -> None:
         self.app = app
         super().__init__(server_address, _RequestHandler)
+
+    def handle_error(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: tuple[str, int]
+    ) -> None:
+        """A client routinely aborts an in-flight request -- a browser cancels a prefetch, closes a tab, or
+        navigates away -- which reaches us as a ConnectionError (reset/broken pipe) on the read or the write.
+        That is the client's doing, not a server fault, so note it quietly rather than dumping a traceback that
+        reads like a crash (it was the stray ConnectionResetError in the browser-flow logs). Only the two
+        client-disconnect errors are swallowed; any other exception keeps the default traceback."""
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            log.debug("client %s disconnected mid-request", client_address)
+            return
+        super().handle_error(request, client_address)
 
 
 class _RequestHandler(BaseHTTPRequestHandler):

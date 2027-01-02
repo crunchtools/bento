@@ -14,7 +14,8 @@ from typing import Any
 import pytest
 
 from bento.eml import IngestMessage, list_attachments
-from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, ThreadRow, derive_message_id
+from bento.store import DEFAULT_SETTINGS, CountScope, Press, SourceLabel, Store, ThreadRow, derive_message_id
+from bento.store._rows import adds_attachment
 
 
 @pytest.fixture
@@ -421,6 +422,42 @@ def test_linkedin_shared_post_keeps_its_author_once_known(store: Store) -> None:
     assert observe(fuller)[0] == fuller
 
 
+@pytest.mark.parametrize("order", [("Look", "Look\n[Photo]"), ("Look\n[Photo]", "Look")])
+def test_linkedin_message_heard_with_and_without_its_picture_is_kept_once(store: Store, order: tuple[str, str]) -> None:
+    """Its id is made from its words, so the two readings arrive as two messages (a2913)."""
+
+    def hear(body: str, mid: str, photos: tuple[dict[str, str], ...] = ()) -> None:
+        row = IngestMessage(
+            source="linkedin",
+            source_message_id=f"M2-abc_{mid}",
+            source_thread_id="2-abc",
+            from_name="Ned Porter",
+            to="me",
+            subject="Look",
+            snippet=body.replace("\n", " "),
+            body_text=body,
+            ts=1_700_000_000.0,
+            photos=photos,
+        )
+        store.upsert_messages("", [row])
+
+    picture = {"id": "P1", "mime": "image/png", "data": "QUJD"}
+    for body in order:
+        hear(body, "full" if "[" in body else "thin", photos=(picture,) if body == "Look" else ())
+    hear("Look here", "other")
+    detail = store.get_thread("linkedin:2-abc")
+    assert detail is not None
+    assert sorted(m.body_text for m in detail.messages) == ["Look\n[Photo]", "Look here"]
+    [kept] = [m for m in detail.messages if "[Photo]" in m.body_text]
+    assert [p["id"] for p in kept.photos] == ["P1"]  # what only the other copy had
+
+
+def test_adds_attachment_wants_the_same_words_and_only_labels_after_them() -> None:
+    assert adds_attachment("Look\n[Photo]\n[File: plan.pdf]", "Look")
+    for fuller, thinner in [("Look", "Look"), ("Look\nhere", "Look"), ("Looks\n[Photo]", "Look"), ("\n[Photo]", "")]:
+        assert not adds_attachment(fuller, thinner), (fuller, thinner)
+
+
 def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:
     # Grid refuses conversations.members, so a group-DM member known only by the handle in the
     # conversation's "mpdm-" name arrives as "@handle". The server names it from mail it has seen
@@ -465,7 +502,7 @@ def test_snooze_hides_from_inbox_until_new_mail(store: Store) -> None:
     assert store.snooze_thread("gmail:t1", "2099-01-04T08:00:00-05:00")
     assert store.snoozed_until("gmail:t1") == "2099-01-04T13:00:00+00:00"
     assert store.list_threads(inbox_only=True) == []
-    assert store.count_threads(inbox_only=True) == 0
+    assert store.count_threads(CountScope(inbox_only=True)) == 0
     assert [r.thread_id for r in store.list_snoozed_threads([""])] == ["gmail:t1"]
     store.upsert_messages("", [old])  # a re-sync of old mail doesn't wake it
     assert store.snoozed_until("gmail:t1")
@@ -477,8 +514,23 @@ def test_snooze_hides_from_inbox_until_new_mail(store: Store) -> None:
     assert [r.thread_id for r in store.list_threads(inbox_only=True)] == ["gmail:t1"]
     assert store.snooze_thread("gmail:t1", "2099-01-04T08:00:00+00:00")
     assert store.unsnooze_thread("gmail:t1")
-    assert store.count_threads(inbox_only=True) == 1
+    assert store.count_threads(CountScope(inbox_only=True)) == 1
     assert not store.snooze_thread("gmail:nope", "2099-01-04T08:00:00+00:00")
+
+
+def test_count_snoozed_threads_unread_only_counts_unread(store: Store) -> None:
+    # The Snoozed badge counts UNREAD conversations only (a2882); the Snoozed list still shows all.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(source_message_id="su", source_thread_id="tu", subject="u", ts=1_700_000_000.0, unread=True),
+            IngestMessage(source_message_id="sr", source_thread_id="tr", subject="r", ts=1_700_000_000.0, unread=False),
+        ],
+    )
+    assert store.snooze_thread("gmail:tu", "2099-01-04T08:00:00+00:00")
+    assert store.snooze_thread("gmail:tr", "2099-01-04T08:00:00+00:00")
+    assert store.count_snoozed_threads("") == 2
+    assert store.count_snoozed_threads("", unread_only=True) == 1
 
 
 def test_count_threads_by_source(store: Store) -> None:
@@ -490,9 +542,22 @@ def test_count_threads_by_source(store: Store) -> None:
             IngestMessage(source="slack", source_thread_id="C1", subject="c"),
         ],
     )
-    assert store.count_threads() == 3
-    assert store.count_threads("gmail") == 2
-    assert store.count_threads("slack") == 1
+    assert store.count_threads(CountScope()) == 3
+    assert store.count_threads(CountScope(source="gmail")) == 2
+    assert store.count_threads(CountScope(source="slack")) == 1
+
+
+def test_count_threads_unread_only_counts_only_unread_conversations(store: Store) -> None:
+    # The Gmail-style nav badge counts UNREAD conversations, not every one (a2882).
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(source="gmail", source_thread_id="T1", subject="unread one", unread=True),
+            IngestMessage(source="gmail", source_thread_id="T2", subject="read one", unread=False),
+        ],
+    )
+    assert store.count_threads(CountScope(source="gmail")) == 2
+    assert store.count_threads(CountScope(source="gmail", unread_only=True)) == 1
 
 
 def test_list_threads_filters_by_source(store: Store) -> None:
@@ -1590,34 +1655,34 @@ def test_inbox_read_lagging_a_trash_does_not_bring_the_thread_back(store: Store)
 
 
 def _age_bento_archive(store: Store) -> None:
-    """Push every Bento archive/trash stamp and its action well past the 10-minute lag window, so a
-    complete pass reads them as settled rather than same-change lag."""
+    """Push every Bento archive/trash stamp and its action so far back that Bento no longer waits for Gmail to
+    confirm it, so a complete pass has its say."""
     store._conn.execute(
         "UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00' WHERE inbox_reason LIKE 'user:%'"
     )
     store._conn.execute(
-        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', updated_at = '2026-01-01T00:00:01+00:00'"
+        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', landed_at = '2026-01-01T00:00:01+00:00'"
     )
     store._conn.commit()
 
 
 def test_stale_bento_archive_yields_to_gmail_inbox_truth(store: Store) -> None:
     # Scott archived in Bento; Gmail accepted it (ok) but kept the thread in the inbox. A confirmed,
-    # complete in:inbox pass that still lists it, once the archive is past the lag window and no
-    # archive action is in flight, is Gmail's truth: let Gmail win and put the thread back (a2800).
+    # complete in:inbox pass that still lists it, once Bento has stopped waiting for Gmail to confirm the
+    # archive, is Gmail's truth: let Gmail win and put the thread back (a2800).
     store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
     store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=False)
     store.perform_action("archive", f"gmail:{_THREAD_HEX}")
     [act] = store.pending_actions("worker@example.com")
     store.complete_action(act["id"], ok=True)
 
-    # Within the lag window the archive is respected: the pass must not resurrect it.
+    # Until then the archive is respected: the pass must not resurrect it.
     added, _ = store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=True)
     assert added == 0
     [(in_inbox, reason)] = store._conn.execute("SELECT in_inbox, inbox_reason FROM messages").fetchall()
     assert (in_inbox, reason) == (0, "user:archive")
 
-    # Past the window, with the archive settled and nothing in flight, Gmail's listing wins.
+    # Past that, Gmail's listing wins.
     _age_bento_archive(store)
     added, _ = store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=True)
     assert added == 1
@@ -1744,6 +1809,87 @@ def test_inbox_view_restore_respects_the_sync_window_floor(store: Store) -> None
     assert _membership(store, "gmail:m1") == (1, "inbox-view")
 
 
+#: A single-message thread Gmail keyed thread == message (its stored thread_id equals its message id), and
+#: the NEW thread id Gmail minted when it re-keyed the thread on relabel (a2876).
+_REKEY_HEX = "1a2607929b92e32a"
+_REKEY_NEW_HEX = "1a2607929b92ffff"
+
+
+def _gmail_single_msg(mid: str, thread: str) -> IngestMessage:
+    """A Gmail message with an explicit thread id, for the re-key case where thread id and message id differ."""
+    return IngestMessage(source="gmail", source_message_id=mid, source_thread_id=thread, eml=_EML_MSG1)
+
+
+def test_inbox_view_restores_a_rekeyed_thread_by_its_stable_message_id(store: Store) -> None:
+    # a2876: Gmail re-keys a thread's id when it is relabelled. A single-message thread Bento stored keyed by
+    # its message id (thread_id == message id) was archived in Bento but is still in Gmail's Inbox; a fresh
+    # #inbox render now reports the conversation under a NEW thread id, so matching the restore only on the
+    # thread id misses the stored row and strands it forever. The message id survives the re-key, so the view
+    # restore reaches the stored row by it.
+    store.upsert_messages("worker@example.com", [_gmail_single_msg(_REKEY_HEX, _REKEY_HEX)])
+    store.set_inbox_truth("worker@example.com", "gmail", {_REKEY_HEX}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", f"gmail:{_REKEY_HEX}")
+    [act] = store.pending_actions("worker@example.com")
+    store.complete_action(act["id"], ok=True)
+    _age_bento_archive(store)
+    assert _membership(store, f"gmail:{_REKEY_HEX}") == (0, "user:archive")
+
+    # The view render carries Gmail's NEW thread id, which matches no stored row: thread-id matching alone
+    # restores nothing.
+    assert store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_REKEY_NEW_HEX}"}, "2000-01-01") == 0
+    assert _membership(store, f"gmail:{_REKEY_HEX}")[0] == 0
+
+    # But the render still reports the stable message id, which does match the stored row: restore by it.
+    restored = store.restore_inbox_from_view(
+        "worker@example.com",
+        "gmail",
+        {f"gmail:{_REKEY_NEW_HEX}"},
+        "2000-01-01",
+        message_ids={f"gmail:{_REKEY_HEX}"},
+    )
+    assert restored == 1
+    assert _membership(store, f"gmail:{_REKEY_HEX}") == (1, "inbox-view")
+
+
+def test_inbox_view_message_id_match_still_wont_push_fresh_mail_in(store: Store) -> None:
+    # a2876 guard: matching the view restore on a message id must keep the add-only arm's safety -- a
+    # brand-new, never-placed row (inbox_reason 'inbox-scrape', not an archive the view can correct) is NOT
+    # pushed into the inbox by a render, however the render names it, so a stale view can't surface fresh mail.
+    store.upsert_messages("worker@example.com", [_gmail_single_msg(_REKEY_HEX, _REKEY_HEX)])
+    assert _membership(store, f"gmail:{_REKEY_HEX}") == (0, "inbox-scrape")
+    assert (
+        store.restore_inbox_from_view(
+            "worker@example.com", "gmail", set(), "2000-01-01", message_ids={f"gmail:{_REKEY_HEX}"}
+        )
+        == 0
+    )
+    assert _membership(store, f"gmail:{_REKEY_HEX}")[0] == 0
+
+
+def test_folder_truth_beats_the_age_floor_but_a_view_render_does_not(store: Store) -> None:
+    # a2876 / Mondo: a thread last touched before the sync window that Gmail's inbox still lists. Gmail's own
+    # Inbox-FOLDER (fd) listing is the authoritative label index, so its truth pass restores the thread
+    # regardless of age; a rendered #inbox view must NOT (a stale render can't drag old mail in), so it stays
+    # floored. The two arms diverge on exactly this old, out-of-window thread.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])  # dated 2026-12-17
+    store._conn.execute("UPDATE messages SET in_inbox = 0, inbox_reason = 'inbox-truth' WHERE message_id = 'gmail:m1'")
+    store._conn.commit()
+    floor = "2027-06-01T00:00:00+00:00"  # after the message's date: it is outside the window
+
+    # The rendered-view restore keeps the floor (reason is eligible, so only the floor can be gating it).
+    assert store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_THREAD_HEX}"}, floor) == 0
+    assert _membership(store, "gmail:m1")[0] == 0
+    # A floored truth add (the rendered search path) also leaves the old thread out.
+    assert store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor=floor, remove=False) == (0, 0)
+    assert _membership(store, "gmail:m1")[0] == 0
+    # The authoritative folder listing restores it regardless of age.
+    added, _ = store.set_inbox_truth(
+        "worker@example.com", "gmail", {"m1"}, floor=floor, remove=False, unfloored_adds=True
+    )
+    assert added == 1
+    assert _membership(store, "gmail:m1") == (1, "inbox-truth")
+
+
 def test_a_gmail_archive_is_not_done_until_gmail_confirms_it(store: Store) -> None:
     # Regression (a2862): queuing an archive must NOT mark it done. It stays queued, Bento hiding the
     # thread locally, until the extension reports Gmail actually applied it (complete_action ok=True).
@@ -1778,7 +1924,7 @@ def test_reconcile_messenger_inbox_sweeps_threads_absent_from_the_walk(store: St
     old = datetime.now(UTC) - timedelta(days=30)
     _messenger_inbox_row(store, "keep", ts=old)
     _messenger_inbox_row(store, "gone", ts=old)
-    swept = store.reconcile_messenger_inbox("me", {"messenger:keep"})
+    swept = store.reconcile_inbox_from_walk("me", "messenger", {"messenger:keep"})
     assert swept == ["messenger:gone"]
     membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
     assert membership == {"messenger:keep": 1, "messenger:gone": 0}
@@ -1798,7 +1944,7 @@ def test_reconcile_messenger_inbox_guards_unread_recent_row_and_recent_action(st
         (now, now),
     )
     store._conn.commit()
-    assert store.reconcile_messenger_inbox("me", {"messenger:other"}) == []
+    assert store.reconcile_inbox_from_walk("me", "messenger", {"messenger:other"}) == []
     assert all(v == 1 for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall())
 
 
@@ -1810,17 +1956,17 @@ def test_messenger_sweep_high_water_refuses_a_shrunk_walk(store: Store) -> None:
     for i in range(200):
         _messenger_inbox_row(store, f"c{i}", ts=old)
     # Establish the bar at 144 via two agreeing walks (confirm_gap_min=0 skips the install wait here).
-    store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
-    r1 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
+    store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
+    r1 = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
     assert r1["applied"] is True
     assert r1["high_water"] == 144
     assert r1["removed"] == 56  # c144..c199 dropped; c0..c143 kept
-    r2 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(56)})
+    r2 = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(56)})
     assert r2["applied"] is False
     assert r2["removed"] == 0
     assert r2["high_water"] == 144  # the bar is unchanged by a refused walk
     # A walk within the margin is accepted and raises the bar.
-    r3 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(160)})
+    r3 = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(160)})
     assert r3["applied"] is True
     assert r3["high_water"] == 160
 
@@ -1833,21 +1979,167 @@ def test_messenger_sweep_waits_for_two_agreeing_walks_before_the_first_sweep(sto
     for i in range(60):
         _messenger_inbox_row(store, f"c{i}", ts=old)
     seen = {f"messenger:c{i}" for i in range(50)}
-    r1 = store.messenger_sweep_if_authoritative("me", seen)
+    r1 = store.sweep_if_authoritative("me", "messenger", seen)
     assert r1["applied"] is False  # recorded as a candidate, nothing swept
-    r2 = store.messenger_sweep_if_authoritative("me", seen)
+    r2 = store.sweep_if_authoritative("me", "messenger", seen)
     assert r2["applied"] is False  # a second walk too soon is still refused
     assert all(v == 1 for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall())
     # Age the candidate past the confirm gap; a second agreeing walk now sweeps and sets the bar.
     store._conn.execute(
-        "UPDATE messenger_sweep_state SET candidate_at = ?",
+        "UPDATE inbox_sweep_state SET candidate_at = ? WHERE source = 'messenger'",
         ((datetime.now(UTC) - timedelta(minutes=11)).isoformat(),),
     )
     store._conn.commit()
-    r3 = store.messenger_sweep_if_authoritative("me", seen)
+    r3 = store.sweep_if_authoritative("me", "messenger", seen)
     assert r3["applied"] is True
     assert r3["high_water"] == 50
     assert r3["removed"] == 10  # c50..c59 dropped
+
+
+def test_reconcile_messenger_inbox_floored_reaches_only_what_the_walk_covered(store: Store) -> None:
+    # The walk's floor bounds the sweep: a chat deleted BELOW the floor (older than the deepest row the walk
+    # drew) is left alone, while a gone chat at or above it is dropped. A deeper walk (lower floor) reaches an
+    # old deleted chat the shallow top-of-list floor never covered -- the a2884 fix for chats Scott deleted on
+    # Messenger that were older than the recent window.
+    nov = datetime(2026, 11, 1, tzinfo=UTC)
+    dec = datetime(2026, 12, 20, tzinfo=UTC)
+    _messenger_inbox_row(store, "keep", ts=dec)
+    _messenger_inbox_row(store, "gone_recent", ts=dec)
+    _messenger_inbox_row(store, "gone_old", ts=nov)
+    floor = datetime(2026, 12, 1, tzinfo=UTC).isoformat()  # between the two gone chats
+    swept = store.reconcile_inbox_from_walk("me", "messenger", {"messenger:keep"}, floor=floor)
+    assert swept == ["messenger:gone_recent"]
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone_recent": 0, "messenger:gone_old": 1}
+    # A deeper floor now reaches the old chat too.
+    deep = datetime(2026, 10, 1, tzinfo=UTC).isoformat()
+    assert store.reconcile_inbox_from_walk("me", "messenger", {"messenger:keep"}, floor=deep) == ["messenger:gone_old"]
+
+
+def test_reconcile_messenger_inbox_stamps_gone_at_source(store: Store) -> None:
+    # A swept chat carries the recoverable reason 'gone-at-source' (never deleted), so it can come back (a2884).
+    old = datetime.now(UTC) - timedelta(days=30)
+    _messenger_inbox_row(store, "gone", ts=old)
+    store.reconcile_inbox_from_walk("me", "messenger", {"messenger:other"})
+    reason = store._conn.execute("SELECT inbox_reason FROM messages WHERE thread_id = 'messenger:gone'").fetchone()[0]
+    assert reason == "gone-at-source"
+
+
+def test_messenger_sweep_floored_sweeps_on_the_first_walk(store: Store) -> None:
+    # With a floor the removal is bounded to what the walk covered, so a single honest walk sweeps at once -- no
+    # two-walk candidate wait, which never let a first walk drop a long-deleted chat (a2884). A shrunk floored
+    # walk is still refused by the cross-tab high-water guard.
+    old = datetime.now(UTC) - timedelta(days=30)
+    for i in range(20):
+        _messenger_inbox_row(store, f"c{i}", ts=old)
+    floor = (datetime.now(UTC) - timedelta(days=60)).isoformat()
+    r = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(15)}, floor=floor)
+    assert r["applied"] is True
+    assert r["removed"] == 5  # c15..c19, on the FIRST walk
+    assert r["high_water"] == 15
+    r2 = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(5)}, floor=floor)
+    assert r2["applied"] is False  # 5 is below 15 - margin(5): a shrunk walk never sweeps
+    assert r2["skipped"] == "below high-water"
+
+
+def test_messenger_sweep_complete_walk_sweeps_every_unseen_thread_at_any_age(store: Store) -> None:
+    # A COMPLETE walk reached the list's bottom, so it is authoritative over the whole list: it sweeps an unseen
+    # chat OLDER than any chat still in the list, which a floored walk (bounded to its deepest drawn row) would
+    # miss. This is Prime's live case -- a short, fully-drawn Chats list (7 chats) that must still drop the stale
+    # "Events" chats Scott deleted months ago (a2884). It sweeps on the FIRST walk, with no floor and no two-walk wait.
+    recent = datetime.now(UTC) - timedelta(days=1)
+    stale = datetime(2026, 10, 1, tzinfo=UTC)  # older than anything still in Chats
+    for i in range(7):
+        _messenger_inbox_row(store, f"keep{i}", ts=recent)
+    _messenger_inbox_row(store, "events1", ts=stale)
+    _messenger_inbox_row(store, "events2", ts=stale)
+    seen = {f"messenger:keep{i}" for i in range(7)}
+    r = store.sweep_if_authoritative("me", "messenger", seen, complete=True)
+    assert r["applied"] is True
+    assert sorted(r["swept"]) == ["messenger:events1", "messenger:events2"]  # both stale chats, on the first walk
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership["messenger:events1"] == 0
+    assert membership["messenger:events2"] == 0
+    assert all(membership[f"messenger:keep{i}"] == 1 for i in range(7))
+    # A later, much smaller "complete" read is still refused by the cross-tab high-water guard.
+    r2 = store.sweep_if_authoritative("me", "messenger", {"messenger:keep0"}, complete=True)
+    assert r2["applied"] is False
+    assert r2["skipped"] == "below high-water"
+
+
+def _messenger_archived_row(
+    store: Store, cid: str, *, archived_at: str, ts: datetime | None = None, account: str = "me", request: str = ""
+) -> None:
+    """Insert one out-of-inbox, Bento-archived Messenger row for thread ``messenger:<cid>`` (a2884)."""
+    received = (ts or datetime.now(UTC)).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc,"
+        " in_inbox, archived_at, request) VALUES (?,?,'messenger',?,'{}',?,?,0,?,?)",
+        (f"messenger:M{cid}_x", f"messenger:{cid}", account, received, received, archived_at, request),
+    )
+    store._conn.commit()
+
+
+def _messenger_action(
+    store: Store, cid: str, *, state: str, updated_at: str, action: str = "archive", account: str = "me"
+) -> None:
+    store._conn.execute(
+        "INSERT INTO actions (action, thread_id, account, state, landed_at, settled_at, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (action, f"messenger:{cid}", account, state, *[updated_at if state == "done" else ""] * 2, *[updated_at] * 2),
+    )
+    store._conn.commit()
+
+
+def test_bring_back_messenger_places_returns_a_mirrored_archive_back_in_chats(store: Store) -> None:
+    # Michael Ellek: archived in Bento (the archive reached Messenger), then he replied, so Messenger moved the
+    # chat back to Chats. Its presence in the walk is the platform's word that it belongs in the inbox again, so
+    # Bento brings it back -- the placement truth LinkedIn's places sweep already follows (a2884).
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    _messenger_archived_row(store, "ellek", archived_at=hour_ago)
+    _messenger_action(store, "ellek", state="done", updated_at=hour_ago)  # the archive reached Messenger
+    assert store.bring_back_places("me", "messenger", {"messenger:ellek"}, "messenger:inbox") == ["messenger:ellek"]
+    row = store._conn.execute("SELECT in_inbox, archived_at, inbox_reason FROM messages").fetchone()
+    assert (row["in_inbox"], row["archived_at"], row["inbox_reason"]) == (1, "", "messenger:inbox")
+
+
+def test_bring_back_messenger_places_leaves_a_local_only_archive_alone(store: Store) -> None:
+    # Chris Campbell: archived in Bento but the archive never reached Messenger (state 'local'), so the chat
+    # never left Chats. Its being there is NOT Messenger moving it back -- that is a2893's to replay, not this
+    # one's to resurrect, so a2884 leaves it archived.
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    _messenger_archived_row(store, "campbell", archived_at=hour_ago)
+    _messenger_action(store, "campbell", state="local", updated_at=hour_ago)
+    assert store.bring_back_places("me", "messenger", {"messenger:campbell"}, "messenger:inbox") == []
+    assert store._conn.execute("SELECT in_inbox FROM messages").fetchone()[0] == 0
+
+
+def test_bring_back_messenger_places_respects_the_user_action_grace(store: Store) -> None:
+    # A mirrored archive is past grace, but a fresh archive is still on its way: don't fight Scott's own change,
+    # even though the chat is back in the walk (a2884).
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    _messenger_archived_row(store, "fresh", archived_at=hour_ago)
+    _messenger_action(store, "fresh", state="done", updated_at=hour_ago)
+    _messenger_action(store, "fresh", state="queued", updated_at=datetime.now(UTC).isoformat())
+    assert store.bring_back_places("me", "messenger", {"messenger:fresh"}, "messenger:inbox") == []
+    assert store._conn.execute("SELECT MAX(in_inbox) FROM messages").fetchone()[0] == 0
+
+
+def test_messenger_sweep_brings_back_and_sweeps_in_one_authoritative_walk(store: Store) -> None:
+    # One floored walk both returns a mirrored archive that is back in Chats AND drops a chat gone at the source.
+    old = datetime.now(UTC) - timedelta(days=30)
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    _messenger_inbox_row(store, "keep", ts=old)
+    _messenger_inbox_row(store, "gone", ts=old)
+    _messenger_archived_row(store, "ellek", archived_at=hour_ago, ts=old)
+    _messenger_action(store, "ellek", state="done", updated_at=hour_ago)
+    floor = (datetime.now(UTC) - timedelta(days=60)).isoformat()
+    r = store.sweep_if_authoritative("me", "messenger", {"messenger:keep", "messenger:ellek"}, floor=floor)
+    assert r["applied"] is True
+    assert r["back"] == 1
+    assert r["removed"] == 1
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone": 0, "messenger:ellek": 1}
 
 
 def _messenger_row_full(store: Store, cid: str, mid: str, *, date_raw: str, ts_iso: str, account: str = "me") -> None:
@@ -1894,7 +2186,7 @@ def test_reconcile_messenger_inbox_empty_set_is_a_no_op(store: Store) -> None:
     # An empty authoritative set must never empty the inbox (a failed/short walk is refused upstream, but
     # the store guards it too).
     _messenger_inbox_row(store, "keep")
-    assert store.reconcile_messenger_inbox("me", set()) == []
+    assert store.reconcile_inbox_from_walk("me", "messenger", set()) == []
     assert [v for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall()] == [1]
 
 
@@ -2217,39 +2509,6 @@ def test_set_drafts_truth_is_a_noop_without_a_floor(store: Store) -> None:
     assert _labelled(store, "Drafts") == []
 
 
-def test_a_trash_gmail_dropped_is_sent_again_then_given_back(store: Store) -> None:
-    # Gmail took the trash (200) but never applied it: complete inbox passes keep listing the thread.
-    # Bento sends it again until ACTION_MAX_ATTEMPTS tries since Casey's change, then lets Gmail win.
-    from bento.store import ACTION_MAX_ATTEMPTS
-
-    def age_everything() -> None:
-        store._conn.execute("UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00'")
-        store._conn.execute("UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00'")
-        store._conn.commit()
-
-    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
-    [mid] = [r["message_id"] for r in store._conn.execute("SELECT message_id FROM messages")]
-    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
-    [first] = store.pending_actions("worker@example.com")
-    store.complete_action(first["id"], ok=True)
-    # Within ten minutes of his change, Gmail's lag is expected: nothing is re-sent.
-    assert store.repush_unapplied("worker@example.com", {mid}, "2000-01-01") == (0, 0)
-    for _ in range(ACTION_MAX_ATTEMPTS - 1):
-        age_everything()
-        assert store.repush_unapplied("worker@example.com", {mid}, "2000-01-01") == (1, 0)
-        [again] = store.pending_actions("worker@example.com")
-        assert again["action"] == "trash"
-        # Still open: the next pass does not queue a second copy.
-        assert store.repush_unapplied("worker@example.com", {mid}, "2000-01-01") == (0, 0)
-        store.complete_action(again["id"], ok=True)
-    age_everything()
-    assert store.repush_unapplied("worker@example.com", {mid}, "2000-01-01") == (0, 1)
-    [(in_inbox,)] = store._conn.execute("SELECT in_inbox FROM messages").fetchall()
-    assert in_inbox == 1
-    # A thread the pass no longer lists took in Gmail: nothing to do.
-    assert store.repush_unapplied("worker@example.com", set(), "2000-01-01") == (0, 0)
-
-
 def test_action_handed_out_with_no_report_is_queued_again(store: Store) -> None:
     # The browser closed after taking the action and before reporting it: past the report timeout
     # the action counts as a failed try and goes back in the queue.
@@ -2530,7 +2789,7 @@ def test_folder_count_equals_list_over_every_folder_with_stubs(store: Store) -> 
         store.set_message_labels(message_id, [lid for lid in folders.values() if lid is not None], [])
 
     for name, label_id in folders.items():
-        count = store.count_threads(since=cutoff, accounts=[acct], label_id=label_id)
+        count = store.count_threads(CountScope(since=cutoff, accounts=[acct], label_id=label_id))
         listed = store.list_threads(since=cutoff, accounts=[acct], label_id=label_id)
         assert count == len(listed), f"folder {name}: count {count} != list {len(listed)}"
         # The old-but-stubbed thread must be in neither; only the genuinely recent one survives.
@@ -2538,7 +2797,7 @@ def test_folder_count_equals_list_over_every_folder_with_stubs(store: Store) -> 
         assert all(row.thread_id != "gmail:oldthread" for row in listed)
 
     # The inbox view (inbox_only) is no different: the stub must not float its thread back in.
-    assert store.count_threads(inbox_only=True, since=cutoff, accounts=[acct]) == len(
+    assert store.count_threads(CountScope(inbox_only=True, since=cutoff, accounts=[acct])) == len(
         store.list_threads(inbox_only=True, since=cutoff, accounts=[acct])
     )
 
@@ -2754,6 +3013,60 @@ def test_relabel_queued_on_add_and_merged_per_thread(store: Store) -> None:
     assert action["undo"] == {"added_labels": {"Projects/RHEL": ["gmail:m1", "gmail:m3"]}, "removed_labels": {}}
 
 
+def test_set_thread_labels_tags_every_message_in_one_call(store: Store) -> None:
+    # One thread-level call labels every message of the thread and returns each message's ids; it
+    # mirrors to Gmail as the SAME single merged relabel action the per-message loop produced above.
+    ids = _relabel_setup(store)
+    thread_id = f"gmail:{_THREAD_HEX}"
+    result = store.set_thread_labels(thread_id, [ids["Projects/RHEL"]], [])
+    assert result == {"gmail:m1": [ids["Projects/RHEL"]], "gmail:m3": [ids["Projects/RHEL"]]}
+    assert "Projects/RHEL" in _paths_on(store, "gmail:m1")
+    assert "Projects/RHEL" in _paths_on(store, "gmail:m3")
+    [action] = _relabels(store)
+    assert action["state"] == "queued"
+    assert action["undo"] == {"added_labels": {"Projects/RHEL": ["gmail:m1", "gmail:m3"]}, "removed_labels": {}}
+
+
+def test_set_thread_labels_unknown_thread_is_none(store: Store) -> None:
+    _relabel_setup(store)
+    assert store.set_thread_labels("gmail:nosuchthread", [1], []) is None
+    assert _relabels(store) == []  # nothing queued for a thread that does not exist
+
+
+def test_set_thread_labels_strips_triage_across_the_whole_thread(store: Store) -> None:
+    # Scott's rule rides the thread-level call too: filing the thread under a customer label clears
+    # @Action on EVERY message it was on, and queues ONE delabel carrying both messages.
+    _relabel_setup(store)
+    customer_path = "organizations/Customers/Acme"
+    customer = store.find_or_create_source_label(SourceLabel("gmail", customer_path, "Acme", customer_path), _RH)
+    action_label = store.find_or_create_source_label(SourceLabel("gmail", "@Action", "@Action", "@Action"), _RH)
+    store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m1', ?)", (action_label.id,))
+    store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m3', ?)", (action_label.id,))
+    store._conn.commit()
+    store.set_thread_labels(f"gmail:{_THREAD_HEX}", [customer.id], [])
+    assert "@Action" not in _paths_on(store, "gmail:m1")
+    assert "@Action" not in _paths_on(store, "gmail:m3")
+    delabels = store._conn.execute("SELECT undo FROM actions WHERE action = 'delabel' ORDER BY id").fetchall()
+    assert len(delabels) == 1  # one merged delabel for the whole thread, not one per message
+    assert json.loads(delabels[0]["undo"]) == {"removed_action_labels": {"@Action": ["gmail:m1", "gmail:m3"]}}
+
+
+def test_undo_of_a_removed_customer_label_restores_it_and_keeps_the_triage_labels(store: Store) -> None:
+    # Putting Acme back is no new filing, so @Action beside it stays, in Bento and in Gmail (a2905).
+    _relabel_setup(store)
+    path = "organizations/Customers/Acme"
+    acme = store.find_or_create_source_label(SourceLabel("gmail", path, "Acme", path), _RH).id
+    action = store.find_or_create_source_label(SourceLabel("gmail", "@Action", "@Action", "@Action"), _RH).id
+    thread_id = f"gmail:{_THREAD_HEX}"
+    store.set_thread_labels(thread_id, [acme], [])
+    store.set_thread_labels(thread_id, [action], [])
+    store.set_thread_labels(thread_id, [], [acme])
+    store.set_thread_labels(thread_id, [acme, action], [], restore=True)
+    for message_id in ("gmail:m1", "gmail:m3"):
+        assert {path, "@Action"} <= set(_paths_on(store, message_id))
+    assert store._conn.execute("SELECT COUNT(*) FROM actions WHERE action = 'delabel'").fetchone()[0] == 0
+
+
 def test_relabel_queued_on_remove(store: Store) -> None:
     ids = _relabel_setup(store)
     store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])
@@ -2794,6 +3107,23 @@ def test_labels_for_account_flags_bento_only_labels(store: Store) -> None:
     assert flags["Customers/Acme"] is False
     assert flags["Projects/RHEL"] is False
     assert flags["Bento only"] is True
+
+
+def test_labels_for_account_badge_counts_only_unread_conversations(store: Store) -> None:
+    # The nav label badge counts UNREAD conversations, Gmail-style (a2882): the list still shows every
+    # thread carrying the label, but a read one drops off the badge.
+    store.upsert_messages(
+        _RH,
+        [
+            IngestMessage(source="gmail", source_message_id="u1", source_thread_id="TU", subject="u", unread=True),
+            IngestMessage(source="gmail", source_message_id="r1", source_thread_id="TR", subject="r", unread=False),
+        ],
+    )
+    work = store.find_or_create_source_label(SourceLabel("gmail", "WorkLbl", "WorkLbl", "WorkLbl"), _RH).id
+    assert store.set_message_labels("gmail:u1", [work], []) is not None
+    assert store.set_message_labels("gmail:r1", [work], []) is not None
+    counts = {label.path: label.count for label in store.labels_for_account(_RH)}
+    assert counts["WorkLbl"] == 1  # only the unread thread lights the badge
 
 
 def test_tried_and_unresolved_label_is_mirror_pending_and_not_queued(store: Store) -> None:
@@ -2984,6 +3314,72 @@ def test_failed_first_snooze_unsnoozes(store: Store) -> None:
         [action] = store.pending_actions(_RH)
         store.complete_action(action["id"], ok=False, error="Gmail answered 400")
     assert store.snoozed_until(tid) == ""
+
+
+# ---- snooze archives at the source; a due or early wake unarchives there (a2896) --------------
+
+
+def _chat_inbox(store: Store, thread_id: str, source: str) -> str:
+    """Seed one chat-source conversation (slack/messenger/linkedin/messages) in the inbox, keyed by a
+    source-prefixed Bento thread id so perform_action's source locators find it."""
+    store.upsert_messages("", [_msg(subject=f"Hi {thread_id}", source_thread_id="X")])
+    store._conn.execute(
+        "UPDATE messages SET thread_id = ?, source = ?, in_inbox = 1, inbox_reason = 'test'",
+        (thread_id, source),
+    )
+    store._conn.commit()
+    return thread_id
+
+
+def _in_inbox(store: Store, thread_id: str) -> bool:
+    row = store._conn.execute("SELECT MAX(in_inbox) FROM messages WHERE thread_id = ?", (thread_id,)).fetchone()
+    return bool(row[0])
+
+
+def test_due_source_snooze_unarchives_at_the_source(store: Store) -> None:
+    tid = _chat_inbox(store, "linkedin:L1", "linkedin")
+    assert store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    assert store.perform_action("archive", tid, actor="snooze")["state"] == "queued"
+    assert not _in_inbox(store, tid)  # archived where it lives: out of the inbox while it sleeps
+    assert store.due_source_snoozes() == []  # not due yet
+    # The snooze comes due: it is handed back for a source unarchive and its row dropped.
+    store._conn.execute("UPDATE snoozes SET until = '2000-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.due_source_snoozes() == [tid]
+    assert store.snoozed_until(tid) == ""
+    assert store.due_source_snoozes() == []  # idempotent: nothing left to wake
+    assert store.perform_action("unarchive", tid, actor="snooze")["state"] == "queued"
+    assert _in_inbox(store, tid)  # back in the Bento inbox
+
+
+def test_due_source_snoozes_leaves_gmail_and_unarchived_snoozes(store: Store) -> None:
+    # A Gmail snooze, even due, is never returned here: Gmail wakes its own natively.
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1)])
+    assert store.snooze_thread(f"gmail:{_THREAD_HEX}", "2099-01-04T08:00:00+00:00")
+    # A non-Gmail snooze that never archived at the source is left alone too.
+    stid = _chat_inbox(store, "slack:C1", "slack")
+    assert store.snooze_thread(stid, "2099-01-04T08:00:00+00:00")
+    store._conn.execute("UPDATE snoozes SET until = '2000-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.due_source_snoozes() == []
+
+
+def test_new_mail_hands_a_source_snooze_to_the_due_wake(store: Store) -> None:
+    tid = _chat_inbox(store, "messenger:T1", "messenger")
+    assert store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    # Messenger's mirror is off by default, so the archive stays Bento-local -- but it is still recorded
+    # with actor 'snooze', which is all the due wake needs to know it must unarchive at the source.
+    assert store.perform_action("archive", tid, actor="snooze") is not None
+    assert not _in_inbox(store, tid)
+    # Back-date the snooze so the thread's existing message counts as newer -- new mail wakes it early.
+    store._conn.execute("UPDATE snoozes SET created_at = '2000-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    with store._lock:
+        store._wake_snoozes_locked({tid})
+    store._conn.commit()
+    # It reads as awake at once, but is handed to the due wake to unarchive at the source (not dropped).
+    assert store.snoozed_until(tid) == ""
+    assert store.due_source_snoozes() == [tid]
 
 
 # ---- create_draft: reuse an unsent draft for the same (thread, kind) (a2821) ------------
@@ -3210,8 +3606,8 @@ def test_gmail_labels_skip_a_thread_with_a_relabel_in_flight(store: Store) -> No
     [action] = store.pending_actions(_RH)
     store.complete_action(action["id"], ok=True)
     assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 0  # done just now: still guarded
-    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
-    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    long_ago = (datetime.now(UTC) - timedelta(minutes=61)).isoformat()
+    store._conn.execute("UPDATE actions SET landed_at = ? WHERE id = ?", (long_ago, action["id"]))
     store._conn.commit()
     assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 1
     assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
@@ -3226,8 +3622,8 @@ def test_a_row_drawn_before_a_label_change_does_not_undo_it(store: Store) -> Non
     store.complete_action(action["id"], ok=True)
     store.sync_message_source_labels("gmail:m3", "gmail", [])  # done just now: still guarded
     assert "Customers/Acme" in _paths_on(store, "gmail:m3")
-    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
-    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    long_ago = (datetime.now(UTC) - timedelta(minutes=61)).isoformat()
+    store._conn.execute("UPDATE actions SET landed_at = ? WHERE id = ?", (long_ago, action["id"]))
     store._conn.commit()
     store.sync_message_source_labels("gmail:m3", "gmail", [])
     assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
@@ -3554,7 +3950,7 @@ def test_an_old_conversation_in_the_inbox_shows_on_linkedin_only(store: Store, s
     store._conn.commit()
     want = [old] if shown else []
     assert [t.thread_id for t in store.list_threads(inbox_only=True, since=window, accounts=accounts)] == want
-    assert store.count_threads(inbox_only=True, since=window, accounts=accounts) == len(want)
+    assert store.count_threads(CountScope(inbox_only=True, since=window, accounts=accounts)) == len(want)
     assert store.list_threads(since=window, accounts=accounts) == []
     for reset in (True, False):
         up, tomb, _ = store.sync_delta(_EPOCH, accounts, window=window, upserts_only=reset)
@@ -4029,16 +4425,18 @@ def _enable_messages_mirror(store: Store, *, dry_run: bool = True) -> None:
     store.update_settings({"messages_mirror": {"enabled": True, "dry_run": dry_run}})
 
 
-def test_messages_mirror_defaults_off_and_dry_run_on() -> None:
-    # Off by default (a capability flag), but dry_run on so the first enable PROBES before it clicks.
-    assert DEFAULT_SETTINGS["messages_mirror"] == {"enabled": False, "dry_run": True}
+def test_messages_mirror_defaults_on_and_dry_run_on() -> None:
+    # Enabled by default (a2870) so a mirrored archive is queued-and-probed, not Bento-local; dry_run stays on
+    # so it PROBES each control before any real click.
+    assert DEFAULT_SETTINGS["messages_mirror"] == {"enabled": True, "dry_run": True}
 
 
-def test_messages_archive_stays_local_until_mirror_enabled(store: Store) -> None:
+def test_messages_archive_stays_local_when_mirror_disabled(store: Store) -> None:
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     tid = _messages_conv(store, "conv1")
     summary = store.perform_action("archive", tid)
     assert summary is not None
-    assert summary["state"] == "local"  # mirror off: Bento-local like Slack, nothing queued for Messages
+    assert summary["state"] == "local"  # mirror off: Bento-local like a channel, nothing queued for Messages
     assert store.pending_actions("messages") == []
 
 
@@ -4144,6 +4542,7 @@ def test_messages_mirror_log_is_capped_at_40_per_account(store: Store) -> None:
 
 def test_backfill_messages_mirror_requeues_only_local_messages_actions(store: Store) -> None:
     # Actions applied in Bento while the mirror was OFF sit 'local'; turning it on mirrors them once.
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     archive_tid = _messages_conv(store, "cA")
     trash_tid = _messages_conv(store, "cB")
     store.perform_action("archive", archive_tid)
@@ -4254,8 +4653,15 @@ def test_a_slack_mark_on_its_way_to_slack_is_not_undone_by_the_sidebar(store: St
     [entry] = store.pending_actions("workspace")
     assert (entry["action"], entry["thread_id"]) == ("unread", "slack:D1")
     assert store.set_slack_unread([("D1", False)]) == (0, 0)  # nor while the extension is at it
+    began = datetime.now(UTC).isoformat()
     store.complete_action(action["id"], ok=True)
-    assert store.set_slack_unread([("D1", False)]) == (0, 1)  # Slack has it: reading it there counts again
+    assert store.set_slack_unread([("D1", False)], observed_at=began) == (0, 0)  # read before Slack had it
+    # Slack's sidebar lags its own state, and flipped the mark back 20 seconds later (a2984).
+    for _ in range(2):
+        assert store.set_slack_unread([("D1", False)], observed_at=datetime.now(UTC).isoformat()) == (0, 0)
+    assert store.set_slack_unread([("D1", True)], observed_at=datetime.now(UTC).isoformat()) == (0, 0)  # confirmed
+    assert store.set_slack_unread([("D1", False)], observed_at=began) == (0, 0)  # a read from before still can't
+    assert store.set_slack_unread([("D1", False)], observed_at=datetime.now(UTC).isoformat()) == (0, 1)  # read there
 
 
 def test_a_slack_read_mark_goes_out_and_the_stale_dot_does_not_come_back(store: Store) -> None:
@@ -4357,17 +4763,142 @@ def test_a_slack_reaction_that_could_not_land_is_refused(store: Store) -> None:
     assert store.pending_actions("workspace") == []
 
 
-def test_slack_reactions_add_up_and_a_refused_one_is_taken_back(store: Store) -> None:
+def _slack_react(store: Store, emoji: str, remove: bool = False) -> dict[str, Any]:
+    summary = store.queue_messenger_react("slack:D1", "1735241234.001200", emoji, remove=remove)
+    assert summary is not None
+    return summary
+
+
+def test_a_slack_reaction_changed_before_it_went_out_sends_only_the_last(store: Store) -> None:
+    ts = "1735241234.001200"
+    _slack_reactable(store, "D1", ts, reactions='[{"emoji":":eyes:","count":1,"mine":true}]', reactions_read=True)
+    _slack_react(store, "👍")
+    _slack_react(store, "🎉")
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["🎉"]
+    [entry] = store.pending_actions("workspace")
+    # The 👀 Slack still has comes off too, though it was the 👍 that replaced it.
+    assert (entry["emoji"], sorted(entry["replaces"])) == ("🎉", sorted(["👍", "👀"]))
+    for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals
+        store.complete_action(entry["id"], ok=False, error="refused")
+        store.pending_actions("workspace")
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀"]  # Slack never saw the 👍
+
+
+def test_a_slack_reaction_on_its_way_is_replaced_once_it_lands_or_not(store: Store) -> None:
     ts = "1735241234.001200"
     _slack_reactable(store, "D1", ts)
-    store.queue_messenger_react("slack:D1", ts, "👀")
-    second = store.queue_messenger_react("slack:D1", ts, "✅")
-    assert second is not None
-    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀", "✅"]  # both his: Slack allows several
-    for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals
-        store.pending_actions("workspace")
-        store.complete_action(second["id"], ok=False, error="refused")
-    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀"]
+    first = _slack_react(store, "👍")
+    store.pending_actions("workspace")
+    second = _slack_react(store, "🎉")
+    held = store.hold_action_not_ready(first["id"], "Slack went quiet")
+    assert held is not None and held["state"] == "done"  # given up for the newer one, never sent after it
+    [entry] = store.pending_actions("workspace")
+    assert (entry["id"], entry["replaces"]) == (second["id"], ["👍"])
+
+
+def test_a_slack_reaction_taken_back_before_it_went_out_still_takes_off_what_it_replaced(store: Store) -> None:
+    ts = "1735241234.001200"
+    _slack_reactable(store, "D1", ts, reactions='[{"emoji":":eyes:","count":1,"mine":true}]', reactions_read=True)
+    _slack_react(store, "👍")
+    _slack_react(store, "👍", remove=True)
+    assert _slack_reactions(store, ts) == []
+    [entry] = store.pending_actions("workspace")
+    assert (entry["emoji"], entry["remove"], entry["replaces"]) == ("👍", True, ["👀"])
+
+
+def test_a_slack_reaction_leaves_others_and_his_own_custom_one_alone(store: Store) -> None:
+    ts = "1735241234.001200"
+    stored = '[{"emoji":":eyes:","count":1},{"emoji":":party-parrot:","count":1,"mine":true}]'
+    _slack_reactable(store, "D1", ts, reactions=stored, reactions_read=True)
+    _slack_react(store, "✅")
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀", ":party-parrot:", "✅"]
+    [entry] = store.pending_actions("workspace")
+    assert entry["replaces"] == []
+
+
+def test_a_read_from_before_a_slack_reaction_changed_does_not_bring_the_old_one_back(store: Store) -> None:
+    ts = "1735241234.001200"
+    before = '[{"emoji":":eyes:","count":1,"mine":true}]'
+    _slack_reactable(store, "D1", ts, reactions=before, reactions_read=True)
+    _slack_react(store, "✅")
+    _slack_reactable(store, "D1", ts, reactions=before, reactions_read=True)
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["✅"]
+
+
+def test_slack_reactions_are_handed_out_apart_from_the_rest(store: Store) -> None:
+    ts = "1735241234.001200"
+    _slack_reactable(store, "D1", ts)
+    reaction = _slack_react(store, "👍")
+    read = store.perform_action("unread", "slack:D1")
+    assert read is not None and read["state"] == "queued"
+    assert store.slack_accounts_with_reacts() == ["workspace"]
+    assert [a["id"] for a in store.pending_actions("workspace", reacts=False)] == [read["id"]]
+    assert [a["id"] for a in store.pending_actions("workspace", reacts=True)] == [reaction["id"]]
+    assert store.slack_accounts_with_reacts() == []
+
+
+def test_a_held_action_is_listed_with_its_reason_until_it_lands(store: Store) -> None:
+    _slack_reactable(store, "D1", "1735241234.001200")
+    reaction = _slack_react(store, "👍")
+    assert store.held_actions() == []  # just asked for
+    with store._tx():
+        store._conn.execute("UPDATE actions SET created_at = '2026-01-01T00:00:00+00:00'")
+    assert [(h["id"], h["reason"]) for h in store.held_actions()] == [(reaction["id"], "")]  # nobody came for it
+    store.pending_actions("workspace")
+    held = store.hold_action_not_ready(reaction["id"], "no open Slack tab")
+    assert held is not None and held["due"] > ""
+    listed = {"id": reaction["id"], "action": "react", "thread_id": "slack:D1", "reason": "no open Slack tab"}
+    assert store.held_actions() == [{**listed, "emoji": "👍"}]
+    with store._tx():
+        store._conn.execute("UPDATE actions SET retry_after = ''")
+    store.pending_actions("workspace")
+    assert [h["id"] for h in store.held_actions()] == [reaction["id"]]  # being tried again
+    store.complete_action(reaction["id"], ok=True)
+    assert store.held_actions() == []
+
+
+def test_slack_recipients_offer_his_own_dm_by_his_name(store: Store) -> None:
+    def said(tid: str, ts: str, account: str = "workspace", **extra: Any) -> None:
+        message = IngestMessage(source="slack", source_message_id=ts, source_thread_id=tid, chip="DM", **extra)
+        store.upsert_messages(account, [message])
+
+    said("DME", "1735241234.000100", from_name="Scott McCarty", from_address="self", to="me")
+    said("DME", "1735241235.000100", from_name="", from_address="self", to="me")
+    said("DJO", "1735241236.000100", from_name="Scott McCarty", from_address="self", to="Jo Park")
+    said("DTO", "1735241237.000100", from_name="Tom Reed", to="me")  # only Tom has written: not a note to himself
+    offered = {r["name"]: r["thread_id"] for r in store.recipients("slack", account="workspace")}
+    assert offered == {"Scott McCarty (you)": "slack:DME", "Jo Park": "slack:DJO", "Tom Reed": "slack:DTO"}
+    assert [r["thread_id"] for r in store.recipients("slack", account="workspace", q="scott")] == ["slack:DME"]
+    said("DNN", "1735241238.000100", account="other", from_address="self", to="me")  # his name isn't known there
+    assert store.recipients("slack", account="other") == [{"name": "Me (you)", "thread_id": "slack:DNN"}]
+
+
+def test_slack_recipients_name_a_conversation_whoever_wrote_last(store: Store) -> None:
+    def said(tid: str, second: int, sender: str, to: str) -> None:
+        his = {"from_address": "self"} if sender == "Scott McCarty" else {}
+        message = IngestMessage(
+            source="slack",
+            source_message_id=f"1735241{second}.000100",
+            source_thread_id=tid,
+            chip="DM",
+            from_name=sender,
+            to=to,
+            **his,
+        )
+        store.upsert_messages("workspace", [message])
+
+    def offered() -> dict[str, object]:
+        return {str(r["name"]): r["thread_id"] for r in store.recipients("slack", account="workspace")}
+
+    said("DJO", 100, "Scott McCarty", "Jo Park")
+    said("DJO", 101, "Jo Park", "me")
+    said("GAB", 102, "Scott McCarty", "Jo Park, Tom Reed")
+    everyone = {"Jo Park": "slack:DJO", "Jo Park, Tom Reed": "slack:GAB"}
+    assert offered() == everyone
+    said("GAB", 103, "Tom Reed", "Jo Park, me")
+    assert offered() == everyone
+    said("DJO", 104, "", "me")  # a line whose sender Bento couldn't name says nothing new
+    assert offered() == everyone
 
 
 def test_slack_says_whose_reaction_it_is(store: Store) -> None:
@@ -4488,6 +5019,32 @@ def test_linkedin_send_must_name_an_existing_conversation(store: Store) -> None:
     assert ok is not None and "refused" not in ok and ok["state"] == "queued"
 
 
+def test_people_pick_send_must_be_server_verified(store: Store) -> None:
+    # A new-person send may go only to an id the service's own people search returned. A well-formed
+    # linkedin:new:<id> that no search produced is refused even though its syntax is valid, so a forged or
+    # guessed profile id can't send (gatehouse). The webserver passes the check; the store fails closed without it.
+    tid = "linkedin:new:ABC123"
+    # No verifier: the single send path can't confirm the pick against the search results, so it refuses.
+    bare = store.create_draft(account="linkedin", source="linkedin", kind="compose", thread_id=tid, body="hi")
+    refused = store.send_draft(bare["id"], store.arm_draft(bare["id"]) or "")
+    assert refused is not None and "refused" in refused
+    # A verifier that doesn't recognise the id (forged/guessed) is refused too.
+    forged = store.create_draft(account="linkedin", source="linkedin", kind="compose", thread_id=tid, body="hi")
+    refused = store.send_draft(forged["id"], store.arm_draft(forged["id"]) or "", verify_new_people=lambda *_: False)
+    assert refused is not None and "refused" in refused
+    # Verified against the service's results for this account and source, the same pick sends.
+    seen: list[tuple[str, str, list[str]]] = []
+    picked = store.create_draft(account="linkedin", source="linkedin", kind="compose", thread_id=tid, body="hi")
+
+    def verify(account: str, source_id: str, ids: list[str]) -> bool:
+        seen.append((account, source_id, ids))
+        return True
+
+    ok = store.send_draft(picked["id"], store.arm_draft(picked["id"]) or "", verify_new_people=verify)
+    assert ok is not None and "refused" not in ok and ok["state"] == "queued"
+    assert seen == [("linkedin", "linkedin", ["ABC123"])]
+
+
 def test_slack_send_must_name_its_conversation(store: Store) -> None:
     # With no conversation or thread on the draft, the extension has nothing to check the open Slack page
     # against and would post wherever Slack is open, so the single send path refuses it (Dec 31 live QE).
@@ -4514,12 +5071,52 @@ def test_linkedin_react_is_always_queued_and_optimistic(store: Store) -> None:
     assert any(r["emoji"] == "👍" and r.get("mine") for r in _li_reactions(store))
 
 
-def test_linkedin_react_keeps_his_other_reactions_like_slack(store: Store) -> None:
+def test_linkedin_react_replaces_his_last_one_like_slack(store: Store) -> None:
+    # Picking another reaction replaces the last, on LinkedIn as on Slack (a2915). He held 👍; picking ❤ leaves
+    # only ❤ his, and the 👍 it replaced rides out in ``replaces`` for the driver to take off.
     store.upsert_messages("linkedin", [_li_bubble("m1")])
     store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍")
-    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "❤")  # a second of his own stays (one person, several)
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "❤")
     mine = {r["emoji"] for r in _li_reactions(store) if r.get("mine")}
-    assert mine == {"👍", "❤"}
+    assert mine == {"❤"}
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert (entry["emoji"], entry["replaces"]) == ("❤", ["👍"])
+
+
+def test_linkedin_react_leaves_a_source_only_reaction_alone(store: Store) -> None:
+    # A reaction he added in LinkedIn that Bento can't pick (not in LINKEDIN_REACTIONS) stays, exactly as Slack's.
+    stored = '[{"emoji":"🔥","count":1,"mine":true}]'
+    store.upsert_messages("linkedin", [_li_bubble("m1", reactions=stored, reactions_read=True)])
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍")
+    mine = {r["emoji"] for r in _li_reactions(store) if r.get("mine")}
+    assert mine == {"🔥", "👍"}
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert entry["replaces"] == []
+
+
+def test_linkedin_react_recognises_a_scraped_heart_with_its_selector(store: Store) -> None:
+    # LinkedIn's page stores ❤️ (U+2764 + U+FE0F); picking 👍 must still see it as the offered bare ❤ and take it
+    # off, naming it in the form the page holds so the driver's pill match finds it (a2915).
+    stored = '[{"emoji":"❤️","count":1,"mine":true}]'
+    store.upsert_messages("linkedin", [_li_bubble("m1", reactions=stored, reactions_read=True)])
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍")
+    assert {r["emoji"] for r in _li_reactions(store) if r.get("mine")} == {"👍"}
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert entry["replaces"] == ["❤️"]
+
+
+def test_a_linkedin_reaction_on_its_way_gives_way_to_a_newer_one(store: Store) -> None:
+    # A change of mind while the first reaction is on its way: the older one gives way rather than landing after and
+    # undoing the newer, and the newer takes off what the older would have (a2915), as Slack already does.
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    smid = f"M{_LI_CID}_m1"
+    first = store.queue_messenger_react(_LI_TID, smid, "👍")
+    store.pending_actions("linkedin")  # first handed out
+    second = store.queue_messenger_react(_LI_TID, smid, "❤")
+    held = store.hold_action_not_ready(first["id"], "LinkedIn went quiet")
+    assert held is not None and held["state"] == "done"  # given up for the newer one, never sent after it
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert (entry["id"], entry["replaces"]) == (second["id"], ["👍"])
 
 
 def test_linkedin_react_rejects_unknown_emoji_and_preview_rows(store: Store) -> None:
@@ -4730,19 +5327,46 @@ def test_linkedin_preview_row_is_hidden_by_same_snippet_within_the_hour(store: S
 
 
 # item 7 -- chips
-def test_linkedin_chips_show_and_sponsored_stays_out_of_the_inbox(store: Store) -> None:
+def test_linkedin_chips_show_and_sponsored_stays_in_the_inbox(store: Store) -> None:
     for chip in ("DM", "Group DM", "InMail", "Other"):
         store.upsert_messages("linkedin", [_li_list(f"h-{chip}", cid=f"2-{chip}", chip=chip)])
     rows = {r.thread_id: r for r in store.list_threads(inbox_only=False, source="linkedin")}
     assert rows["linkedin:2-InMail"].chip == "InMail"  # the chip rides through to the list/header
     assert rows["linkedin:2-Other"].chip == "Other"
-    # A Sponsored row is forced out of the inbox at ingest, even if it was previously in.
+    # A Sponsored InMail follows LinkedIn's placement like any other and keeps its chip; it is NOT forced
+    # out of the inbox at ingest (a2883, undoing a2820's ad force-out -- LinkedIn shows it in Focused).
     store.upsert_messages("linkedin", [_li_list("hs", cid="2-spon", chip="DM")])
     store._conn.execute("UPDATE messages SET in_inbox = 1 WHERE thread_id = 'linkedin:2-spon'")
     store._conn.commit()
     store.upsert_messages("linkedin", [_li_list("hs", cid="2-spon", chip="Sponsored")])
-    row = store._conn.execute("SELECT in_inbox FROM messages WHERE thread_id = 'linkedin:2-spon'").fetchone()
-    assert int(row["in_inbox"]) == 0
+    row = store._conn.execute("SELECT in_inbox, chip FROM messages WHERE thread_id = 'linkedin:2-spon'").fetchone()
+    assert int(row["in_inbox"]) == 1  # stays in the inbox
+    assert row["chip"] == "Sponsored"  # and keeps the Sponsored chip
+
+
+def test_group_title_dedupes_a_participant_seen_under_two_numbers(store: Store) -> None:
+    # Google Messages can list the same person under two numbers or across two scrapes, spelling the
+    # name with different spacing or case, which doubled the group title -- 'Group DM: Melina Boyce,
+    # Dan Boyce, Dan Boyce, Melina Boyce' (a2886). Dedupe by normalised display name, first form kept.
+    def row(mid: str, who: str, ts: float) -> IngestMessage:
+        return IngestMessage(
+            source="messages", source_message_id=mid, source_thread_id="g1", from_name=who, to="",
+            chip="Group DM", subject="hi", snippet="hi", body_text="hi", ts=ts,
+        )  # fmt: skip
+
+    store.upsert_messages(
+        "messages",
+        [
+            row("m1", "Melina Boyce", 1_700_000_000.0),
+            row("m2", "Dan Boyce", 1_700_000_100.0),
+            row("m3", "Dan  Boyce ", 1_700_000_200.0),  # twin: extra/space differences
+            row("m4", "melina boyce", 1_700_000_300.0),  # twin: different case
+        ],
+    )
+    detail = store.get_thread("messages:g1")
+    assert detail is not None
+    assert detail.participants == ("Melina Boyce", "Dan Boyce")  # each once, first spelling kept
+    assert detail.title.split(" — ")[0] == "Group DM: Melina Boyce, Dan Boyce"
 
 
 @pytest.mark.parametrize("source", ["linkedin", "messenger", "messages"])
@@ -4847,20 +5471,81 @@ def test_linkedin_place_never_undoes_a_fresh_change_made_in_bento(store: Store) 
     action = store.perform_action("archive", "linkedin:c1")
     assert action is not None
     assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)  # still on its way
-    store._conn.execute("UPDATE actions SET state = 'done'")
-    store._conn.commit()
+    store.complete_action(action["id"], ok=True)
     assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)  # only just done
-    store._conn.execute("UPDATE actions SET updated_at = '2026-01-01T00:00:00+00:00'")
+    now = datetime.now(UTC).isoformat
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}, observed_at=now()) == (0, 0)  # lagging
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "away"}, observed_at=now()) == (0, 0)  # confirmed
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}, observed_at=now()) == (1, 0)
+
+
+@pytest.mark.parametrize("has_messages", [True, False])
+def test_linkedin_archive_holds_when_its_list_line_is_stored_afresh(store: Store, has_messages: bool) -> None:
+    # a2914, seen live: five seconds after the archive the same last message came back as a line with a new id and no
+    # archive stamp, and the whole chat was in the inbox again while LinkedIn still had it archived.
+    def line(mid: str, words: str, ts: float) -> None:
+        row = IngestMessage(
+            source="linkedin", source_message_id=mid, source_thread_id="c1", from_name="Milo Sandberg", to="me",
+            chip="DM", subject=words, snippet=words, body_text=words, ts=ts,
+        )  # fmt: skip
+        store.upsert_messages("linkedin", [row])
+        store.set_inbox_truth("linkedin", "linkedin", {mid}, floor="2020-01-01T00:00:00", remove=False)
+
+    _linkedin_in_inbox(store)
+    if has_messages:
+        line("Mc1_h", "hi", 1_700_000_000.0)
+    assert store.perform_action("archive", "linkedin:c1") is not None
+    line("Lc1_h2", "hi, read differently", 1_700_000_000.0)
+    line("Lc1_h3", "hi, and differently again", 1_700_000_000.0)
+    assert not _linkedin_is_in_inbox(store)
+    line("Lc1_new", "one more thing", datetime.now(UTC).timestamp() + 1)  # a real new message still brings it back
+    assert _linkedin_is_in_inbox(store)
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_a_linkedin_archive_taken_back_returns_a_chat_whose_list_line_was_replaced(store: Store, refused: bool) -> None:
+    # a2914: the line the archive was made on is gone by then, so the one in its place must come back instead.
+    _linkedin_in_inbox(store)
+    action = store.perform_action("archive", "linkedin:c1", press=Press(hold=timedelta(seconds=0 if refused else 60)))
+    assert action is not None
+    line = IngestMessage(
+        source="linkedin", source_message_id="Lc1_h2", source_thread_id="c1", from_name="Milo Sandberg", to="me",
+        chip="DM", subject="hi!", snippet="hi!", body_text="hi!", ts=1_700_000_000.0,
+    )  # fmt: skip
+    store.upsert_messages("linkedin", [line])
+    assert not _linkedin_is_in_inbox(store)
+    if refused:
+        store._conn.execute("UPDATE actions SET state = 'sent', attempts = 99")
+        store._conn.commit()
+        store.complete_action(int(action["id"]), ok=False, error="LinkedIn's menu doesn't offer that")
+    else:
+        store.undo_actions([int(action["id"])])
+    assert _linkedin_is_in_inbox(store)
+    assert store._conn.execute("SELECT archived_at FROM messages").fetchone()[0] == ""
+
+
+def test_a_linkedin_tab_left_open_never_undoes_an_archive(store: Store) -> None:
+    # a2914: its list still names the conversation long after. Only LinkedIn's own word on the place counts.
+    _linkedin_in_inbox(store)
+    assert store.perform_action("archive", "linkedin:c1") is not None
+    store._conn.execute("UPDATE actions SET state = 'done', updated_at = '2026-01-01T00:00:00+00:00'")
     store._conn.commit()
+    result = store.sweep_if_authoritative("linkedin", "linkedin", {"linkedin:c1"}, floor="2020-01-01T00:00:00")
+    assert result["back"] == 0
+    assert not _linkedin_is_in_inbox(store)
     assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    assert _linkedin_is_in_inbox(store)
 
 
-def test_linkedin_place_never_puts_an_ad_in_the_inbox(store: Store) -> None:
+def test_linkedin_place_brings_a_sponsored_inmail_back_to_the_inbox(store: Store) -> None:
+    # a2883: a Sponsored InMail that LinkedIn shows in Focused is brought back to Bento's inbox like any
+    # other conversation (a2820 used to pin it out as an ad). This also restores rows an earlier build
+    # forced out: one sitting out-and-archived returns when LinkedIn next places it in the inbox.
     _linkedin_in_inbox(store, chip="Sponsored")
     store._conn.execute("UPDATE messages SET in_inbox = 0, archived_at = '2026-01-01T00:00:00+00:00'")
     store._conn.commit()
-    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)
-    assert not _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    assert _linkedin_is_in_inbox(store)
 
 
 def test_linkedin_conversation_missing_from_a_partial_list_stays_in_the_inbox(store: Store) -> None:
@@ -4960,3 +5645,90 @@ def test_update_account_sets_url(store: Store) -> None:
     updated = store.update_account(acct.id, url="https://mail.google.com/mail/u/0/")
     assert updated is not None
     assert updated.url == "https://mail.google.com/mail/u/0/"
+
+
+# --- a2892: the Messenger walk mechanism, generalized off SourceDescriptor.placement ---
+
+
+def _linkedin_inbox_row(store: Store, cid: str, *, ts: datetime | None = None, account: str = "linkedin") -> None:
+    """Insert one in-inbox LinkedIn row for thread ``linkedin:<cid>`` (a2892 generalized-sweep tests)."""
+    received = (ts or datetime.now(UTC)).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox, unread)"
+        " VALUES (?,?,'linkedin',?,'{}',?,?,1,0)",
+        (f"linkedin:L{cid}_x", f"linkedin:{cid}", account, received, received),
+    )
+    store._conn.commit()
+
+
+def test_sweep_if_authoritative_is_source_generic_for_linkedin(store: Store) -> None:
+    # a2892: the same walk mechanism Messenger uses, now descriptor-driven, sweeps a LinkedIn conversation
+    # deleted at LinkedIn (absent from a complete conversation-list walk) while keeping one still listed.
+    old = datetime.now(UTC) - timedelta(days=30)
+    _linkedin_inbox_row(store, "keep", ts=old)
+    _linkedin_inbox_row(store, "gone", ts=old)
+    r = store.sweep_if_authoritative("linkedin", "linkedin", {"linkedin:keep"}, complete=True)
+    assert r["applied"] is True
+    assert r["removed"] == 1
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"linkedin:keep": 1, "linkedin:gone": 0}
+    reason = store._conn.execute("SELECT inbox_reason FROM messages WHERE thread_id='linkedin:gone'").fetchone()[0]
+    assert reason == "gone-at-source"  # stamped from the descriptor's placement.gone_reason
+
+
+def test_sweep_if_authoritative_partial_read_never_removes_below_its_floor_linkedin(store: Store) -> None:
+    # a2892: a floored partial LinkedIn walk reaches only what it covered -- a conversation older than the
+    # floor it never scrolled to is never taken for gone, so a partial read removes nothing below the floor.
+    old = datetime.now(UTC) - timedelta(days=30)
+    _linkedin_inbox_row(store, "keep", ts=datetime.now(UTC))
+    _linkedin_inbox_row(store, "old_gone", ts=old)
+    floor = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    r = store.sweep_if_authoritative("linkedin", "linkedin", {"linkedin:keep"}, floor=floor)
+    assert r["removed"] == 0  # old_gone is below the floor the walk reached
+    assert _linkedin_is_in_inbox(store)
+
+
+def test_messenger_sweep_state_is_keyed_per_source(store: Store) -> None:
+    # a2892: the high-water bar is per (account, source), so two sources on one account never share a bar.
+    old = datetime.now(UTC) - timedelta(days=30)
+    for i in range(40):
+        _messenger_inbox_row(store, f"m{i}", ts=old, account="me")
+        _linkedin_inbox_row(store, f"l{i}", ts=old, account="me")
+    store.sweep_if_authoritative("me", "messenger", {f"messenger:m{i}" for i in range(40)}, complete=True)
+    store.sweep_if_authoritative("me", "linkedin", {f"linkedin:l{i}" for i in range(40)}, complete=True)
+    bars = dict(store._conn.execute("SELECT source, high_water FROM inbox_sweep_state WHERE account='me'").fetchall())
+    assert bars == {"messenger": 40, "linkedin": 40}
+
+
+# --- a2893: replay to the platform every archive recorded 'local' while a mirror was off ---
+
+
+def _enable_messenger_mirror(store: Store, *, dry_run: bool = True) -> None:
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": dry_run}})
+
+
+def test_backfill_local_mirror_replays_messenger_local_archives(store: Store) -> None:
+    # a2893: an archive applied while the Messenger mirror was OFF sits 'local' (nothing reached Messenger);
+    # turning the mirror on replays it, once and idempotently.
+    store.update_settings({"messenger_mirror": {"enabled": False}})  # on by default since a2870
+    _messenger_inbox_row(store, "cA", account="messenger")
+    store.perform_action("archive", "messenger:cA")
+    assert store.pending_actions("messenger") == []  # local while the mirror is off
+    _enable_messenger_mirror(store, dry_run=True)
+    assert store.backfill_local_mirror("messenger") == 1
+    assert {e["action"] for e in store.pending_actions("messenger")} == {"archive"}
+    assert store.backfill_local_mirror("messenger") == 0  # idempotent: no 'local' row left
+
+
+def test_backfill_local_mirror_is_a_no_op_for_a_source_with_no_native_mirror(store: Store) -> None:
+    # a2893: Slack has no native archive mirror (mirror_actions empty), so a local Slack action has nothing
+    # to replay -- the backfill leaves it untouched.
+    now = datetime.now(UTC).isoformat()
+    store._conn.execute(
+        "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids, undo, state, created_at, updated_at)"
+        " VALUES ('web', 'archive', 'slack:C1', 'slack', '[]', '{}', 'local', ?, ?)",
+        (now, now),
+    )
+    store._conn.commit()
+    assert store.backfill_local_mirror("slack") == 0
+    assert store._conn.execute("SELECT state FROM actions WHERE thread_id='slack:C1'").fetchone()[0] == "local"

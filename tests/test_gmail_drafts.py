@@ -183,3 +183,10 @@ def test_content_is_kept_as_written_not_as_later_typed(store: Store) -> None:
     assert _only(store)["body"] == "Sounds good"
     kept = store._conn.execute("SELECT content FROM gmail_drafts").fetchone()[0]
     assert json.loads(kept)[3] == "Sounds good"
+
+
+def test_a_deleted_drafts_id_is_never_handed_out_again(store: Store) -> None:
+    # A stale discard of the old draft must not reach the new one (a2897 B5: a new message vanished this way).
+    first = _reply(store, kind="compose")
+    store.delete_draft(first)
+    assert _reply(store, kind="compose") > first

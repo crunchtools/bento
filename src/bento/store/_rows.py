@@ -9,7 +9,9 @@ import binascii
 import copy
 import hashlib
 import json
+import re
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
@@ -19,6 +21,7 @@ from bento.eml import (
     ParsedEml,
     attachment_note,
     compose_eml,
+    files_from_json,
     media_from_json,
     parse_date_utc,
     parse_display_date_utc,
@@ -131,6 +134,8 @@ class StoredMessage:
     media: tuple[dict[str, str], ...] = ()
     #: Whether this went as plain SMS/MMS, so the reader greys the reply that quotes it.
     sms: bool = False
+    #: The files on a chat message, as ``({"id","name","mime","size","link"}, ...)``.
+    files: tuple[dict[str, str | int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -159,6 +164,9 @@ class ThreadDetail:
     #: e2ee flag). The open-thread toolbar greys "Report spam" off a non-e2ee chat, so the detail payload
     #: must carry this the way the list row does. False for every non-Messenger thread.
     e2ee: bool = False
+    #: Whether Messenger has this chat in its archive, where an encrypted one has another address (a3048). Not the same
+    #: as out of Bento's inbox: see ``_ARCHIVED_THERE``. False for every non-Messenger thread.
+    archived: bool = False
     #: True when this is Scott's Messenger self-chat (his note-to-self conversation: no other sender, and
     #: the conversation name is his own). Messenger's self-chat row menu offers no Report, so the toolbar
     #: greys Report spam off it with a reason rather than queuing an action that can't be mirrored (a2795 M23b).
@@ -166,6 +174,9 @@ class ThreadDetail:
     #: Whether any message in the thread is unread, as on the list row, so the toolbar can offer Mark read
     #: on a thread opened from outside the loaded list (search, a direct link).
     unread: bool = False
+    #: A chat's name alone: its channel, or who it is with. Unlike ``title`` it never holds a message's words, so it
+    #: is what may go out to other people (a2940). "" for Gmail, and for a chat naming nobody but Scott.
+    chat_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -272,6 +283,16 @@ def _is_chat(row: Any) -> bool:
     return str(row["source"]) in _CHAT_SOURCES
 
 
+def sender_names(row: Any) -> list[str]:
+    """Who a stored message is from, one name each. A Google Messages group whose sender is not known -- its list
+    preview -- is stored under the conversation's name, which is its members joined ("Dan Roe, Mel Roe"): read as
+    one name, that listed everyone again in the title (a2901)."""
+    name = str(row["from_name"] or "")
+    if str(row["source"]) == "messages" and str(row["chip"]) == "Group DM":
+        return name.split(",")
+    return [name]
+
+
 def _name_column(rows: list[Any]) -> tuple[str, ...]:
     """The inbox list's name column for one thread's messages (oldest first), deduped.
 
@@ -304,10 +325,17 @@ def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
     read only to tell whether Scott is in the thread and as the last-ditch fallback."""
     chat_rows = [row for row in rows if _is_chat(row)]
     people: list[str] = []
+    seen: set[str] = set()
 
     def add(name: str) -> None:
         name = name.strip()
-        if name and name != "me" and name not in people:
+        if not name or name == "me":
+            return
+        # Dedupe on the normalised display name (a2886): the same contact under two numbers can spell it
+        # with different spacing/case, which an exact match would list twice.
+        key = _norm_name_key(name)
+        if key not in seen:
+            seen.add(key)
             people.append(name)
 
     for row in chat_rows:
@@ -316,7 +344,8 @@ def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
             bool(row["from_address"]) and row["from_address"] == row["account"]
         )
         if not is_me:
-            add(str(row["from_name"] or ""))
+            for name in sender_names(row):
+                add(name)
         for recipient in str(row["to_line"] or "").split(","):
             add(recipient)
     # A channel only Scott posted in has no recipient to name it, so its chip stands in.
@@ -368,16 +397,48 @@ def _derive_chat_to_line(source: str, chip: str, from_address: str, to_line: str
     return to_line
 
 
+def _norm_name_key(name: str) -> str:
+    """The key a display name is deduped on: trimmed, inner whitespace collapsed to one space, and
+    casefolded. The same person seen under two phone numbers or in two scrapes can carry the name with
+    different spacing or case, so comparing on this key -- while keeping the first form seen -- folds
+    the twins together (a2886)."""
+    return " ".join(name.split()).casefold()
+
+
+def dedupe_display_names(names: Iterable[str]) -> list[str]:
+    """``names`` deduped by display name, first-appearance order kept, the first form of each seen
+    returned. Blanks are dropped. Fixes a group title listing a participant twice because two rows for
+    the one person spelled the name differently ('Group DM: Melina Boyce, Dan Boyce, Dan Boyce,
+    Melina Boyce', a2886). "me" is deduped the same way as any other name."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        name = raw.strip()
+        if not name:
+            continue
+        key = _norm_name_key(name)
+        if key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
 def _thread_other_parties(rows: list[Any]) -> list[str]:
     """The non-"me" participants of a chat thread, first-seen order, deduped: every sender who is not
     Scott, plus every name already written on a row's recipient line (minus "me" and any "#channel"
     chip). Used by the one-off to-line backfill to name an OWN (self) message's recipient, which only
     a whole-thread view reveals."""
     others: list[str] = []
+    seen: set[str] = set()
 
     def add(name: str) -> None:
         name = name.strip()
-        if name and name != "me" and not name.startswith("#") and name not in others:
+        if not name or name == "me" or name.startswith("#"):
+            return
+        # Dedupe on the normalised display name (a2886), so a twin spelling does not list a person twice.
+        key = _norm_name_key(name)
+        if key not in seen:
+            seen.add(key)
             others.append(name)
 
     for row in rows:
@@ -475,6 +536,16 @@ def forgets_shared_post(source: str, body_text: str, stored: str) -> bool:
     LinkedIn's data only points to the post: the rest is read while the conversation is open on LinkedIn."""
     known = "[Shared post by " in stored or "[Shared post: " in stored
     return source == "linkedin" and known and "[Shared post]" in body_text
+
+
+#: A line the LinkedIn collector writes for something attached to a message: "[Photo]", "[File: plan.pdf]".
+_ATTACHED_LINE_RE = re.compile(r"\[[A-Z][a-z ]+(: .*)?\]")
+
+
+def adds_attachment(fuller: str, thinner: str) -> bool:
+    """Whether ``fuller`` is ``thinner`` and, on lines of their own, only the names of what was attached."""
+    added = fuller.removeprefix(thinner + "\n")
+    return bool(thinner) and added != fuller and all(_ATTACHED_LINE_RE.fullmatch(line) for line in added.split("\n"))
 
 
 def _action_retry_backoff(retries: int) -> timedelta:
@@ -602,6 +673,7 @@ def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
         reply_to=str(row["reply_to"]) if "reply_to" in row.keys() else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         media=_media_items(str(row["media"])) if "media" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         sms=bool(row["sms"]) if "sms" in row.keys() else False,  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        files=_file_items(str(row["files"])) if "files" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
     )
 
 
@@ -609,6 +681,14 @@ def _media_items(raw: str) -> tuple[dict[str, str], ...]:
     """The stored ``media`` JSON column, defensively: a bad or empty value is no media, never a raise."""
     try:
         return media_from_json(json.loads(raw)) if raw else ()
+    except ValueError:
+        return ()
+
+
+def _file_items(raw: str) -> tuple[dict[str, str | int], ...]:
+    """The stored ``files`` JSON column, defensively: a bad or empty value is no files, never a raise."""
+    try:
+        return files_from_json(json.loads(raw)) if raw else ()
     except ValueError:
         return ()
 

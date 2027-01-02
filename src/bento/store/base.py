@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
@@ -20,14 +20,32 @@ from ._constants import _BODILESS_INDEX, _UNSUMMARISED_INDEX
 from ._lock import StoreLock
 from ._search import _slack_cid_from_permalink
 from ._search_index import ensure_rows, forget_deleted, index_message
+from ._search_reads import LINE_FIELDS, find_damage, is_search_count
 from .history import HistoryConnection
 
 log = logging.getLogger("bento.store")
 
 # Fixed PRAGMA statements for the one-shot repairs' version gate (PRAGMA takes no bound parameter, and these
 # are literals so the version is never string-formatted into SQL). One entry per one-shot repair.
-_SET_USER_VERSION = {1: "PRAGMA user_version = 1", 2: "PRAGMA user_version = 2", 3: "PRAGMA user_version = 3"}
+_SET_USER_VERSION = {
+    1: "PRAGMA user_version = 1",
+    2: "PRAGMA user_version = 2",
+    3: "PRAGMA user_version = 3",
+    4: "PRAGMA user_version = 4",
+    5: "PRAGMA user_version = 5",
+    6: "PRAGMA user_version = 6",
+}
 _GMAIL_REPAIRED = 3
+_SEARCH_COUNTS_DROPPED = 4
+_SEARCH_READS_UNDONE = 5
+_BARE_YOU_DROPPED = 6
+#: Puts a Messenger list row's line back. A field the history says nothing of is as it was. Its snippet is its line.
+_PUT_LINE_BACK = """
+UPDATE messages SET body_text = :body_text, snippet = :body_text, subject = COALESCE(:subject, subject),
+    from_name = COALESCE(:from_name, from_name), from_address = COALESCE(:from_address, from_address),
+    ts_utc = COALESCE(:ts_utc, ts_utc), inbox_changed_at = :now
+WHERE message_id = :message_id
+"""
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -52,6 +70,9 @@ class StoreBase(_Base):
         self._lock = StoreLock()
         #: Gmail ids of his own mail a read has shown to be real since Bento started (see note_gmail_shown).
         self._gmail_shown: set[str] = set()
+        # When the read behind each chat's stored list line began, so that one read earlier and heard later is not taken
+        # for news (a2985). Only for the life of the server: reads pass each other by seconds.
+        self._line_read: dict[str, str] = {}
         self._conn = HistoryConnection(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -108,6 +129,10 @@ class StoreBase(_Base):
         if version < _GMAIL_REPAIRED:
             # Stamped last: a higher version would make the two repairs above skip.
             self._conn.execute(_SET_USER_VERSION[_GMAIL_REPAIRED])
+        # After that stamp, as its own version is higher.
+        self.clean_search_count_rows()
+        self.undo_search_reads()
+        self.clean_bare_you_lines()
 
     @contextmanager
     def _tx(self) -> Iterator[str]:
@@ -133,6 +158,10 @@ class StoreBase(_Base):
         touches a table that already exists, so a column added after a db was created has to
         be ALTERed in. Idempotent: it only adds a column that is absent. The caller holds the
         lock and will commit."""
+        if self._conn.execute("SELECT 1 FROM sqlite_sequence WHERE name = 'draft_ids'").fetchone() is None:
+            # Start above any id a page may still hold for a draft deleted before ids stopped being reused.
+            self._conn.execute("INSERT INTO draft_ids (id) SELECT COALESCE(MAX(id), 0) + 100 FROM drafts")
+            self._conn.execute("DELETE FROM draft_ids")
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
         if "ts_utc" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN ts_utc TEXT NOT NULL DEFAULT ''")
@@ -185,6 +214,8 @@ class StoreBase(_Base):
             )
         if "sms" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN sms INTEGER NOT NULL DEFAULT 0")
+        if "files" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN files TEXT NOT NULL DEFAULT ''")
         draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
         if "slack_conv_id" not in draft_cols:
             self._conn.execute("ALTER TABLE drafts ADD COLUMN slack_conv_id TEXT NOT NULL DEFAULT ''")
@@ -209,6 +240,14 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE actions ADD COLUMN client_key TEXT NOT NULL DEFAULT ''")
         if "prior" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN prior TEXT NOT NULL DEFAULT ''")
+        if "landed_at" not in action_cols:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN landed_at TEXT NOT NULL DEFAULT ''")
+            self._conn.execute("ALTER TABLE actions ADD COLUMN settled_at TEXT NOT NULL DEFAULT ''")
+            # Those done before this was kept count as confirmed: only a read from before they landed can't undo them.
+            self._conn.execute(
+                "UPDATE actions SET landed_at = updated_at, settled_at = updated_at"
+                " WHERE state = 'done' AND result != 'superseded'"
+            )
         account_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(accounts)")}
         if "lookback_days" not in account_cols:
             # Nullable: NULL inherits the global sync_window_days (see the accounts schema note).
@@ -320,23 +359,38 @@ class StoreBase(_Base):
             "open_attempts": "ALTER TABLE source_health ADD COLUMN open_attempts INTEGER NOT NULL DEFAULT 0",
             "open_state": "ALTER TABLE source_health ADD COLUMN open_state TEXT NOT NULL DEFAULT ''",
             "next_open_at": "ALTER TABLE source_health ADD COLUMN next_open_at TEXT NOT NULL DEFAULT ''",
+            "last_answer_at": "ALTER TABLE source_health ADD COLUMN last_answer_at TEXT NOT NULL DEFAULT ''",
         }
         for column, statement in health_additions.items():
             if column not in health_cols:
                 self._conn.execute(statement)
         sweep_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(messenger_sweep_state)")}
-        if sweep_cols and "candidate_count" not in sweep_cols:
-            # The first-walk candidate (a2795 A01 first-walk gap): a db that created the table before these
-            # columns existed gets them here; a fresh db gets them from _SCHEMA.
+        if sweep_cols:
+            # a2795 A01 first-walk gap: a db that created the single-source table before these columns
+            # existed gets them here, so the carry-over below can read them.
+            if "candidate_count" not in sweep_cols:
+                self._conn.execute(
+                    "ALTER TABLE messenger_sweep_state ADD COLUMN candidate_count INTEGER NOT NULL DEFAULT 0"
+                )
+                self._conn.execute("ALTER TABLE messenger_sweep_state ADD COLUMN candidate_at TEXT NOT NULL DEFAULT ''")
+            # a2892: the per-account Messenger bar becomes one row per (account, source). Carry the accumulated
+            # high-water across under source='messenger' so a sweep is not re-gated after upgrade, then drop the
+            # single-source table (inbox_sweep_state is created by the _SCHEMA pass above).
             self._conn.execute(
-                "ALTER TABLE messenger_sweep_state ADD COLUMN candidate_count INTEGER NOT NULL DEFAULT 0"
+                "INSERT OR IGNORE INTO inbox_sweep_state (account, source, high_water, candidate_count, candidate_at)"
+                " SELECT account, 'messenger', high_water, candidate_count, candidate_at FROM messenger_sweep_state"
             )
-            self._conn.execute("ALTER TABLE messenger_sweep_state ADD COLUMN candidate_at TEXT NOT NULL DEFAULT ''")
+            self._conn.execute("DROP TABLE messenger_sweep_state")
 
         # Index the GET /api/sync change feed's scan (rows whose inbox membership changed after a
         # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the
         # migration above -- on a legacy db the _SCHEMA pass runs before the column exists.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_inbox_changed ON messages(inbox_changed_at)")
+        # The few actions still waiting for a read to confirm them, asked for on every ingest. Here for the same reason.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_actions_unsettled ON actions(landed_at)"
+            " WHERE state = 'done' AND settled_at = '' AND landed_at != ''"
+        )
         # The label trees ask, label by label, which accounts have it.
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_label_sources_label ON label_sources(label_id, source, account)"
@@ -404,13 +458,16 @@ class StoreBase(_Base):
             log.info("store: folded %d split Slack group-DM message(s) into their conversation", len(strays))
         return len(strays)
 
-    def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
-        """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is
+    def _drop_messenger_rows_oneshot(
+        self, version: int, victim_insert_sql: str, log_msg: str, before_drop: Callable[[], None] | None = None
+    ) -> int:
+        """Run a one-shot chat-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is
         already >= ``version``; otherwise collects the victim message ids into a temp table via
         ``victim_insert_sql`` (a literal "INSERT INTO _victims (message_id) SELECT ..."), deletes them
         set-based from message_labels, messages_fts and messages (one DELETE per table, no Python loop and no
         per-victim round trips; the temp table freezes the set so delete order against ``messages`` is moot),
-        then stamps user_version so the repair never runs again. Returns rows dropped; takes its own lock."""
+        then stamps user_version so the repair never runs again. ``before_drop`` runs in the same write, while
+        the victims are still there to read. Returns rows dropped; takes its own lock."""
         with self._tx():
             if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= version:
                 return 0
@@ -427,6 +484,8 @@ class StoreBase(_Base):
                     " WHERE message_id IN (SELECT message_id FROM _victims)"
                 ).fetchall()
             ]
+            if before_drop is not None:
+                before_drop()
             self._conn.execute("DELETE FROM message_labels WHERE message_id IN (SELECT message_id FROM _victims)")
             if self._fts:
                 self._conn.execute("DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM _victims)")
@@ -476,6 +535,157 @@ class StoreBase(_Base):
             " AND LOWER(TRIM(from_name)) = 'a participant'",
             "store: dropped %d messenger message(s) with a generic 'a participant' sender",
         )
+
+    def clean_search_count_rows(self) -> int:
+        """One-shot: drop every Messenger message whose whole text is "N matched messages", a hit in Messenger's own
+        search that was filed as a chat's list line (a2971). A thread with nothing else goes with it; any other gets
+        its inbox place and unread mark from its real messages. Gated on PRAGMA user_version (4) so it runs ONCE.
+        Returns rows dropped."""
+        self._conn.create_function("is_search_count", 1, is_search_count, deterministic=True)
+        threads = {"real": 0, "inbox": 0, "unread": 0}
+
+        def settle() -> None:
+            for row in self._conn.execute(
+                "SELECT m.message_id, m.thread_id, m.received_at, m.in_inbox, m.request FROM messages m"
+                " WHERE m.message_id IN (SELECT message_id FROM _victims) AND EXISTS (SELECT 1 FROM messages r"
+                "  WHERE r.thread_id = m.thread_id AND r.message_id NOT IN (SELECT message_id FROM _victims))"
+            ).fetchall():
+                in_inbox, unread = self._settle_without_search_count_locked(row)
+                threads["real"] += 1
+                threads["inbox"] += in_inbox
+                threads["unread"] += unread
+
+        dropped = self._drop_messenger_rows_oneshot(
+            _SEARCH_COUNTS_DROPPED,
+            "INSERT INTO _victims (message_id)"
+            " SELECT message_id FROM messages WHERE source = 'messenger'"
+            " AND is_search_count(COALESCE(NULLIF(body_text, ''), snippet))",
+            "store: dropped %d messenger search count(s) filed as messages",
+            settle,
+        )
+        if dropped:
+            log.info(
+                "store: %d messenger thread(s) kept without their search count, %d in the inbox, %d unread",
+                *(threads["real"], threads["inbox"], threads["unread"]),
+            )
+        return dropped
+
+    def clean_bare_you_lines(self) -> int:
+        """One-shot: drop each text kept from a Google Messages list line that read only "You:". The list shows that
+        while it loads, before the words of Scott's own line, and Bento kept it as a text from the contact; it no
+        longer does (a3022, a3023). Gated on PRAGMA user_version (6) so it runs ONCE. Returns rows dropped."""
+        return self._drop_messenger_rows_oneshot(
+            _BARE_YOU_DROPPED,
+            "INSERT INTO _victims (message_id)"
+            " SELECT message_id FROM messages WHERE source = 'messages' AND message_id LIKE 'messages:M%'"
+            " AND instr(message_id, '_~line_') > 0 AND from_address <> 'self' AND TRIM(snippet) = 'You:'"
+            " AND TRIM(body_text) IN ('', 'You:')",
+            "store: dropped %d google messages list line(s) that said only 'You:'",
+        )
+
+    def undo_search_reads(self) -> int:
+        """One-shot: put back what Bento changed when it read Messenger's search results as the chat list (a2979, see
+        _search_reads): each chat's latest line, its place out of the inbox and its archive time. A chat row that holds
+        only a search hit goes. Also takes a search count out of the titles it was left in (a2980). Gated on PRAGMA
+        user_version (5) so it runs ONCE. Returns the chats put right."""
+        with self._tx() as now:
+            if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= _SEARCH_READS_UNDONE:
+                return 0
+            damage = find_damage(self._conn)
+            self._conn.because("migration")
+            for message_id, line in damage.lines.items():
+                was = {field: line.get(field) for field in LINE_FIELDS}
+                self._conn.execute(_PUT_LINE_BACK, {**was, "now": now, "message_id": message_id})
+            self._conn.executemany(
+                "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
+                [(reason, now, message_id) for message_id, reason in damage.inbox.items()],
+            )
+            self._conn.executemany(
+                "UPDATE messages SET archived_at = ? WHERE message_id = ? AND archived_at = ''",
+                [(at, message_id) for message_id, at in damage.archived.items()],
+            )
+            for message_id in damage.drop:
+                chat = self._conn.execute(
+                    "SELECT thread_id, account FROM messages WHERE message_id = ?", (message_id,)
+                ).fetchone()
+                self._delete_message_rows_locked(message_id)
+                self._mark_thread_departed_locked(str(chat["thread_id"]), str(chat["account"]))
+            # The title a later read gives such a row is its own line; its to-line is the chat's name.
+            titled = self._conn.execute(
+                "SELECT message_id FROM messages WHERE source = 'messenger' AND is_search_count(subject)"
+            ).fetchall()
+            self._conn.execute(
+                "UPDATE messages SET subject = snippet, inbox_changed_at = ?,"
+                " to_line = CASE WHEN NOT is_search_count(to_line) THEN to_line"
+                "  WHEN from_address = 'self' THEN '' ELSE from_name END"
+                " WHERE source = 'messenger' AND is_search_count(subject)",
+                (now,),
+            )
+            if self._fts:
+                for message_id in {*damage.lines, *(str(row["message_id"]) for row in titled)}:
+                    index_message(self._conn, message_id)
+            self._conn.execute(_SET_USER_VERSION[_SEARCH_READS_UNDONE])
+        if any(damage) or titled:
+            log.info(
+                "store: undid reads of Messenger's search results: %d latest line(s) put back, %d chat(s) out of the"
+                " inbox, %d archive mark(s) put back, %d chat(s) with only a search hit dropped, %d title(s) cleared",
+                *(len(damage.lines), len(damage.inbox), len(damage.archived), len(damage.drop), len(titled)),
+            )
+        return len(damage.lines) + len(damage.drop)
+
+    def _settle_without_search_count_locked(self, junk: sqlite3.Row) -> tuple[int, int]:
+        """Give a thread the inbox place its real messages earn, before its search-count row ``junk`` is deleted.
+        Returns whether it is in the inbox and whether it is unread. Unread needs no write: it is the real rows' own.
+
+        The junk took over the chat's one list row, which alone holds the chat's place in the inbox, so a chat that
+        was there keeps it on its newest real message. Unless the junk is what brought the chat back from the
+        archive: then it goes back, as no real message is newer than the archive. The caller holds the write."""
+        thread_id = str(junk["thread_id"])
+        newest = self._conn.execute(
+            "SELECT message_id, COALESCE(NULLIF(ts_utc, ''), received_at) AS at FROM messages WHERE thread_id = ?"
+            " AND message_id NOT IN (SELECT message_id FROM _victims) ORDER BY at DESC, rowid DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        now = datetime.now(UTC).isoformat()
+        archived_at = self._archive_undone_by_locked(junk)
+        if archived_at >= str(newest["at"]):
+            self._conn.execute(
+                "UPDATE messages SET in_inbox = 0, archived_at = ?, inbox_reason = 'search-count',"
+                " inbox_changed_at = ? WHERE thread_id = ?",
+                (archived_at, now, thread_id),
+            )
+        elif int(junk["in_inbox"]):
+            # A message request stays one, or it would turn up in the inbox.
+            self._conn.execute(
+                "UPDATE messages SET in_inbox = 1, inbox_reason = 'search-count', inbox_changed_at = ?,"
+                " request = COALESCE(NULLIF(request, ''), ?) WHERE message_id = ?",
+                (now, str(junk["request"]), str(newest["message_id"])),
+            )
+        state = self._conn.execute(
+            "SELECT MAX(in_inbox), MAX(unread) FROM messages WHERE thread_id = ?"
+            " AND message_id NOT IN (SELECT message_id FROM _victims)",
+            (thread_id,),
+        ).fetchone()
+        return int(state[0]), int(state[1])
+
+    def _archive_undone_by_locked(self, junk: sqlite3.Row) -> str:
+        """When the thread of the search-count row ``junk`` was archived, if an inbox read took it out of the archive
+        once the junk was there and nothing has archived or unarchived it since; else ''. The caller holds the
+        lock."""
+        landed = self._conn.execute(
+            "SELECT MAX(at) FROM message_history WHERE message_id = ? AND field = 'body_text'"
+            " AND is_search_count(new) AND NOT is_search_count(old)",
+            (str(junk["message_id"]),),
+        ).fetchone()[0]
+        last = self._conn.execute(
+            "SELECT at, old, new, cause FROM message_history WHERE thread_id = ? AND field = 'archived_at'"
+            " ORDER BY id DESC LIMIT 1",
+            (str(junk["thread_id"]),),
+        ).fetchone()
+        if last is None or last["new"] or last["cause"] != "inbox read":
+            return ""
+        # To the millisecond, which is as fine as the history's times are.
+        return str(last["old"]) if str(last["at"])[:23] >= str(landed or junk["received_at"])[:23] else ""
 
     def _migrate_fts(self) -> None:
         """Rebuild the FTS index when its columns are out of date (e.g. to_line was added for search).

@@ -99,6 +99,9 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 1 when a Google Messages bubble went as plain SMS/MMS, which can't be quoted in a reply; 0 for RCS, for
     -- the list's preview row and for every other source. Added by migration.
     , sms INTEGER NOT NULL DEFAULT 0
+    -- JSON list of {id, name, mime, size, link}: the files on a chat message. Their
+    -- contents are in ``media`` once fetched, under ``file_media_id``. '' when none. Added by migration.
+    , files TEXT NOT NULL DEFAULT ''
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a
@@ -286,6 +289,10 @@ CREATE TABLE IF NOT EXISTS actions (
     prior         TEXT NOT NULL DEFAULT '',        -- JSON: what Undo goes back to (see _undo_action_locked); '' once
                                                    -- handed out, or when it was never offered
     result        TEXT NOT NULL DEFAULT '',        -- error detail when failed, or why it is waiting
+    landed_at     TEXT NOT NULL DEFAULT '',        -- when the site was reported to have it; '' if it never went there
+    settled_at    TEXT NOT NULL DEFAULT '',        -- when a later read of the site showed it, or Bento stopped
+                                                   -- waiting for one (then it is landed_at); until then the change
+                                                   -- holds (see intents.py)
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -332,6 +339,10 @@ CREATE TABLE IF NOT EXISTS inbox_brief_group (
     content    TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+-- Hands out draft ids that are never reused: a deleted draft's id handed to a new one let a stale discard of
+-- the old draft erase the new message (a2897 B5). Only sqlite_sequence's high-water mark matters; rows are
+-- deleted as soon as they are taken.
+CREATE TABLE IF NOT EXISTS draft_ids (id INTEGER PRIMARY KEY AUTOINCREMENT);
 -- Outbound drafts. A draft only ever LEAVES by Scott's Send button: send_draft (the single send
 -- path) requires a one-time token armed by that click, flips state to 'queued', and the extension
 -- sends it in the account's own tab. Code never sends on its own; "Draft with AI" only writes body
@@ -353,7 +364,8 @@ CREATE TABLE IF NOT EXISTS drafts (
     body            TEXT NOT NULL DEFAULT '',
     -- The source_message_id of the specific bubble a chat reply targets (Messenger "Reply to" a bubble,
     -- a2795 M04); '' for a plain reply into the thread. The extension drives Messenger's own Reply on that
-    -- bubble so the sent message quotes it. Added to existing dbs by the migration.
+    -- bubble so the sent message quotes it. For a Gmail Reply all, the message it answers. Added to existing dbs by
+    -- the migration.
     reply_to_message_id TEXT NOT NULL DEFAULT '',
     state           TEXT NOT NULL DEFAULT 'draft',  -- draft | queued | sending | sent | failed
     send_token      TEXT NOT NULL DEFAULT '',   -- one-time arm token; send_draft requires it
@@ -364,18 +376,22 @@ CREATE TABLE IF NOT EXISTS drafts (
     updated_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_drafts_state ON drafts(state);
--- The high-water mark of the largest authoritative Messenger Chats-list walk ever accepted, per account
--- (a2795 A01). The server refuses an inbox sweep from a walk whose count is below this minus a margin -- a
--- shrunk/stalled/partial walk, including one from a second tab that only saw a fraction of the list -- so a
--- complete walk's bar is remembered across tabs and reloads, which a per-tab in-memory counter could not do.
-CREATE TABLE IF NOT EXISTS messenger_sweep_state (
-    account    TEXT PRIMARY KEY,
+-- The high-water mark of the largest authoritative complete-list walk ever accepted, per (account, source)
+-- (a2795 A01; generalized off SourceDescriptor.placement in a2892, was the Messenger-only messenger_sweep_state).
+-- The server refuses an inbox sweep from a walk whose count is below this minus a margin -- a shrunk/stalled/
+-- partial walk, including one from a second tab that only saw a fraction of the list -- so a complete walk's
+-- bar is remembered across tabs and reloads, which a per-tab in-memory counter could not do. Only a source that
+-- declares placement.authoritative_sweep (Messenger, LinkedIn) writes a row.
+CREATE TABLE IF NOT EXISTS inbox_sweep_state (
+    account    TEXT NOT NULL,
+    source     TEXT NOT NULL,
     high_water INTEGER NOT NULL DEFAULT 0,
     -- Before a bar exists, the first complete walk is only a CANDIDATE (count + when): the first sweep waits
     -- for a SECOND complete walk >= 10 minutes later that agrees within the margin, so a half-rendered first
     -- walk is never trusted on its own (a2795 A01 first-walk gap). Cleared once the bar is set.
     candidate_count INTEGER NOT NULL DEFAULT 0,
-    candidate_at    TEXT NOT NULL DEFAULT ''
+    candidate_at    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account, source)
 );
 
 -- Threads that lost their LAST message (re-threaded away, or dropped by a contamination repair). The change
@@ -419,6 +435,7 @@ CREATE TABLE IF NOT EXISTS source_health (
     signed_in      TEXT NOT NULL DEFAULT '',  -- 'yes'|'no'|''(unknown)|'other'(wrong account at this URL)
     duplicates     INTEGER NOT NULL DEFAULT 0,
     reported_at    TEXT NOT NULL DEFAULT '',
+    last_answer_at TEXT NOT NULL DEFAULT '',  -- the tab last reported itself awake (answering); '' if never
     last_read_at   TEXT NOT NULL DEFAULT '',  -- a read finished (even if it found nothing)
     last_stored_at TEXT NOT NULL DEFAULT '',  -- a batch stored >= 1 row
     last_error     TEXT NOT NULL DEFAULT '',  -- plain words, no content
@@ -430,6 +447,19 @@ CREATE TABLE IF NOT EXISTS source_health (
     open_state     TEXT NOT NULL DEFAULT '',
     next_open_at   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (driver, url_key)
+);
+
+-- The message ids a platform's OWN search returned for an exact phrase (B9): the platform matched
+-- on the full body, but Bento stores only a preview (snippet) for an old search hit until its body
+-- is backfilled, so its local FTS can't re-match a phrase deep in the body. These rows let a search
+-- list the platform's own hits regardless -- the platform already vouched the phrase is in them.
+-- ``query`` is Scott's exact phrase (trimmed), never logged; kept transient, pruned to the most
+-- recent few queries. A row whose message is later deleted simply resolves to no thread.
+CREATE TABLE IF NOT EXISTS search_hits (
+    query      TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    found_at   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (query, message_id)
 );
 """
 

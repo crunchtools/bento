@@ -17,6 +17,7 @@ to-line) and the participants are the distinct senders, deduped, never the group
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 
@@ -769,10 +770,11 @@ def test_a_chat_marked_unread_stays_unread_when_the_last_line_is_his(store: Stor
     assert marked is not None
     store.complete_action(marked["id"], ok=True)
     # Messenger now labels the row unread. Neither that read, nor his reply collected again, undoes the mark.
-    store.upsert_messages("", [_row_line("yep", own=True, unread=True), reply])
-    store.upsert_messages("", [reply])
+    now = datetime.now(UTC).isoformat
+    store.upsert_messages("", [_row_line("yep", own=True, unread=True), reply], observed_at=now())
+    store.upsert_messages("", [reply], observed_at=now())
     assert _thread_unread(store, cid) is True
-    store.upsert_messages("", [_row_line("yep", own=True, unread=False)])  # read in Messenger
+    store.upsert_messages("", [_row_line("yep", own=True, unread=False)], observed_at=now())  # read in Messenger
     assert _thread_unread(store, cid) is False
 
 
@@ -812,7 +814,9 @@ def test_a_local_read_is_not_reverted_by_the_next_list_scrape(store: Store) -> N
     # a2859: opening a Messenger chat in Bento marks it read. With the mirror off (the default) that read stays
     # Bento-local -- Messenger is never told, so no "Seen" -- and its list row keeps scraping unread. A re-scrape
     # of that still-unread row must NOT re-light the thread, or an opened chat flips back to bold the instant you
-    # navigate away. Symmetric to the queued-unread guard above.
+    # navigate away. Symmetric to the queued-unread guard above. (messenger_mirror is on by default since
+    # a2870, so disable it here to exercise the Bento-local read path.)
+    store.update_settings({"messenger_mirror": {"enabled": False, "dry_run": True}})
     cid = "559"
     store.upsert_messages(
         "",

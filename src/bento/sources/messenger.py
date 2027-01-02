@@ -8,7 +8,7 @@ chat; the capability is declared native and the server refuses the non-e2ee case
 
 from __future__ import annotations
 
-from ._contract import NO_EDIT_UNSEND, NO_SEND_ATTACHMENTS, Recovery, SourceDescriptor
+from ._contract import NO_EDIT_UNSEND, NO_SEND_ATTACHMENTS, Placement, Recovery, SourceDescriptor
 
 MESSENGER = SourceDescriptor(
     id="messenger",
@@ -29,7 +29,7 @@ MESSENGER = SourceDescriptor(
         "new_message": "native",  # exactly one exact name match
         "reply": "native",
         "react": "native",
-        "open_attachments": "native",  # pictures
+        "open_attachments": "native",  # pictures go to /api/media; files open from Bento's own copy (a2936)
         "spam": "native",  # e2ee chats only; the server refuses a non-e2ee thread
         "delete": "native",  # Delete chat, behind the explicit confirm
         "mute": "native",
@@ -55,9 +55,26 @@ MESSENGER = SourceDescriptor(
     mirror_actions=("archive", "unarchive", "read", "unread", "mute", "unmute", "delete", "spam"),
     archive_is_local=True,
     opposites=(("archive", "unarchive"),),
+    # The reference mechanism (a2884): a Chats-list walk posts its whole conversation-id set with a floor
+    # and a complete flag, and drives the authoritative sweep -- bring back any chat back in Chats, drop
+    # any in-inbox thread the walk did not see (gone at the source), gated on the per-account high-water
+    # mark. It is a DOM list (an ADD is un-floored) and reconciles its message-requests tab too (M22).
+    placement=Placement(
+        complete_list_read=True,
+        authoritative_sweep=True,
+        message_requests=True,
+        dom_list=True,
+        client_floor=True,
+        bring_back_reason="messenger:inbox",
+        gone_reason="gone-at-source",
+    ),
     menu_actions=frozenset({"mute", "unmute", "delete"}),  # its conversation menu, nowhere else
     has_trash=False,  # Messenger has no Trash; "Delete chat" is its destructive verb
     spam_requires_e2ee=True,  # report spam only on an encrypted chat
     requires_picker=True,  # a new message picks a known conversation (no typed identity)
     picker_new_from_search=True,  # but Messenger's own search can start a brand-new chat from a typed name
+    # Messenger's own Reactions detail names each reactor beside their emoji; the content script reads those
+    # names from the rendered reaction UI, read-only (never opening it in a way that reacts), so the reader
+    # can show who reacted on hover/long-press (a2878).
+    reaction_reactors=True,
 )

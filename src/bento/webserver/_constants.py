@@ -49,11 +49,13 @@ _GATED_EXT_PATHS: frozenset[str] = frozenset(
         "/api/bodies/pending",
         "/api/bodies/pending-accounts",
         "/api/bodies/report",
+        "/api/bodies/wanted",
         "/api/enumerate/pending",
         "/api/enumerate/pending-accounts",
         "/api/enumerate/report",
         "/api/avatars/email-pending",
         "/api/avatars/email-report",
+        "/api/slack-files",
     }
 )
 
@@ -67,6 +69,10 @@ _GATED_EXT_POST_PATHS: frozenset[str] = frozenset({"/api/sources/health"})
 #: cadence this is ~12/min, catching up ~3k rows in ~4.5h; the extension backs off on a 429 or an
 #: empty run so the rate self-limits under pushback.
 _BODY_BATCH = 60
+
+# How long an opened conversation's missing text counts as on its way (a2978). Past it the page has stopped waiting,
+# and opening the conversation again asks again.
+_BODY_WANTED_SECONDS = 30.0
 
 #: Async summariser cadence. One tick summarises up to _SUMMARY_BATCH messages (concurrency 1 -- the
 #: cap), newest first, then sleeps _SUMMARY_TICK_SECONDS. A message whose provider can't summarise it
@@ -112,8 +118,10 @@ _AVATAR_MAX_BYTES = 512 * 1024
 _AVATAR_FETCH_TIMEOUT = 8
 
 # Hard cap on an ingest/MCP request body, so a caller can't exhaust memory (K1 bounds
-# every request in size). 25 MiB comfortably holds a page of scraped mail.
-MAX_BODY_BYTES = 25 * 1024 * 1024
+# every request in size). It holds the largest attachment Bento keeps, 25 MiB (_MEDIA_MAX_BYTES), however it is sent:
+# 33.3 MiB in base64, and 35.1 MiB inside a mail's source, whose line ends JSON writes out (a3046). container/httpd.conf
+# and the extension's scripts carry it too.
+MAX_BODY_BYTES = 40 * 1024 * 1024
 
 # The two HTTP statuses gourmand would otherwise read as bare magic numbers.
 STATUS_ACCEPTED = 202

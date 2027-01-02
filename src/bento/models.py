@@ -102,6 +102,11 @@ SLACK_REACTIONS: tuple[str, ...] = ("👍", "❤️", "😂", "🎉", "👀", "�
 # keyboard. Kept in step with app-thread.js. Like Slack, one person may add several different reactions.
 LINKEDIN_REACTIONS: tuple[str, ...] = ("👍", "❤", "👏", "😂", "😮", "😊")
 
+# Why Scott can't take back or change a reaction Gmail has had.
+GMAIL_REACTION_SENT = "Gmail can't remove a sent reaction"
+# The same, when nothing said whether it got there (a2926).
+GMAIL_REACTION_MAYBE_SENT = "Gmail may already have your reaction, and can't change it"
+
 # The one fixed LinkedIn account. Modelled on MESSENGER_ACCOUNT: a LinkedIn chat is private data,
 # personal BY DESIGN (always OpenRouter, never Vertex) and routes to the personal summary provider,
 # failing closed to NO AI when OpenRouter is unconfigured. The scraper (linkedin-content.js)
@@ -359,7 +364,11 @@ def probe_model(project: str, region: str, model_id: str) -> str:
         # else: count_tokens not usable here -> fall through to the create probe.
     try:
         client.messages.create(model=model_id, max_tokens=1, messages=probe_msg)
-    except Exception:
+    except Exception as exc:
+        # Any create failure means this project/region can't call the model -> no_access (the
+        # definitive probe). Surfaced here so ops can tell a genuine denial from a transient
+        # transport error, matching the other probe paths; the degrade itself is by design.
+        log.info("models: probe create failed for %s (%s); reporting no_access", model_id, exc)
         return "no_access"
     else:
         return "available"

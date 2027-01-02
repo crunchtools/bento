@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -123,6 +124,32 @@ def _run(cmd: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Completed
     return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False)
 
 
+# Playwright's list reporter separates the "file:line:col" from the test title with this angle quote (U+203A).
+_REPORTER_SEP = "\u203a"
+
+
+def _failed_flows(stdout: str) -> list[tuple[str, str]]:
+    """``(title, first-error-line)`` for each failed test in Playwright's list-reporter output. Each failure
+    is an ``N) <file>.spec.cjs:<line>:<col> `` + separator + `` <title>`` entry, usually with an error line
+    below it. The title (the part after the separator, e.g. ``flow 20: starring...``) is what a reader needs;
+    pytest truncates the failure message to its first line and drops the captured body in CI, so the caller
+    leads with this title and also prints it to stdout."""
+    lines = stdout.splitlines()
+    out: list[tuple[str, str]] = []
+    for i, line in enumerate(lines):
+        match = re.match(r"\s*\d+\)\s+(.+\.spec\.cjs:.+\S)\s*$", line)
+        if match is None:
+            continue
+        entry = match.group(1).strip()
+        title = entry.split(_REPORTER_SEP)[-1].strip() or entry
+        detail = next(
+            (s for nxt in lines[i + 1 : i + 6] if (s := nxt.strip()) and not s.startswith(("at ", "─"))),
+            "",
+        )
+        out.append((title, detail))
+    return out
+
+
 def test_everyday_flows(bento_server: tuple[str, Path, Path], tmp_path: Path) -> None:
     base_url, log_path, web_copy = bento_server
     # The repo is mounted read-only under `sdlc test`, so install Node deps and extract
@@ -159,7 +186,21 @@ def test_everyday_flows(bento_server: tuple[str, Path, Path], tmp_path: Path) ->
 
     result = _run(["npx", "playwright", "test", "--config=playwright.config.cjs"], work, env)
     if result.returncode != 0:
+        flows = _failed_flows(result.stdout)
+        # Print to stdout so the flow names land in pytest's captured output even when the assertion
+        # message is truncated to its first line in CI's short summary.
+        for title, detail in flows:
+            print(f"FAILED FLOW: {title}" + (f" -- {detail}" if detail else ""))
+        # Lead the failure message with the flow's own title (pytest keeps only the first line in the
+        # short summary), then the word Playwright, then the detail and the full logs.
+        lead = (
+            f"{flows[0][0]} -- Playwright flow suite failed"
+            if flows
+            else "Playwright flow suite failed (no flow name parsed)"
+        )
+        details = "\n".join(f"  FAILED FLOW: {t}" + (f"\n    {d}" if d else "") for t, d in flows)
         pytest.fail(
-            f"Playwright flow suite failed:\n{result.stdout}\n{result.stderr}\n"
+            f"{lead}\n{details}\n"
+            f"---- full reporter output ----\n{result.stdout}\n{result.stderr}\n"
             f"---- bento server log (tail) ----\n{_tail(log_path)}"
         )

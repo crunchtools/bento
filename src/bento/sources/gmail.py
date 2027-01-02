@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from ._contract import NO_EDIT_UNSEND, NO_MUTE, NO_SEND_ATTACHMENTS, Recovery, SourceDescriptor
+from ._contract import NO_EDIT_UNSEND, NO_MUTE, NO_SEND_ATTACHMENTS, Placement, Recovery, SourceDescriptor
 
 GMAIL = SourceDescriptor(
     id="gmail",
@@ -51,6 +51,17 @@ GMAIL = SourceDescriptor(
     mirror_actions=(),  # Gmail queues by a locatable thread id, not a mirror-action set
     archive_is_local=False,
     opposites=(),
+    # Gmail's complete read is its own server-side in:inbox page-through (a windowed search, not a DOM list),
+    # so the sweep is set_inbox_truth's remove arm, not the walk-count authoritative_sweep. It alone infers
+    # membership from the rendered view at ingest, vouch-restores from its own Inbox view (a2862), and
+    # re-queues a Bento-archive Gmail still lists -- letting Gmail win (a2800, the Mondo-type removal).
+    placement=Placement(
+        complete_list_read=True,
+        dom_list=False,
+        client_floor=False,
+        server_view_membership=True,
+        server_view_restore=True,
+    ),
     reaction_set="any",  # Gmail takes any single emoji, so the web offers a free emoji input, not the quick six
     reaction_reactors=True,  # Gmail's reaction part names the senders, so hover shows who reacted
 )

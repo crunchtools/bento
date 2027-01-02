@@ -17,7 +17,7 @@ import pytest
 from bento import models
 from bento.eml import IngestMessage, parse_eml
 from bento.models import MESSENGER_ACCOUNT
-from bento.store import Store
+from bento.store import CountScope, Store
 
 # A Messenger conversation id is an opaque, colon-free token; its message ids likewise.
 _CID = "cid_abc123"
@@ -87,7 +87,9 @@ def test_two_messages_in_one_conversation_collapse_into_one_thread(store: Store)
             _chat("m2", subject="sure", from_name="me", from_address="self", ts=_PAST_TS + 60),
         ],
     )
-    assert store.count_threads("messenger") == 1  # grouped on the conversation id, not split per message
+    assert (
+        store.count_threads(CountScope(source="messenger")) == 1
+    )  # grouped on the conversation id, not split per message
     detail = store.get_thread(f"messenger:{_CID}")
     assert detail is not None
     assert len(detail.messages) == 2
@@ -339,6 +341,7 @@ def test_archived_messenger_with_no_machine_ts_is_not_resurrected_by_a_re_scrape
 
 
 def test_read_mark_applies_locally_and_stays_local(store: Store) -> None:
+    store.update_settings({"messenger_mirror": {"enabled": False, "dry_run": True}})  # on by default since a2870
     store.upsert_messages(MESSENGER_ACCOUNT, [_chat("u1", subject="ping", unread=True)])
     rows = {r.thread_id: r for r in store.list_threads(source="messenger")}
     assert rows[f"messenger:{_CID}"].unread is True
@@ -353,6 +356,7 @@ def test_read_mark_applies_locally_and_stays_local(store: Store) -> None:
 
 
 def test_archive_is_local_and_not_queued_by_default(store: Store) -> None:
+    store.update_settings({"messenger_mirror": {"enabled": False, "dry_run": True}})  # on by default since a2870
     store.upsert_messages(MESSENGER_ACCOUNT, [_chat("m1", subject="hey")])
     summary = store.perform_action("archive", f"messenger:{_CID}")
     assert summary is not None
@@ -368,6 +372,7 @@ def test_archive_stays_local_even_with_the_messages_mirror_on(store: Store) -> N
     # messages_mirror is the Messages source's own switch, so a messenger archive is STILL Bento-local with it
     # on, never queued for the extension (contrast test_messages, where the same flag queues it).
     _enable_messages_mirror(store)
+    store.update_settings({"messenger_mirror": {"enabled": False, "dry_run": True}})  # isolate messages_mirror
     store.upsert_messages(MESSENGER_ACCOUNT, [_chat("m1", subject="hey")])
     summary = store.perform_action("archive", f"messenger:{_CID}")
     assert summary is not None
@@ -378,6 +383,9 @@ def test_archive_stays_local_even_with_the_messages_mirror_on(store: Store) -> N
 
 def test_read_stays_local_even_with_the_messages_mirror_on(store: Store) -> None:
     _enable_messages_mirror(store)
+    # messenger_mirror is on by default (a2870), so disable it here to prove the point: messages_mirror is
+    # messenger's WRONG switch and alone must not queue a Messenger read.
+    store.update_settings({"messenger_mirror": {"enabled": False, "dry_run": True}})
     store.upsert_messages(MESSENGER_ACCOUNT, [_chat("m1", subject="ping", unread=True)])
     summary = store.perform_action("read", f"messenger:{_CID}")
     assert summary is not None

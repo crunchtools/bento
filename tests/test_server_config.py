@@ -63,11 +63,12 @@ def test_empty_table_yields_default_server() -> None:
     assert Config.from_dict({}).server == ServerConfig()
 
 
-def test_messenger_mirror_default_is_off_and_dry_run() -> None:
-    # Same native-mirror contract as messages_mirror: OFF, dry-run ON (S9a/D1).
+def test_messenger_mirror_default_is_on_and_dry_run() -> None:
+    # Same native-mirror contract as messages_mirror: ENABLED, dry-run ON (a2870) -- a mirrored archive is
+    # queued-and-probed rather than left Bento-local, with no real click until dry_run is turned off.
     from bento.store import DEFAULT_SETTINGS
 
-    assert DEFAULT_SETTINGS["messenger_mirror"] == {"enabled": False, "dry_run": True}
+    assert DEFAULT_SETTINGS["messenger_mirror"] == {"enabled": True, "dry_run": True}
 
 
 def test_validate_settings_partial_accepts_and_rejects_messenger_mirror() -> None:

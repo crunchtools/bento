@@ -21,6 +21,8 @@ import json
 import logging
 import re
 
+from .models import LINKEDIN_REACTIONS, SLACK_REACTIONS
+
 log = logging.getLogger("bento.emoji")
 
 #: Known ``:shortcode:`` -> Unicode. Only entries whose codepoint is certain; an unknown
@@ -640,17 +642,40 @@ def is_single_emoji(value: object) -> bool:
     return bool(_SINGLE_EMOJI_RE.fullmatch(value.strip()))
 
 
+def _bare(emoji: str) -> str:
+    """An emoji with its U+FE0F "draw it in colour" selector stripped, so ❤️ and ❤ compare as one. LinkedIn
+    stores a heart scraped from its page with the selector; the offered set (LINKEDIN_REACTIONS) is the bare form.
+    Pure."""
+    return (emoji or "").replace(_VS16, "")
+
+
+#: The sources where Scott may hold several reactions on a message, so only the ones Bento offers give way to a
+#: new pick; elsewhere (Messenger, Messages, Gmail) he has one per message, and any of them gives way.
+_REPLACE_OFFERED: dict[str, tuple[str, ...]] = {"slack": SLACK_REACTIONS, "linkedin": LINKEDIN_REACTIONS}
+
+
+def own_reactions_replaced(stored: str, emoji: str, source: str) -> list[str]:
+    """Scott's own reactions in ``stored`` that his new ``emoji`` takes the place of. Slack and LinkedIn both let him
+    hold several on a message, but picking another in Bento is changing his mind, so there it is only those Bento
+    offers that give way; one he put on at the source that Bento can't pick stays. Elsewhere he has one reaction, and
+    it gives way. The heart is matched bare (❤️ as ❤), so one scraped from the page is recognised. Pure."""
+    mine = [str(e.get("emoji")) for e in reactions_to_list(stored) if isinstance(e, dict) and e.get("mine")]
+    offered = _REPLACE_OFFERED.get(source)
+    bare_offered = {_bare(e) for e in offered} if offered is not None else set()
+    return [m for m in mine if _bare(m) != _bare(emoji) and (offered is None or _bare(m) in bare_offered)]
+
+
 def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "messenger") -> str:
     """Apply Scott's own add or removal of ``emoji`` to a stored reactions JSON string, local-first: the
     pill changes in Bento the instant he clicks, before the Messenger mirror confirms (batch 11). On add,
     bump that emoji's count (or append it at count 1) and mark the entry his own (``mine``) -- and, since
     Messenger allows one reaction per person per message, drop his ``mine`` off any OTHER emoji and
-    decrement it (the new reaction REPLACES the old one, a2795 C02). On Slack his other reactions stay: there
-    one person may add several to a message. On remove, decrement that emoji and
-    drop the entry at zero. A missing emoji on remove, or a malformed store, leaves the set unchanged.
-    On Slack and LinkedIn his other reactions stay: there one person may add several to a message.
+    decrement it (the new reaction REPLACES the old one, a2795 C02). Which ones give way depends on the source
+    (see ``own_reactions_replaced``). On remove, decrement that emoji and drop the entry at zero. A missing emoji
+    on remove, or a malformed store, leaves the set unchanged.
     Returns the new compact JSON ("" when empty). Pure; the harvested bubble reconciles it later."""
     emoji = (emoji or "").strip()
+    gives_way = [] if remove else own_reactions_replaced(stored, emoji, source)
     out: list[dict[str, object]] = []
     found = False
     for item in reactions_to_list(stored):
@@ -658,7 +683,7 @@ def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "mes
             continue
         entry = dict(item)
         count = _reaction_count(entry)
-        if emoji and entry.get("emoji") == emoji:
+        if emoji and _bare(str(entry.get("emoji"))) == _bare(emoji):
             found = True
             if remove:
                 if count - 1 <= 0:
@@ -668,7 +693,7 @@ def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "mes
             elif not entry.get("mine"):
                 entry["count"] = count + 1
                 entry["mine"] = True
-        elif source not in ("slack", "linkedin") and not remove and entry.get("mine"):
+        elif entry.get("mine") and entry.get("emoji") in gives_way:
             # His one reaction moves to the new emoji: clear the old ownership and its count, dropping the
             # pill if he was the only one on it.
             entry.pop("mine", None)
@@ -686,7 +711,8 @@ def predates_own_reaction(scraped: str, stored: str, emoji: str, remove: bool) -
     already shows: it still has the one he took off, or not yet the one he put on. Pure."""
 
     def count(reactions: str) -> int:
-        return sum(_reaction_count(entry) for entry in reactions_to_list(reactions) if entry.get("emoji") == emoji)
+        same = (e for e in reactions_to_list(reactions) if _bare(str(e.get("emoji"))) == _bare(emoji))
+        return sum(_reaction_count(entry) for entry in same)
 
     return count(scraped) > count(stored) if remove else count(scraped) < count(stored)
 

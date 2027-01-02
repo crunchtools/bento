@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlsplit
 
-from bento.eml import SAFE_IMAGE_MIME_TYPES, attachment_bytes
+from bento.eml import FILE_SOURCES, SAFE_IMAGE_MIME_TYPES, attachment_bytes
 
 from ._constants import (
     _AVATAR_HOST_SUFFIX,
@@ -83,17 +85,21 @@ class MediaMixin(_Base):
         )
 
     def _attachment(self, query: dict[str, list[str]]) -> Response:
-        """Open one file attached to a stored email: ``?id=<message id>&n=<position>``. The bytes come
-        out of the message source Bento already holds; nothing is fetched. A PDF or a passive raster
-        image opens in the browser. Every other type is somebody else's file on Bento's own origin, so
-        it is only ever offered as a download, never rendered."""
+        """Open one file attached to a stored message: ``?id=<message id>&n=<position>``. The bytes come
+        out of the email source, or the chat files, Bento already holds; nothing is fetched. A
+        PDF or a passive raster image opens in the browser. Every other type is somebody else's file on Bento's own
+        origin, so it is only ever offered as a download, never rendered."""
         position = _str_param(query, "n", "")
-        eml = self._store.message_eml(_str_param(query, "id", ""))
-        found = attachment_bytes(eml, int(position)) if position.isdecimal() else None
-        if found is None:
+        message_id = _str_param(query, "id", "")
+        index = int(position) if position.isdecimal() else -1
+        if message_id.partition(":")[0] in FILE_SOURCES:
+            file = self._store.stored_file(message_id, index)
+        else:
+            attached = attachment_bytes(self._store.message_eml(message_id), index)
+            file = (attached[0].name, attached[0].content_type, attached[1]) if attached else None
+        if file is None:
             return _json(404, {"error": "unknown attachment"})
-        attachment, file_bytes = found
-        content_type = attachment.content_type
+        name, content_type, file_bytes = file
         if file_bytes.startswith(b"%PDF-"):
             content_type = "application/pdf"  # senders often label a PDF octet-stream
         opens = content_type == "application/pdf" or content_type in SAFE_IMAGE_MIME_TYPES
@@ -103,11 +109,31 @@ class MediaMixin(_Base):
             content_type if opens else "application/octet-stream",
             {
                 "Content-Disposition": f"{'inline' if opens else 'attachment'};"
-                f" filename*=UTF-8''{quote(attachment.name, safe='')}",
+                f" filename*=UTF-8''{quote(name, safe='')}",
                 "Cache-Control": "private, max-age=3600",
                 "X-Content-Type-Options": "nosniff",
             },
         )
+
+    def _store_file(self, origin: str | None, body: bytes) -> Response:
+        """The extension posts the contents of one file an ingest answer asked for, from any source in
+        FILE_SOURCES (Slack, LinkedIn, Messenger, Google Messages): ``{source, message, id, data}`` -- the
+        message's id at its source ("slack" when not said, for the original /api/slack-files callers), the
+        file's id and its bytes in base64."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        message, file_id, encoded = (parsed.get(key) for key in ("message", "id", "data"))
+        if not (isinstance(message, str) and isinstance(file_id, str) and isinstance(encoded, str)):
+            return _json(400, {"error": "message, id and data are required"}, origin)
+        source = parsed.get("source", "slack")
+        if source not in FILE_SOURCES:
+            return _json(400, {"error": "source must be one of " + ", ".join(FILE_SOURCES)}, origin)
+        try:
+            contents = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            return _json(400, {"error": "data must be base64"}, origin)
+        return _json(200, {"stored": self._store.store_file(f"{source}:{message}", file_id, contents)}, origin)
 
     def _email_avatars_pending(self) -> Response:
         """A batch of Gmail sender emails not yet resolved to a Slack photo, for the lookupByEmail
