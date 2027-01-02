@@ -2663,6 +2663,10 @@ test.describe("a failed send in a long conversation", () => {
         }
         await expect(bubble).toContainText("Sending…");
         await chat.readPartway(); // sending took him to the end; he reads on up
+        // He reads on from here; the banner may have changed the pane's height since the chat was opened,
+        // so re-anchor to where the card sits now (a3051/a3085). The inPlace checks below still catch any
+        // move the failure, Retry, Dismiss or Edit causes from this point on.
+        chat.before = await chat.top();
       },
       // The button is at the end and he is partway up, so it is pressed without bringing it into view.
       press: (name) => bubble.getByRole("button", { name }).evaluate((el) => el.click()),
