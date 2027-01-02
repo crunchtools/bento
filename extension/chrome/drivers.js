@@ -20,7 +20,17 @@
 //   openCap       attempts before Bento gives up opening and waits for a person.
 //   openBackoffMs the first wait between opens; each further wait at least doubles.
 // reloadOnUpdate  whether an open tab is reloaded after a new build to replace its orphaned scripts
-//                 (every source but Google Messages, which is re-attached in place instead).
+//                 (every source but Google Messages, which is re-attached in place instead). NB: after
+//                 a2998 the update path no longer reloads -- it re-injects scripts in place for every
+//                 source (see background.js refreshOpenTabs) -- so this flag now only records the old
+//                 intent; the integration head re-adds a narrow reload exception on top.
+// scripts         the ISOLATED-world content scripts the worker (re-)injects to drive the tab.
+// pageScripts     the MAIN-world page scripts the manifest loads at document_start (Gmail's sync bridge,
+//                 LinkedIn's GraphQL observer). The page's window survives an extension update, so these
+//                 are re-injected in place on update (world:"MAIN") to replace the orphaned copy without a
+//                 reload -- the guard in each is build-aware so the fresh copy supersedes the old one
+//                 (a2998). A source with no MAIN-world page script declares []. When search-mode.js
+//                 (a2979-3) is ported, add it to the Messenger and LinkedIn pageScripts here.
 // account         how a tab is tied to an account: "address" (Gmail, from the page), "url" (Slack, the
 //                 workspace in the tab's address) or "fixed" (the one chat account named in fixedAccount).
 // accountUrlOf    reduces a tab URL to the account URL it belongs to, carrying no conversation or thread
@@ -59,6 +69,7 @@ const BENTO_DRIVERS = {
     id: "gmail",
     match: "https://mail.google.com/*",
     scripts: ["common.js", "content.js"],
+    pageScripts: ["gmail-sync.js"],
     ping: "BENTO_WHOAMI",
     signedIn: (resp) => (resp ? (resp.session ? "yes" : "no") : ""),
     account: "address",
@@ -73,6 +84,7 @@ const BENTO_DRIVERS = {
     id: "slack",
     match: "https://app.slack.com/*",
     scripts: ["common.js", "slack-content.js", "slack-api.js"],
+    pageScripts: [],
     ping: "BENTO_SLACK_LOOK",
     signedIn: bentoSignedInProxy,
     account: "url",
@@ -87,6 +99,7 @@ const BENTO_DRIVERS = {
     id: "messages",
     match: "https://messages.google.com/*",
     scripts: ["common.js", "messages-content.js"],
+    pageScripts: [],
     ping: null,
     signedIn: null,
     account: "fixed",
@@ -100,6 +113,7 @@ const BENTO_DRIVERS = {
     id: "messenger",
     match: "https://www.messenger.com/*",
     scripts: ["common.js", "messenger-content.js"],
+    pageScripts: [],
     ping: "BENTO_MSGR_PROBE",
     signedIn: bentoSignedInProxy,
     account: "fixed",
@@ -114,6 +128,7 @@ const BENTO_DRIVERS = {
     id: "linkedin",
     match: "https://www.linkedin.com/messaging/*",
     scripts: ["common.js", "linkedin-content.js", "linkedin-actions.js"],
+    pageScripts: ["linkedin-graphql.js"],
     ping: "BENTO_LI_LOOK",
     signedIn: bentoSignedInProxy,
     account: "fixed",

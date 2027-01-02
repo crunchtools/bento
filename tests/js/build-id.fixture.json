@@ -1,0 +1,9 @@
+{
+  "comment": "Shared contract fixture for the build-id hash (a2998), read by BOTH tests/js/build-id.test.js and tests/test_extension_version.py. The extension (buildid.js) and the server (_build_id_digest in _extension.py) must derive the SAME build_id from these entries, or a deploy would ask an open tab to reload forever. If you change the hashing scheme, change it on both sides and re-pin build_id here.",
+  "entries": [
+    { "path": "manifest.json", "text": "{}" },
+    { "path": "a.js", "text": "alpha" },
+    { "path": "b.js", "text": "beta" }
+  ],
+  "build_id": "a91237b17ca4"
+}

@@ -75,3 +75,25 @@ test("EventSource: messages on the realtime stream are handed on, and any other 
   assert.deepEqual(heard.map(([kind, body]) => [kind, body]), [["realtime", '{"urn":"urn:li:msg_conversation:1"}']]);
   assert.equal(new window.EventSource("https://www.linkedin.com/other").on.length, 0);
 });
+
+// A new build injected into an open LinkedIn tab (a2998) re-runs this script over the page that already has
+// the orphaned copy. It must re-wrap the page's transport FROM THE PRISTINE ORIGINALS, not stack a second
+// wrapper over the first -- a stacked wrapper would observe (and hand on) every response TWICE, doubling the
+// load on Bento and risking duplicate rows. One fetch after two injections must still be observed exactly once.
+test("re-injecting the observer does not stack: one fetch is still handed on once (a2998)", async () => {
+  const heard = [];
+  class EventSource { constructor(url) { this.url = url; this.on = []; } addEventListener(t, fn) { if (t === "message") this.on.push(fn); } }
+  class XMLHttpRequest { open() {} send() {} }
+  const answer = new Response('{"a":1}');
+  const window = { location: { origin: "https://www.linkedin.com" }, XMLHttpRequest, EventSource, TextDecoder,
+    postMessage: (data, origin) => heard.push([data.kind, data.body, origin]),
+    fetch: () => Promise.resolve(answer) };
+  window.window = window;
+  const context = vm.createContext(window);
+  vm.runInContext(SOURCE, context);
+  vm.runInContext(SOURCE, context); // the new build, injected in place over the first, no tab reload
+  await window.fetch(MESSAGES, { headers: {} });
+  await settle();
+  assert.equal(heard.length, 1, "a single fetch was observed once, not once per injected copy");
+  assert.equal(heard[0][0], "messages");
+});

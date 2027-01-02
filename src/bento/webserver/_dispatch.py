@@ -117,6 +117,13 @@ class AppBase(_Base):
         # new deploy (new shell) always invalidates the old cache.
         self._build_id = None
         self._build_sig = None
+        # The build-id handshake: the extension reports its build id on each long-poll and the server
+        # tells it to reload until the reported id matches the id it serves. _ext_build is the last id
+        # the extension reported (diagnostics only); the cache pair mirrors the shell pair above,
+        # memoising the SERVED extension build id (re-derived only when the stat signature changes).
+        self._ext_build = ""
+        self._ext_build_id_cache = None
+        self._ext_build_sig = None
 
     def handle(self, method: str, target: str, origin: str | None, body: bytes) -> Response:
         """Route one request to a response. Never raises; a bad request is a 4xx body."""

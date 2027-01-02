@@ -154,6 +154,14 @@ pattern = "parse_search"
 justification = "parse_search (regex-findall the Message/Thread id streams and zip them into Hits) and webserver._tls_context (read two env vars, build an ssl.SSLContext) are unrelated; the detector matched a coincidental three-statement assign/assign/return skeleton across the two files, not shared logic."
 classification = "by_design"
 
+# -- a build-id hasher and an OpenRouter API call that share only a guarded-return shape (a2998) --
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/summarize.py"
+pattern = "_openrouter_generate"
+justification = "_openrouter_generate (POST an OpenAI-compatible chat request and parse the reply) and webserver._ext_build_id (hash the shipped extension's files into a build id) are unrelated; the detector matched a coincidental skeleton -- a guarded body whose failure paths are `self._x = \"\"; return \"\"` / `return \"\"` -- not shared logic. They operate on different inputs (a network endpoint vs the extension directory) and share no extractable behavior; merging them would couple the model-call path to the build-id cache."
+classification = "by_design"
+
 # -- the documented optional-TLS switch, the same class as config.py's env config --
 [[exceptions]]
 check = "EV013-hidden_env_config"

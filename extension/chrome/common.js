@@ -412,6 +412,16 @@ if (typeof module !== "undefined" && module.exports) {
     // which a DB wipe or restore always entails -- so a full re-send reconciles our view with its (the
     // de-dup cache below would otherwise keep suppressing rows the server lost). null until first seen.
     var bootId = null;
+    // This build's id, pulled from the worker once (it hashes the shipped files; see buildid.js) and sent on
+    // the long-poll as &b=, so the server can tell an out-of-date extension to reload until it reports the id
+    // being served (a2998). Empty until the worker answers; the first poll or two may go without it.
+    var buildId = "";
+    try {
+      chrome.runtime.sendMessage({ type: "BENTO_BUILD_ID" }, function (reply) {
+        void chrome.runtime.lastError;
+        if (reply && reply.build) buildId = reply.build;
+      });
+    } catch (e) { void e; } // no worker channel (orphaned): poll without the build id; the gate still covers it
 
     // An orphaned content script -- one left in a Gmail/Slack tab that was open across an extension
     // update -- loses its connection to the (now replaced) service worker. Such a script must shut down
@@ -601,7 +611,7 @@ if (typeof module !== "undefined" && module.exports) {
       // Stop entirely if this script was orphaned by an extension update: no context, no polling.
       if (stopped) return;
       if (isContextGone()) { shutdown(); return; }
-      syncFetch(SYNC_WAIT_URL)
+      syncFetch(SYNC_WAIT_URL + (buildId ? "&b=" + encodeURIComponent(buildId) : ""))
         .then(function (res) {
           // 426 = this copy is older than the served build. STOP everything -- disconnect the
           // observer and timers too, not just the poll -- and flag it (the worker shows a badge);

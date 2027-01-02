@@ -636,3 +636,26 @@ test("a rejected Gmail react request answers retryable, not silently dropped (a2
   assert.deepEqual([r.ok, r.retry], [false, true]);
   assert.equal(page.posts.length, 0); // nothing reached the network
 });
+
+// A new build injected into an open Gmail tab (a2998) re-runs gmail-sync.js over the page that already holds
+// the orphaned copy. Its page listeners (the gm-req bridge, the visibility reload check) must be added ONCE
+// however many times it is injected, or every gm-req would be answered twice and a stale-view reload fire
+// twice; the XHR hook is re-wrapped from the pristine original rather than stacked.
+test("re-injecting the Gmail page script adds its page listeners only once (a2998)", () => {
+  const count = { message: 0, visibilitychange: 0 };
+  const noop = () => undefined;
+  const XMLHttpRequest = class { open() {} setRequestHeader() {} send() {} };
+  const win = {
+    location: { origin: "https://mail.google.com", reload: noop },
+    document: { hidden: true, addEventListener: (t) => { if (t === "visibilitychange") count.visibilitychange++; }, querySelector: () => null },
+    addEventListener: (t) => { if (t === "message") count.message++; },
+    postMessage: noop, XMLHttpRequest, TextDecoder,
+  };
+  win.window = win;
+  const context = vm.createContext(win);
+  const src = read("gmail-sync.js");
+  vm.runInContext(src, context, { filename: "gmail-sync.js" });
+  vm.runInContext(src, context, { filename: "gmail-sync.js" }); // the new build, injected in place, no reload
+  assert.deepEqual(count, { message: 1, visibilitychange: 1 });
+  assert.equal(typeof XMLHttpRequest.prototype.send, "function"); // still wrapped, re-wrapped from pristine
+});

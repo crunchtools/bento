@@ -17,7 +17,7 @@ const MESSAGES = "https://messages.google.com/*";
 
 function startWorker({ flagged, tabs, lost = 0, live = [], alarms }) {
   const revived = new Set(live); // the tabs whose script answers
-  const seen = { injected: [], reloaded: [], installed: null };
+  const seen = { injected: [], mainInjected: [], reloaded: [], installed: null };
   const noop = () => undefined;
   const listener = { addListener: noop };
   const chrome = {
@@ -32,13 +32,26 @@ function startWorker({ flagged, tabs, lost = 0, live = [], alarms }) {
     storage: { local: { get: (_key, cb) => cb && cb({ bentoPendingTabReload: flagged }), set: () => Promise.resolve(), remove: noop } },
     scripting: { executeScript: (what, cb) => {
       if (!what.files) { cb([{ result: { hidden: 1 } }]); return; }
+      if (what.world === "MAIN") { // a MAIN-world page-script re-injection (a2998)
+        seen.mainInjected.push([what.target.tabId, Array.from(what.files)]);
+        revived.add(what.target.tabId);
+        cb();
+        return;
+      }
       seen.injected.push([what.target.tabId, Array.from(what.files)]);
       if (seen.injected.length <= lost) return; // Chrome never finishes this one
       revived.add(what.target.tabId);
       cb();
     } },
     tabs: {
-      query: (filter, cb) => cb([].concat(filter.url).includes(MESSAGES) ? tabs : [{ id: 99, url: "https://mail.google.com/" }]),
+      // URL-aware so a per-driver query returns only the tabs that match it: the Messages pool for the
+      // Messages match, and the one open mail tab for the Gmail match (it matches no other driver).
+      query: (filter, cb) => {
+        const patterns = [].concat(filter.url);
+        if (patterns.includes(MESSAGES)) { cb(tabs); return; }
+        const mail = { id: 99, url: "https://mail.google.com/" };
+        cb(patterns.some((p) => mail.url.startsWith(p.slice(0, -1))) ? [mail] : []);
+      },
       reload: (id) => seen.reloaded.push(id),
       sendMessage: (id, _message, cb) => cb(revived.has(id) ? { ok: true } : undefined),
     },
@@ -54,12 +67,20 @@ const settled = () => new Promise((resolve) => setTimeout(resolve, 100)); // pas
 const TAB = { id: 7, url: "https://messages.google.com/web/conversations" };
 const FILES = ["common.js", "messages-content.js"];
 
-test("a self-reload injects the Messages tab in place, once, and reloads only the mail tabs", async () => {
+test("a new build re-injects every open tab in place -- no reload -- with the page script in the MAIN world (a2998)", async () => {
   const seen = startWorker({ flagged: true, tabs: [TAB, { id: 8, url: TAB.url, discarded: true }] });
   seen.installed({ reason: "update" }); // both triggers fire on one reload
   await settled();
-  assert.deepEqual(seen.injected, [[7, FILES]]);
-  assert.deepEqual(seen.reloaded, [99]);
+  // Nothing is reloaded: a reload loses a half-typed reply and can evict the Messages phone pairing (#46).
+  assert.deepEqual(seen.reloaded, []);
+  // The Messages tab is re-attached in place, and the open mail tab gets its isolated content scripts back.
+  assert.ok(seen.injected.some((e) => e[0] === 7 && e[1].join() === FILES.join()), "Messages re-attached in place");
+  assert.ok(
+    seen.injected.some((e) => e[0] === 99 && e[1].join() === "common.js,content.js"),
+    "mail isolated scripts put back in place"
+  );
+  // The core of a2998: the Gmail MAIN-world page script is injected into the open mail tab, no reload.
+  assert.deepEqual(seen.mainInjected, [[99, ["gmail-sync.js"]]]);
 });
 
 test("every worker start puts back a missing script, asks again when Chrome loses the injection, and leaves a live one alone", async () => {

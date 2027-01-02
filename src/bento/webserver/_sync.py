@@ -73,17 +73,28 @@ class SyncMixin(_Base):
         version = _str_param(query, "v", "")
         if version:
             self._ext_version = version
+        reported_build = _str_param(query, "b", "")
+        if reported_build:
+            self._ext_build = reported_build  # the build id the extension last reported (diagnostics)
         self._ext_checkin = datetime.now(UTC).isoformat()
         if self._drain_on_connect:
             self._drain_on_connect = False
             requested = True
         else:
             requested = self._sync.wait_for_request()
-        # Self-update: tell the extension to reload when the served manifest version differs from
-        # the one it reported, or when Scott clicked "Reload extension" (one-shot). The content
-        # script relays this to the worker, which calls chrome.runtime.reload().
+        # Tell the extension to reload on any of: the served manifest version differs from the one it
+        # reported, Scott clicked "Reload extension" (one-shot, cleared below), or -- the build-id
+        # handshake -- the build id it reports (?b=) differs from the one we serve. The handshake is NOT
+        # one-shot: it keeps asking every check-in until the reported build matches, so a copy reloaded to
+        # stale bytes without a version bump is still corrected. Both build ids must be non-empty to fire,
+        # so a copy sending no ?b= (or a server that cannot read its extension) falls back to the version
+        # logic. The content script relays the reload to the worker, which calls chrome.runtime.reload().
         served = self._served_ext_version()
-        reload_needed = self._ext_reload_requested or (bool(version) and bool(served) and version != served)
+        served_build = self._ext_build_id()
+        build_mismatch = bool(reported_build) and bool(served_build) and reported_build != served_build
+        reload_needed = (
+            self._ext_reload_requested or (bool(version) and bool(served) and version != served) or build_mismatch
+        )
         if self._ext_reload_requested:
             self._ext_reload_requested = False
         # Hand off a queued sweep command (one-shot): the content script relays it to the worker.

@@ -65,6 +65,9 @@ class _AppState:
     _ext_current_checkin_mono: float
     _build_id: str | None
     _build_sig: tuple[int, int, int] | None
+    _ext_build: str
+    _ext_build_id_cache: str | None
+    _ext_build_sig: tuple[int, int, int] | None
     _boot_id: str
 
 
@@ -102,6 +105,10 @@ class _AppMethods(Protocol):
     def _shell_build_id(self) -> str: ...
 
     def _shell_signature(self) -> tuple[int, int, int]: ...
+
+    def _ext_build_id(self) -> str: ...
+
+    def _ext_build_signature(self) -> tuple[int, int, int]: ...
 
     def _api_version(self) -> Response: ...
 

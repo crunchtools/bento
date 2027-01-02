@@ -161,3 +161,23 @@ test("every driver's match and scripts equal its manifest content_script, and it
     assert.deepEqual(driver.scripts, isolated[0].js, id);
   }
 });
+
+// The MAIN-world page scripts (Gmail's sync bridge, LinkedIn's GraphQL observer) survive an extension
+// update because the page's window is not reloaded, so the worker re-injects them in place (a2998). The
+// table must name EXACTLY the manifest's MAIN-world entries for each host, or an update injects the wrong
+// page script -- or misses one, leaving a tab on an orphaned copy until a manual reload.
+test("every driver's pageScripts equal its manifest MAIN-world content_scripts (a2998)", () => {
+  for (const [id, driver] of Object.entries(BENTO_DRIVERS)) {
+    assert.ok(Array.isArray(driver.pageScripts), `${id}: pageScripts must be an array`);
+    const main = (MANIFEST.content_scripts || [])
+      .filter((cs) => (cs.matches || []).includes(driver.match) && cs.world === "MAIN")
+      .flatMap((cs) => cs.js || []);
+    assert.deepEqual(driver.pageScripts, main, id);
+  }
+  // Only Gmail and LinkedIn carry a MAIN-world page script today; the rest declare none.
+  assert.deepEqual(BENTO_DRIVERS.gmail.pageScripts, ["gmail-sync.js"]);
+  assert.deepEqual(BENTO_DRIVERS.linkedin.pageScripts, ["linkedin-graphql.js"]);
+  for (const id of ["slack", "messages", "messenger"]) {
+    assert.deepEqual(BENTO_DRIVERS[id].pageScripts, [], id);
+  }
+});
