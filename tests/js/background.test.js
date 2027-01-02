@@ -3623,3 +3623,55 @@ test("BENTO_LOOPBACK: the worker relays an allow-listed sync url and refuses any
   assert.match(off.error, /not allowed/);
   assert.equal(fetched, null);
 });
+
+test("postRows builds the ingest payload: defaults, truth/drafts/search flags, observedAt, and chunking (r5121333193)", async () => {
+  const calls = [];
+  const ctx = loadWorkerRecording(calls);
+  const rows = (n) => Array.from({ length: n }, (_, i) => ({ source_message_id: "m" + i }));
+  const lastBody = () => calls[calls.length - 1].body;
+
+  // Defaults: a plain inbox read passes only account + rows + labelTruth; the rest take their defaults.
+  calls.length = 0;
+  await ctx.postRows("a@x", rows(1), { labelTruth: false });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].path.endsWith("/api/ingest"));
+  assert.equal(calls[0].method, "POST");
+  let b = lastBody();
+  assert.equal(b.account, "a@x");
+  assert.equal(b.source, "gmail");
+  assert.equal(b.view, "");
+  assert.equal(b.drafts, false);
+  assert.equal(b.search_query, "");
+  assert.equal(b.gmail_label_truth, false);
+  assert.equal(b.messages.length, 1);
+  assert.ok(b.sent_at, "sent_at is always stamped");
+  assert.ok(!("observed_at" in b), "no observedAt -> no observed_at");
+
+  // A full inbox read marks the labels as truth, and a read's observed_at (an ISO stamp) rides through.
+  calls.length = 0;
+  await ctx.postRows("a@x", rows(1), { labelTruth: true, observedAt: "2027-01-02T03:04:05.000Z" });
+  b = lastBody();
+  assert.equal(b.gmail_label_truth, true);
+  assert.equal(b.observed_at, "2027-01-02T03:04:05.000Z");
+
+  // A drafts read files in Drafts, not Sent.
+  calls.length = 0;
+  await ctx.postRows("a@x", rows(1), { labelTruth: false, drafts: true });
+  assert.equal(lastBody().drafts, true);
+
+  // A search read carries its own source, view "search", and the phrase.
+  calls.length = 0;
+  await ctx.postRows("a@x", rows(1), { source: "slack", view: "search", searchQuery: "phrase" });
+  b = lastBody();
+  assert.equal(b.source, "slack");
+  assert.equal(b.view, "search");
+  assert.equal(b.search_query, "phrase");
+
+  // More rows than INGEST_CHUNK (200) split into several posts, each a slice of the read.
+  calls.length = 0;
+  await ctx.postRows("a@x", rows(450), {});
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((c) => c.body.messages.length), [200, 200, 50]);
+  assert.equal(calls[0].body.messages[0].source_message_id, "m0");
+  assert.equal(calls[2].body.messages[49].source_message_id, "m449");
+});

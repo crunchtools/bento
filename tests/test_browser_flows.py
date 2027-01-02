@@ -138,31 +138,32 @@ def _failed_flows(stdout: str) -> list[tuple[str, str]]:
     short summary alone, without digging the runner-only playwright log out of CI."""
     header_re = re.compile(r"\s*\d+\)\s+(.+\.spec\.cjs:.+\S)\s*$")
     lines = stdout.splitlines()
-    headers = [i for i, ln in enumerate(lines) if header_re.match(ln)]
+    headers = [(i, m) for i, ln in enumerate(lines) if (m := header_re.match(ln))]
     out: list[tuple[str, str]] = []
-    for idx, i in enumerate(headers):
-        match = header_re.match(lines[i])
-        if match is None:  # headers were filtered by this very pattern, so this never fires (narrows for mypy)
-            continue
+    for idx, (i, match) in enumerate(headers):
         entry = match.group(1).strip()
         title = entry.split(_REPORTER_SEP)[-1].strip() or entry
         spec_file = entry.split(_REPORTER_SEP)[0].strip().split(":")[0]  # e.g. "flows.spec.cjs"
-        end = headers[idx + 1] if idx + 1 < len(headers) else len(lines)
+        end = headers[idx + 1][0] if idx + 1 < len(headers) else len(lines)
         window = [ln.strip() for ln in lines[i + 1 : end]]
         # The first of each labelled line, in a stable order, so a repeated call-log entry can't duplicate them.
         seen: dict[str, str] = {}
         for s in window:
             if s.startswith(("Error:", "Locator:", "Expected:", "Received:")):
                 seen.setdefault(s.split(":", 1)[0], s)
-        ordered = [seen[k] for k in ("Error", "Locator", "Expected", "Received") if k in seen]
         spec_line = ""
         for ln in window:
             loc = re.match(r">\s*(\d+)\s*\|", ln)
             if loc is not None:
                 spec_line = loc.group(1)
                 break
+        # Short, useful parts FIRST -- CI truncates the one-line summary to ~240 chars, which otherwise drops the
+        # received value and spec line. Lead with the spec line and the counts, then the error, then the (often
+        # long) locator.
+        ordered: list[str] = []
         if spec_line:
             ordered.append(f"at {spec_file}:{spec_line}")
+        ordered += [seen[k] for k in ("Received", "Expected", "Error", "Locator") if k in seen]
         detail = " | ".join(ordered) or next((s for s in window[:5] if s and not s.startswith(("at ", "─"))), "")
         out.append((title, detail))
     return out
@@ -255,6 +256,10 @@ def test_failed_flows_names_the_assertion() -> None:
     assert "Searching Slack" in detail  # the locator
     assert "Expected: 1" in detail and "Received: 0" in detail
     assert "at flows.spec.cjs:1912" in detail  # the failing assertion's line, not the test's declaration line
+    # Short, useful parts first, so CI's ~240-char truncation keeps the spec line and the counts: spec line,
+    # then Received, then Expected, then Error, then the (long) locator.
+    assert detail.startswith("at flows.spec.cjs:1912")
+    assert detail.index("Received: 0") < detail.index("Expected: 1") < detail.index("Error:") < detail.index("Locator:")
 
 
 def test_failed_flows_reads_two_failures_independently() -> None:
