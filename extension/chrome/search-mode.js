@@ -41,6 +41,9 @@
     unobserve(el) {
       super.unobserve(el);
       if (watchers.has(el)) watchers.get(el).delete(this);
+      // Drop el's weak ref (and any whose element is already gone), so ``on`` can't grow without bound as a
+      // virtualized list observes and unobserves the same rows over a long-lived tab's life.
+      callbacks.get(this).on.forEach((ref) => { const r = ref.deref(); if (!r || r === el) callbacks.get(this).on.delete(ref); });
     }
     disconnect() {
       super.disconnect();
