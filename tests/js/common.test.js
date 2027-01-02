@@ -439,3 +439,30 @@ test("workerFetch: a thrown sendMessage (extension gone) rejects rather than han
     await assert.rejects(workerFetch(WAIT_URL), /context invalidated/i);
   } finally { restoreChrome(); }
 });
+
+// --- keepsLines: the a2933 guard that a drawn box keeps every line break Scott typed ------------------
+test("keepsLines: true when every break is drawn, false when a newline is only held in text (a2933)", () => {
+  // keepsLines lives on window.Bento (the in-page surface), so load common.js's IIFE in a vm to reach it.
+  const noop = () => undefined;
+  const context = vm.createContext({
+    console, URL, location: { hostname: "example.com" }, document: { documentElement: {} },
+    chrome: { runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: noop }, sendMessage: noop } },
+    setTimeout: noop, clearTimeout: noop, fetch: () => new Promise(noop),
+    MutationObserver: function () { this.observe = noop; this.disconnect = noop; },
+  });
+  context.window = context;
+  vm.runInContext(fs.readFileSync(COMMON, "utf8"), context);
+  const { keepsLines } = context.Bento;
+  const txt = (s) => ({ textContent: s, childNodes: [] });
+  const br = { tagName: "BR", childNodes: [] };
+  const div = (...kids) => ({ tagName: "DIV", childNodes: kids });
+  const img = (alt) => ({ tagName: "IMG", childNodes: [], getAttribute: (n) => (n === "alt" ? alt : null) });
+  const plain = (s) => s.replace(/\s+/g, " ").trim(); // a single drawn line carries no break of its own
+
+  assert.equal(keepsLines(div(txt("just one")), ["just one"], plain), true); // one line: no break to lose
+  assert.equal(keepsLines(div(txt("line1"), br, txt("line2")), ["line1", "line2"], plain), true); // a real <br>
+  // The bug a2933 catches: the editor holds the newline inside the text but draws no break, so the message drops it.
+  assert.equal(keepsLines(div(txt("line1\nline2")), ["line1", "line2"], plain), false);
+  // An emoji drawn as an IMG contributes its alt text to the line it sits on.
+  assert.equal(keepsLines(div(txt("hi "), img("🙂"), br, txt("bye")), ["hi 🙂", "bye"], plain), true);
+});
