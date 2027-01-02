@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -123,6 +124,29 @@ def _run(cmd: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Completed
     return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False)
 
 
+def _failed_flows(stdout: str) -> str:
+    """Name the failed flow(s) and their first error line, for the TOP of the failure message. CI's log
+    pipeline truncates the long reporter body, so a bare failure there can't say which flow broke; putting
+    the parsed names first means the next CI failure names itself. Parses Playwright's list reporter:
+    each failure is an ``N) <file>.spec.cjs:<line>:<col> ...`` entry naming the test, usually with an error
+    line below it, and the tail carries the ``X failed / Y passed`` counts."""
+    lines = stdout.splitlines()
+    named: list[str] = []
+    for i, line in enumerate(lines):
+        match = re.match(r"\s*\d+\)\s+(.+\.spec\.cjs:.+\S)\s*$", line)
+        if match is None:
+            continue
+        detail = next(
+            (s for nxt in lines[i + 1 : i + 6] if (s := nxt.strip()) and not s.startswith(("at ", "─"))),
+            "",
+        )
+        named.append(f"  FAILED FLOW: {match.group(1).strip()}" + (f"\n    {detail}" if detail else ""))
+    counts = [s for line in lines if (s := line.strip()) and re.search(r"\b\d+\s+(failed|passed|flaky|timed out)\b", s)]
+    head = "\n".join(named) if named else "  (could not parse a failed-flow line from the reporter output below)"
+    tail = "\n  " + " | ".join(counts[-3:]) if counts else ""
+    return head + tail
+
+
 def test_everyday_flows(bento_server: tuple[str, Path, Path], tmp_path: Path) -> None:
     base_url, log_path, web_copy = bento_server
     # The repo is mounted read-only under `sdlc test`, so install Node deps and extract
@@ -160,6 +184,8 @@ def test_everyday_flows(bento_server: tuple[str, Path, Path], tmp_path: Path) ->
     result = _run(["npx", "playwright", "test", "--config=playwright.config.cjs"], work, env)
     if result.returncode != 0:
         pytest.fail(
-            f"Playwright flow suite failed:\n{result.stdout}\n{result.stderr}\n"
+            "Playwright flow suite failed. Failed flow(s) first, so a truncated CI log still names them:\n"
+            f"{_failed_flows(result.stdout)}\n"
+            f"---- full reporter output ----\n{result.stdout}\n{result.stderr}\n"
             f"---- bento server log (tail) ----\n{_tail(log_path)}"
         )

@@ -928,7 +928,7 @@ class ThreadsMixin(_Base):
             return parsed
         raw_token = parsed.get("token")
         token = raw_token if isinstance(raw_token, str) else ""
-        result = self._store.send_draft(draft_id, token)
+        result = self._store.send_draft(draft_id, token, verify_new_people=self.new_people_verified)
         if result is None:
             return _json(404, {"error": "no such draft"}, origin)
         if "refused" in result:

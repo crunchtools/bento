@@ -115,9 +115,11 @@ class MediaMixin(_Base):
             },
         )
 
-    def _slack_file(self, origin: str | None, body: bytes) -> Response:
-        """The extension posts the contents of one file an ingest answer asked for: ``{source, message, id, data}``,
-        the message's id at its source ("slack" when not said), the file's id and its bytes in base64."""
+    def _store_file(self, origin: str | None, body: bytes) -> Response:
+        """The extension posts the contents of one file an ingest answer asked for, from any source in
+        FILE_SOURCES (Slack, LinkedIn, Messenger, Google Messages): ``{source, message, id, data}`` -- the
+        message's id at its source ("slack" when not said, for the original /api/slack-files callers), the
+        file's id and its bytes in base64."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed

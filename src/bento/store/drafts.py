@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -236,15 +237,27 @@ class DraftsMixin(_Base):
             )
         return token if cur.rowcount > 0 else None
 
-    def send_draft(self, draft_id: int, token: str) -> dict[str, Any] | None:
+    def send_draft(
+        self,
+        draft_id: int,
+        token: str,
+        *,
+        verify_new_people: Callable[[str, str, list[str]], bool] | None = None,
+    ) -> dict[str, Any] | None:
         """THE SINGLE SEND PATH. Queue a draft for the extension to send, but ONLY when ``token``
         matches the one armed by the user's Send click (and is non-empty, and the draft is still a
         draft). Consumes the token so it can't be replayed. Returns the queued draft, None if the
         draft doesn't exist, or {"refused": ...} when the token is missing/wrong. No other method
-        sets state to 'queued'."""
+        sets state to 'queued'.
+
+        ``verify_new_people(account, source_id, ids)`` -> True only when every picked new-person id was
+        returned by that account's own people search for the source; the webserver passes it so a send
+        to a people-search pick is authorised against the server-side results, not the id's syntax alone
+        (gatehouse). Without it, an unverified new-person pick falls through to the requires_picker guard
+        and is refused."""
         with self._tx() as now:
             row = self._conn.execute(
-                "SELECT state, send_token, source, thread_id, slack_channel, kind FROM drafts WHERE id = ?",
+                "SELECT state, send_token, source, thread_id, slack_channel, kind, account FROM drafts WHERE id = ?",
                 (draft_id,),
             ).fetchone()
             if row is None:
@@ -275,6 +288,10 @@ class DraftsMixin(_Base):
             # writes only to the people with those ids, shown under the names Scott picked (a2869, a2937). Nor has
             # a phone number he typed: the extension sends only once the service shows that number back (a2911).
             people = new_people_ids(tid, descriptor.id) if descriptor is not None else None
+            # A people-search pick is authorised only when the service's own search for this account and
+            # source actually returned those ids: a well-formed <source>:new:<id> that the id's syntax alone
+            # would pass is refused unless ``verify_new_people`` confirms it, so a forged or guessed profile
+            # id can't send (gatehouse).
             picked = (
                 descriptor is not None
                 and row["kind"] == "compose"
@@ -283,6 +300,8 @@ class DraftsMixin(_Base):
                         descriptor.picker_people_search
                         and people is not None
                         and (descriptor.picker_people_group or len(people) == 1)
+                        and verify_new_people is not None
+                        and verify_new_people(str(row["account"]), descriptor.id, people)
                     )
                     or (descriptor.picker_new_from_number and new_phone_number(tid, descriptor.id) is not None)
                 )

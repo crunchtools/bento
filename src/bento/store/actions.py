@@ -886,25 +886,33 @@ class ActionsMixin(_Base):
             place = self._slack_message_place_locked(thread_id, ts) if held else None
         return (place["slack_root_ts"] or ts) if place else ""
 
-    def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> int:
-        """Queue (or merge into) a thread-level 'delabel' action that strips ``paths`` from the
-        Gmail thread -- item 6's customer-label mirror. Deduped per thread so the picker's per-message
-        loop produces ONE action; its undo records which messages lost which label so a Gmail refusal
-        rolls the Bento strip back. Internal only: 'delabel' is never accepted from the public action
-        endpoint. Returns the action's id. The caller holds the lock."""
+    def _queue_delabel_locked(
+        self, thread_id: str, account: str, per_message: list[tuple[str, list[str]]]
+    ) -> int | None:
+        """Queue (or merge into) a thread-level 'delabel' action that strips action labels from the
+        Gmail thread -- item 6's customer-label mirror. ``per_message`` is ``(message_id, paths)`` for
+        each message that lost labels, applied in order, so a whole thread folds into ONE action in a
+        single pass. Deduped per thread; its undo records which messages lost which label so a Gmail
+        refusal rolls the Bento strip back. Internal only: 'delabel' is never accepted from the public
+        action endpoint. Returns the action's id, or None when no message lost a label. The caller holds
+        the lock."""
+        per_message = [(message_id, paths) for message_id, paths in per_message if paths]
+        if not per_message:
+            return None
         now = datetime.now(UTC).isoformat()
         existing = self._conn.execute(
             "SELECT id, undo, turn FROM actions WHERE thread_id = ? AND action = 'delabel'"
             " AND state IN ('queued', 'sent') ORDER BY id DESC LIMIT 1",
             (thread_id,),
         ).fetchone()
-        if existing is not None:
-            undo = json.loads(existing["undo"] or "{}")
-            removed = undo.setdefault("removed_action_labels", {})
+        undo = json.loads(existing["undo"] or "{}") if existing is not None else {}
+        removed = undo.setdefault("removed_action_labels", {})
+        for message_id, paths in per_message:
             for path in paths:
                 mids = removed.setdefault(path, [])
                 if message_id not in mids:
                     mids.append(message_id)
+        if existing is not None:
             # Re-queue so a merge after it was handed out is re-sent with the fuller label set.
             if int(existing["turn"]):
                 undo["merged_at_turn"] = int(existing["turn"])  # a report up to that one is not about these
@@ -913,7 +921,6 @@ class ActionsMixin(_Base):
                 (json.dumps(undo), now, int(existing["id"])),
             )
             return int(existing["id"])
-        undo = {"removed_action_labels": {path: [message_id] for path in paths}}
         return self._insert_label_action_locked("delabel", thread_id, account, undo)
 
     def _insert_label_action_locked(self, action: str, thread_id: str, account: str, undo: dict[str, Any]) -> int:
@@ -937,12 +944,12 @@ class ActionsMixin(_Base):
         )
         return int(cur.lastrowid or 0)
 
-    def _queue_relabel_locked(
-        self, msg: sqlite3.Row, message_id: str, added_ids: list[int], removed_ids: list[int]
-    ) -> int | None:
-        """Queue (or merge into) a thread-level 'relabel' action that mirrors a manual label change
-        on a Gmail message (``msg``: its thread_id, account, source) to Gmail. Only labels that exist
-        in Gmail for this account (a gmail ``label_sources`` row) are mirrored; Bento-only labels,
+    def _queue_relabel_locked(self, msg: sqlite3.Row, changes: list[tuple[str, list[int], list[int]]]) -> int | None:
+        """Queue (or merge into) a thread-level 'relabel' action that mirrors a manual label change on
+        one or more Gmail messages of a thread (``msg``: any of its messages, for thread_id/account/
+        source) to Gmail. ``changes`` is ``(message_id, added_ids, removed_ids)`` for each message,
+        applied in order, so a whole thread folds into ONE action in a single pass. Only labels that
+        exist in Gmail for this account (a gmail ``label_sources`` row) are mirrored; Bento-only labels,
         system folders and categories are not, and nothing is queued for a non-Gmail message. The undo records
         which messages gained/lost which label path, so a Gmail refusal rolls both directions back.
         Merged per thread while still queued (the picker applies a label one message at a time):
@@ -967,11 +974,15 @@ class ActionsMixin(_Base):
                 (account,),
             )
         }
-        add_paths = [gmail_paths[i] for i in added_ids if gmail_paths.get(i, "") not in ("", *RESERVED_LABEL_PATHS)]
-        remove_paths = [
-            gmail_paths[i] for i in removed_ids if gmail_paths.get(i, "") not in ("", *RESERVED_LABEL_PATHS)
+        mirrored = [
+            (
+                message_id,
+                [gmail_paths[i] for i in added_ids if gmail_paths.get(i, "") not in ("", *RESERVED_LABEL_PATHS)],
+                [gmail_paths[i] for i in removed_ids if gmail_paths.get(i, "") not in ("", *RESERVED_LABEL_PATHS)],
+            )
+            for message_id, added_ids, removed_ids in changes
         ]
-        if not add_paths and not remove_paths:
+        if not any(add_paths or remove_paths for _, add_paths, remove_paths in mirrored):
             return None
         now = datetime.now(UTC).isoformat()
         existing = self._conn.execute(
@@ -982,14 +993,15 @@ class ActionsMixin(_Base):
         undo = json.loads(existing["undo"] or "{}") if existing is not None else {}
         added = undo.setdefault("added_labels", {})
         removed = undo.setdefault("removed_labels", {})
-        for key, opposite, paths in ((added, removed, add_paths), (removed, added, remove_paths)):
-            for path in paths:
-                pending = opposite.get(path, [])
-                if message_id in pending:
-                    # The reverse change is still queued for this message: the two cancel out.
-                    pending.remove(message_id)
-                elif message_id not in key.setdefault(path, []):
-                    key[path].append(message_id)
+        for message_id, add_paths, remove_paths in mirrored:
+            for key, opposite, paths in ((added, removed, add_paths), (removed, added, remove_paths)):
+                for path in paths:
+                    pending = opposite.get(path, [])
+                    if message_id in pending:
+                        # The reverse change is still queued for this message: the two cancel out.
+                        pending.remove(message_id)
+                    elif message_id not in key.setdefault(path, []):
+                        key[path].append(message_id)
         # Drop the paths a cancellation emptied, so the payload names only real changes.
         undo["added_labels"] = added = {path: mids for path, mids in added.items() if mids}
         undo["removed_labels"] = removed = {path: mids for path, mids in removed.items() if mids}

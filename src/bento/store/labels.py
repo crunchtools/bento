@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import TYPE_CHECKING
 
@@ -339,9 +340,9 @@ class LabelsMixin(_Base):
             # the per-message loop). Gmail only; Slack has no Gmail labels to strip.
             if removed_here and str(msg["source"]) == "gmail":
                 delabel = self._queue_delabel_locked(
-                    str(msg["thread_id"]), str(msg["account"]), message_id, removed_here
+                    str(msg["thread_id"]), str(msg["account"]), [(message_id, removed_here)]
                 )
-        relabel = self._queue_relabel_locked(msg, message_id, added_ids, removed_ids)
+        relabel = self._queue_relabel_locked(msg, [(message_id, added_ids, removed_ids)])
         return relabel, delabel
 
     def set_message_labels(self, message_id: str, add_ids: list[int], remove_ids: list[int]) -> list[int] | None:
@@ -380,11 +381,14 @@ class LabelsMixin(_Base):
         a thousand. Returns ``{message_id: [label_ids]}`` for every message in the thread afterwards,
         or None if the thread has no messages (an unknown thread).
 
-        The per-message rules are unchanged (they ride ``_apply_message_labels_locked``): filing under
-        a customer label clears each message's four @-triage labels, and a Gmail message's net change
-        mirrors to Gmail. The relabel/delabel actions merge per thread, so the whole thread folds into
-        one of each -- the same single action the old per-message loop produced, now in one pass. ``restore``
-        (Undo) skips the clearing: the thread gets back exactly the labels it had."""
+        The per-message rules are unchanged, now applied with SET-BASED SQL instead of a per-message
+        loop: each add/remove is one statement over EVERY message id at once (a long conversation was
+        thousands of queries under the transaction + write lock), the label paths and triage-label ids
+        are resolved once for the thread, and the merged relabel/delabel mirrors are queued once from
+        the collected per-message changes -- the same single action of each the old loop produced.
+        Filing under a customer label still clears each message's four @-triage labels, and a Gmail
+        message's net change still mirrors to Gmail. ``restore`` (Undo) skips the clearing: the thread
+        gets back exactly the labels it had."""
         with self._tx():
             rows = self._conn.execute(
                 "SELECT message_id, thread_id, account, source FROM messages WHERE thread_id = ? ORDER BY message_id",
@@ -393,18 +397,38 @@ class LabelsMixin(_Base):
             if not rows:
                 return None
             mark = self._history_mark_locked()
+            message_ids = [str(msg["message_id"]) for msg in rows]
+            ids_json = json.dumps(message_ids)
+            # Apply the thread's removes, adds and (when a customer label lands) the triage strip with one
+            # set-based statement per label, each collecting which messages it actually changed so the Gmail
+            # mirror carries the same per-message attribution the old per-message loop recorded.
+            self._conn.because("label edit")
+            removed_by_message = self._apply_removes_locked(ids_json, remove_ids)
+            added_by_message, customer_applied = self._apply_adds_locked(ids_json, add_ids)
+            stripped_by_message = self._strip_triage_labels_locked(ids_json) if customer_applied and not restore else {}
+            # Queue ONE relabel and ONE delabel for the thread from the collected changes. Only Gmail
+            # messages mirror (Slack has no Gmail labels); the delabel strip mirror is Gmail-only too.
             relabel: int | None = None
             delabel: int | None = None
-            for msg in rows:
-                rl, dl = self._apply_message_labels_locked(
-                    msg, str(msg["message_id"]), add_ids, remove_ids, restore=restore
+            gmail_rows = [msg for msg in rows if str(msg["source"]) == "gmail"]
+            if gmail_rows:
+                gmail_ids = {str(msg["message_id"]) for msg in gmail_rows}
+                account = str(gmail_rows[0]["account"])
+                delabel = self._queue_delabel_locked(
+                    thread_id,
+                    account,
+                    [(mid, stripped_by_message.get(mid, [])) for mid in message_ids if mid in gmail_ids],
                 )
-                # Each returns the thread's one merged action id (or None); keep the last non-None.
-                relabel = rl if rl is not None else relabel
-                delabel = dl if dl is not None else delabel
+                relabel = self._queue_relabel_locked(
+                    gmail_rows[0],
+                    [
+                        (mid, added_by_message.get(mid, []), removed_by_message.get(mid, []))
+                        for mid in message_ids
+                        if mid in gmail_ids
+                    ],
+                )
             self._settle_cause_locked(mark, "label strip", delabel)
             self._settle_cause_locked(mark, "label edit", relabel)
-            message_ids = [str(msg["message_id"]) for msg in rows]
             # Read every message's labels in one batch (the shared placeholder-list helper binds each
             # id as a parameter, so nothing is interpolated into the SQL).
             label_rows = self._rows_by_thread_ids(
@@ -416,6 +440,89 @@ class LabelsMixin(_Base):
         for row in label_rows:
             out[str(row["message_id"])].append(int(row["label_id"]))
         return out
+
+    def _apply_removes_locked(self, ids_json: str, remove_ids: list[int]) -> dict[str, list[int]]:
+        """Remove each label in ``remove_ids`` from every message id in the ``ids_json`` JSON array with one
+        set-based DELETE per label. Returns ``{message_id: [label_ids removed]}`` for the messages that had
+        them, for the Gmail mirror's per-message attribution. Caller holds the lock and has set the cause."""
+        removed: dict[str, list[int]] = {}
+        for label_id in remove_ids:
+            present = [
+                str(row["message_id"])
+                for row in self._conn.execute(
+                    "SELECT message_id FROM message_labels WHERE label_id = ?"
+                    " AND message_id IN (SELECT value FROM json_each(?))",
+                    (label_id, ids_json),
+                )
+            ]
+            if not present:
+                continue
+            self._conn.execute(
+                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN (SELECT value FROM json_each(?))",
+                (label_id, ids_json),
+            )
+            for mid in present:
+                removed.setdefault(mid, []).append(label_id)
+        return removed
+
+    def _apply_adds_locked(self, ids_json: str, add_ids: list[int]) -> tuple[dict[str, list[int]], bool]:
+        """Add each existing label in ``add_ids`` to every message id in the ``ids_json`` JSON array that lacks
+        it, with one set-based INSERT per label. Returns ``({message_id: [label_ids added]}, customer_applied)``
+        -- ``customer_applied`` is True when any added label is a customer label. Caller holds the lock."""
+        added: dict[str, list[int]] = {}
+        customer_applied = False
+        for label_id in add_ids:
+            # Only add a label that actually exists, so a bad id never orphans a row.
+            label = self._conn.execute("SELECT path FROM labels WHERE id = ?", (label_id,)).fetchone()
+            if label is None:
+                continue
+            if str(label["path"]).startswith(CUSTOMER_LABEL_PREFIX):
+                customer_applied = True
+            absent = [
+                str(row["message_id"])
+                for row in self._conn.execute(
+                    "SELECT value AS message_id FROM json_each(?)"
+                    " WHERE value NOT IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
+                    (ids_json, label_id),
+                )
+            ]
+            if not absent:
+                continue
+            self._conn.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id) SELECT value, ? FROM json_each(?)",
+                (label_id, ids_json),
+            )
+            for mid in absent:
+                added.setdefault(mid, []).append(label_id)
+        return added, customer_applied
+
+    def _strip_triage_labels_locked(self, ids_json: str) -> dict[str, list[str]]:
+        """Clear the four @-triage action labels from every message id in the ``ids_json`` JSON array that
+        carries them -- Scott's rule that a customer label files the thread out of the triage flow. Returns
+        ``{message_id: [paths stripped]}`` for the Gmail delabel mirror. Caller holds the lock."""
+        self._conn.because("label strip")
+        stripped: dict[str, list[str]] = {}
+        for path in ACTION_LABEL_PATHS:
+            lid = self._label_id_locked(path)
+            if lid is None:
+                continue
+            present = [
+                str(row["message_id"])
+                for row in self._conn.execute(
+                    "SELECT message_id FROM message_labels WHERE label_id = ?"
+                    " AND message_id IN (SELECT value FROM json_each(?))",
+                    (lid, ids_json),
+                )
+            ]
+            if not present:
+                continue
+            self._conn.execute(
+                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN (SELECT value FROM json_each(?))",
+                (lid, ids_json),
+            )
+            for mid in present:
+                stripped.setdefault(mid, []).append(path)
+        return stripped
 
     def labels_for_message(self, message_id: str) -> list[LabelRow]:
         """The labels carried by one message, path-ordered (for the detail chips)."""

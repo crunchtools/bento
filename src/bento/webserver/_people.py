@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING, cast
 
 from bento.sources import SOURCES
+from bento.sources._contract import new_person_id
 
 from ._helpers import (
     Response,
@@ -114,3 +115,16 @@ class PeopleMixin(_Base):
         if search is None:
             return _json(404, {"error": "no such search"})
         return _json(200, {"done": search["state"] == "done", "people": search["people"], "error": search["error"]})
+
+    def new_people_verified(self, account: str, source_id: str, ids: list[str]) -> bool:
+        """True when every id in ``ids`` was returned by one of ``account``'s own people searches for
+        ``source_id``. The single send path calls this so a new-person send goes only to someone the
+        service's search actually showed, never to a forged or guessed profile id (gatehouse)."""
+        found: set[str] = set()
+        for (acct, _name), search in self._people_searches.items():
+            if acct == account and str(search["source"]) == source_id:
+                for person in cast("list[dict[str, object]]", search["people"]):
+                    pid = new_person_id(str(person.get("thread_id", "")), source_id)
+                    if pid is not None:
+                        found.add(pid)
+        return bool(ids) and all(pid in found for pid in ids)

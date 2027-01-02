@@ -5019,6 +5019,32 @@ def test_linkedin_send_must_name_an_existing_conversation(store: Store) -> None:
     assert ok is not None and "refused" not in ok and ok["state"] == "queued"
 
 
+def test_people_pick_send_must_be_server_verified(store: Store) -> None:
+    # A new-person send may go only to an id the service's own people search returned. A well-formed
+    # linkedin:new:<id> that no search produced is refused even though its syntax is valid, so a forged or
+    # guessed profile id can't send (gatehouse). The webserver passes the check; the store fails closed without it.
+    tid = "linkedin:new:ABC123"
+    # No verifier: the single send path can't confirm the pick against the search results, so it refuses.
+    bare = store.create_draft(account="linkedin", source="linkedin", kind="compose", thread_id=tid, body="hi")
+    refused = store.send_draft(bare["id"], store.arm_draft(bare["id"]) or "")
+    assert refused is not None and "refused" in refused
+    # A verifier that doesn't recognise the id (forged/guessed) is refused too.
+    forged = store.create_draft(account="linkedin", source="linkedin", kind="compose", thread_id=tid, body="hi")
+    refused = store.send_draft(forged["id"], store.arm_draft(forged["id"]) or "", verify_new_people=lambda *_: False)
+    assert refused is not None and "refused" in refused
+    # Verified against the service's results for this account and source, the same pick sends.
+    seen: list[tuple[str, str, list[str]]] = []
+    picked = store.create_draft(account="linkedin", source="linkedin", kind="compose", thread_id=tid, body="hi")
+
+    def verify(account: str, source_id: str, ids: list[str]) -> bool:
+        seen.append((account, source_id, ids))
+        return True
+
+    ok = store.send_draft(picked["id"], store.arm_draft(picked["id"]) or "", verify_new_people=verify)
+    assert ok is not None and "refused" not in ok and ok["state"] == "queued"
+    assert seen == [("linkedin", "linkedin", ["ABC123"])]
+
+
 def test_slack_send_must_name_its_conversation(store: Store) -> None:
     # With no conversation or thread on the draft, the extension has nothing to check the open Slack page
     # against and would post wherever Slack is open, so the single send path refuses it (Dec 31 live QE).
