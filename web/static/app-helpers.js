@@ -18,12 +18,13 @@
   function themeChoice() {
     try { return localStorage.getItem(THEME_KEY) || "system"; } catch (e) { return "system"; }
   }
-  function prefersDark() {
-    try { return window.matchMedia("(prefers-color-scheme: dark)").matches; } catch (e) { console.warn("Bento: matchMedia unavailable", e); return false; }
-  }
   function applyTheme() {
     const choice = themeChoice();
-    const dark = choice === "dark" || (choice === "system" && prefersDark());
+    // On "system", follow the OS preference via matchMedia (guarded: unavailable -> light).
+    let dark = choice === "dark";
+    if (!dark && choice === "system") {
+      try { dark = window.matchMedia("(prefers-color-scheme: dark)").matches; } catch (e) { console.warn("Bento: matchMedia unavailable", e); dark = false; }
+    }
     document.documentElement.classList.toggle(PF_DARK_CLASS, dark);
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute("content", dark ? THEME_COLOR_DARK : THEME_COLOR_LIGHT);
@@ -47,15 +48,13 @@
   // Expanded accounts / label groups and the brief's collapsed state live in localStorage so they
   // survive reloads and are readable before first render (no flicker). Guarded against private mode.
   const UI_STATE_KEY = "bento-ui-state";
-  function loadUiState() {
-    try { return JSON.parse(localStorage.getItem(UI_STATE_KEY) || "{}") || {}; }
-    catch (e) { console.warn("Bento: loading UI state failed", e); return {}; }
+  // Read the persisted UI state (guarded against private mode / bad JSON -> empty object).
+  let uiState;
+  try { uiState = JSON.parse(localStorage.getItem(UI_STATE_KEY) || "{}") || {}; }
+  catch (e) { console.warn("Bento: loading UI state failed", e); uiState = {}; }
+  function persistUiState() {
+    try { localStorage.setItem(UI_STATE_KEY, JSON.stringify(uiState)); } catch (e) { console.warn("Bento: UI state not persisted", e); }
   }
-  function saveUiState(state) {
-    try { localStorage.setItem(UI_STATE_KEY, JSON.stringify(state)); } catch (e) { console.warn("Bento: UI state not persisted", e); }
-  }
-  const uiState = loadUiState();
-  function persistUiState() { saveUiState(uiState); }
 
   // Snapshot the current sidebar expand state to localStorage: accounts by address, label groups by
   // PATH (stable across reloads/rebuilds, unlike row ids). Called after every expand/collapse toggle.
@@ -260,10 +259,10 @@
   let pageThreads = []; // the slice shown on the current page
   const selectedIds = new Set(); // thread_ids ticked in the list (survives paging)
 
-  // Label picker target + callback. The picker edits a set of messages (one for
-  // the thread detail; the whole thread's messages for a list row).
-  let pickerMessages = [];
-  let pickerOnApplied = null;
+  // Label picker targets. The picker edits a set of TARGET THREADS, each
+  // { thread_id, account, labels: [labelObj] } -- the labels the caller already holds, so opening
+  // never fetches message bodies and applying is one request per thread (a2887).
+  let pickerTargets = [];
   let pickerDirty = false; // whether anything was WRITTEN while the picker was open (drives undo/reload)
   let pickerMoveHandler = null; // set in "Move to" mode: picking ONE label applies it then archives
   let pickerAnchor = null; // the trigger element to anchor the dropdown under (null -> centred)
@@ -304,6 +303,7 @@
   const ICON_PATHS = {
     call: "M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z",
     video: "M8 5v14l11-7z",
+    photo: "M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z",
     audio: "M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5-3c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z",
     file: "M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm-1 7V3.5L18.5 9H13z",
     link: "M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z",
@@ -344,6 +344,26 @@
     svg.appendChild(path);
     return svg;
   }
+
+  // --- Shared email-action set --------------------------------------------
+  // ONE source of truth for the email action buttons' icon + tooltip wording, so the open-conversation
+  // (reader) toolbar in app-thread.js and the list bulk toolbar in app-inbox.js can't drift in icon,
+  // order or wording (a2885). Both import these: the reader reads BENTO_ACTIONS[key] for each button it
+  // shows, the bulk toolbar renders BENTO_BULK_ORDER in order. Icons are named svgIcon() icons, never emoji.
+  const BENTO_ACTIONS = {
+    archive: { icon: "archive", label: "Archive" },
+    delete:  { icon: "delete",  label: "Delete" },
+    read:    { icon: "read",    label: "Mark read" },
+    unread:  { icon: "unread",  label: "Mark unread" },
+    snooze:  { icon: "snooze",  label: "Snooze" },
+    move:    { icon: "move",    label: "Move to" },
+    label:   { icon: "label",   label: "Labels" },
+    spam:    { icon: "spam",    label: "Report spam" },
+  };
+  // The list bulk toolbar's actions, in the reader toolbar's left-to-right order. Mark read and mark
+  // unread are both shown (a selection can mix states); the reader shows one toggling button instead.
+  // Both toolbars build their buttons with cardIcon(svgIcon(icon), label, fn) off these descriptors.
+  const BENTO_BULK_ORDER = ["archive", "delete", "read", "unread", "snooze", "move", "label"];
 
   // Parse an ISO-8601/RFC date string into a valid Date, or null if it can't be
   // parsed. Never throws.
@@ -411,15 +431,20 @@
     return postJSON2("POST", url, body);
   }
 
-  // POST/PATCH JSON and parse the JSON reply; throws on a non-2xx so callers can toast.
+  // POST/PATCH JSON and parse the JSON reply; throws on a non-2xx so callers can toast, with the server's own
+  // ``reason`` when it gave one.
   function postJSON2(method, url, body) {
     return fetch(url, {
       method: method,
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(body),
-    }).then(function (resp) {
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      return resp.json();
+    }).then(async function (resp) {
+      if (resp.ok) return resp.json();
+      const said = await resp.json().catch(function (err) { // not every refusal is JSON
+        console.warn("Bento: no reason came with HTTP " + resp.status, err);
+        return null;
+      });
+      throw Object.assign(new Error("HTTP " + resp.status), { reason: (said && said.error) || "" });
     });
   }
 
@@ -493,6 +518,6 @@
 
 // Node export for unit tests (the browser ignores this). Exposes the pure date helpers only.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { formatListDate, parseDate, deleteDraft };
+  module.exports = { formatListDate, parseDate, deleteDraft, BENTO_ACTIONS, BENTO_BULK_ORDER };
 }
 

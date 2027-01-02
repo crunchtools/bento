@@ -26,31 +26,6 @@
   let heldNewView = "";
   let newPillEl = null;
 
-  // selection <-> compact hash token. Colons separate fields; emails/ids/paths carry no colon.
-  function encodeView(sel) {
-    sel = sel || selection;
-    if (sel.kind === "folder") {
-      return "folder:" + encodeURIComponent(sel.account || "") + ":" + encodeURIComponent(sel.folder || "");
-    }
-    if (sel.kind === "label") {
-      return "label:" + encodeURIComponent(sel.account || "") + ":" + (sel.id == null ? "" : sel.id) +
-        ":" + encodeURIComponent(sel.path || "");
-    }
-    return "inbox";
-  }
-  function parseView(str) {
-    if (!str) return null;
-    const parts = str.split(":");
-    if (parts[0] === "inbox") return { kind: "allinboxes" };
-    if (parts[0] === "folder") {
-      return { kind: "folder", account: decodeURIComponent(parts[1] || ""), folder: decodeURIComponent(parts[2] || "") };
-    }
-    if (parts[0] === "label") {
-      const id = parts[2] === "" ? null : Number(parts[2]);
-      return { kind: "label", account: decodeURIComponent(parts[1] || ""), id: id, path: decodeURIComponent(parts[3] || "") };
-    }
-    return null;
-  }
   function sameSelection(a, b) {
     if (!a || !b || a.kind !== b.kind) return false;
     if (a.kind === "folder") return a.account === b.account && a.folder === b.folder;
@@ -69,12 +44,39 @@
       const eq = parts[i].indexOf("=");
       if (eq < 0) continue;
       const k = parts[i].slice(0, eq), val = parts[i].slice(eq + 1);
-      if (k === "v") view = parseView(val);
+      if (k === "v") {
+        // Decode the compact hash token back into a selection (string -> selection), or null.
+        if (!val) view = null;
+        else {
+          const vparts = val.split(":");
+          if (vparts[0] === "inbox") view = { kind: "allinboxes" };
+          else if (vparts[0] === "folder") {
+            view = { kind: "folder", account: decodeURIComponent(vparts[1] || ""), folder: decodeURIComponent(vparts[2] || "") };
+          } else if (vparts[0] === "label") {
+            const id = vparts[2] === "" ? null : Number(vparts[2]);
+            view = { kind: "label", account: decodeURIComponent(vparts[1] || ""), id: id, path: decodeURIComponent(vparts[3] || "") };
+          } else view = null;
+        }
+      }
       else if (k === "p") { const n = parseInt(val, 10); if (!isNaN(n)) page = n; }
     }
     return { threadId: threadId, view: view, page: page };
   }
-  function viewTail() { return "v=" + encodeView() + "&p=" + pageIndex; }
+  // Encode the current selection into the compact hash token (selection -> string). Colons separate
+  // fields; emails/ids/paths carry no colon.
+  function viewTail() {
+    const sel = selection;
+    let v;
+    if (sel.kind === "folder") {
+      v = "folder:" + encodeURIComponent(sel.account || "") + ":" + encodeURIComponent(sel.folder || "");
+    } else if (sel.kind === "label") {
+      v = "label:" + encodeURIComponent(sel.account || "") + ":" + (sel.id == null ? "" : sel.id) +
+        ":" + encodeURIComponent(sel.path || "");
+    } else {
+      v = "inbox";
+    }
+    return "v=" + v + "&p=" + pageIndex;
+  }
   function listHash() { return "#" + viewTail(); }
   function threadHash(id) { return "#thread/" + encodeURIComponent(id) + "&" + viewTail(); }
 
@@ -154,6 +156,44 @@
     return Promise.resolve();
   }
 
+  // Mail Bento holds only a preview of: its text is fetched as the conversation is opened, and drawn when it lands
+  // (a2978). By thread id, the fetches under way.
+  const BODY_POLL_MS = 500;
+  const BODY_WAIT_MS = 20000;
+  const BODY_REPLY_WAIT_MS = 8000;
+  const bodyFetches = {};
+  let openPaint = null; // {threadId, show}: draws a fresh copy of the conversation on screen
+
+  function pause(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+
+  function fetchMissingBodies(threadDetail) {
+    const threadId = threadDetail.thread_id;
+    if (!threadDetail.preview_only || bodyFetches[threadId]) return;
+    const until = Date.now() + BODY_WAIT_MS;
+    async function follow() {
+      let waiting = (await postJSON("/api/bodies/want", { thread_id: threadId })).waiting;
+      while (waiting && renderedThreadId === threadId && Date.now() < until) {
+        await pause(BODY_POLL_MS);
+        const left = (await getJSON("/api/bodies/want?thread_id=" + encodeURIComponent(threadId))).waiting;
+        if (left === waiting) continue;
+        waiting = left;
+        const fresh = await getJSON("/api/threads/" + encodeURIComponent(threadId));
+        if (bentoCache) bentoCache.putDetail(threadId, fresh);
+        if (openPaint && openPaint.threadId === threadId) openPaint.show(fresh);
+      }
+    }
+    bodyFetches[threadId] = follow()
+      .catch(function (err) { console.warn("Bento: fetching the rest of a message failed", err); })
+      .then(function () { delete bodyFetches[threadId]; });
+  }
+
+  // Before a reply or forward is made: who a message went to comes with its text, so wait for one on its way.
+  function bodiesHere(threadId) {
+    if (!bodyFetches[threadId]) return Promise.resolve();
+    showToast("Getting the rest of this message first.");
+    return Promise.race([bodyFetches[threadId], pause(BODY_REPLY_WAIT_MS)]);
+  }
+
   async function renderThread(threadId) {
     if (!threadId) return;
     const seq = ++threadLoadSeq;
@@ -209,7 +249,12 @@
         openOverlay(detailView, detailPanel);
         if (pageEl) pageEl.classList.add("is-detail-open");
       }
+      // A fresh copy of the open conversation just painted; re-sync an open label picker's ticks to its
+      // labels (a2923). A no-op when the picker is hidden, which it is on a normal open.
+      refreshPickerTicks();
     }
+
+    openPaint = { threadId: threadId, show: show };
 
     // The action toolbar (back + actions + N of M) is the top row, above the subject.
     function paintToolbar() {
@@ -241,6 +286,7 @@
       // differs — avoids a redundant re-render and a second summary request.
       if (paintedSig === null || paintSignature(threadDetail) !== paintedSig) show(threadDetail);
       else if (currentThread) { currentThread.unread = threadDetail.unread; paintToolbar(); }
+      fetchMissingBodies(threadDetail);
     } catch (err) {
       // Don't show a stale error over a thread the user has since switched to.
       if (seq !== threadLoadSeq) return;
@@ -404,7 +450,8 @@
     // Re-render from whatever the sync landed, then set the honest status line.
     await loadFolders();
     await loadLabels();
-    await loadThreads();
+    if (searchMode) await refreshSearch(); // loadThreads would throw the search away
+    else await loadThreads();
     setSyncing(false);
     if (result.synced) {
       setSyncStatus("Updated just now");
@@ -541,6 +588,7 @@
   // On a NEW message, changing From re-derives the mode (Messenger compose gets a contact picker, M03);
   // onEditorFromChange schedules the save itself, so it replaces the plain save for the From control.
   editorFrom.addEventListener("change", onEditorFromChange);
+  document.getElementById("editor-people-find").addEventListener("click", findPeople);
 
   pickerCreateForm.addEventListener("submit", function (e) {
     e.preventDefault();
@@ -633,7 +681,6 @@
       if (!sec) return;
       newPillEl = el("button", "bento-new-pill");
       newPillEl.type = "button";
-      newPillEl.style.cssText = "position:sticky;top:0;z-index:5;display:block;margin:0 auto;";
       newPillEl.addEventListener("click", flushNewPill);
       sec.insertBefore(newPillEl, sec.firstChild);
     }
@@ -654,44 +701,48 @@
   }
 
   // A delta landed from GET /api/sync: patch what's on screen without a network
-  // round-trip (the cache stores were already updated by cache.js).
-  function onCacheDelta(delta) {
+  // round-trip (the cache stores were already updated by cache.js). ``requestedAt`` is when it was asked for.
+  function onCacheDelta(delta, requestedAt) {
     if (!delta || !bentoCache) return;
     delta = settleUndone(delta);
+    const viewKey = bentoCache.listKey(selection);
+    if (heldNewRows.length && viewKey !== heldNewView) { heldNewRows = []; renderNewPill(); }
+    // The rows parked behind the pill aren't in allThreads, so patchThreadList can't reach them: reconcile
+    // them against this delta directly (drop tombstoned/moved-out, swap in fresh upserts, dedupe) before
+    // patching the visible list, so a tapped pill never re-inserts a dead thread or a stale copy. During a
+    // search too: the next feed won't say again what this one did.
+    if (heldNewRows.length) {
+      heldNewRows = bentoCache.reconcileHeld(heldNewRows, delta, selection);
+      renderNewPill();
+    }
     // The list in front of the reader: drop archived/deleted rows, refresh changed ones in place, and
     // place new conversations for this view -- at the top when the reader is there, else behind the pill.
-    if (!searchMode) {
-      const viewKey = bentoCache.listKey(selection);
-      if (heldNewRows.length && viewKey !== heldNewView) { heldNewRows = []; renderNewPill(); }
-      // The rows parked behind the pill aren't in allThreads, so patchThreadList can't reach them: reconcile
-      // them against this delta directly (drop tombstoned/moved-out, swap in fresh upserts, dedupe) before
-      // patching the visible list, so a tapped pill never re-inserts a dead thread or a stale copy.
-      if (heldNewRows.length) {
-        heldNewRows = bentoCache.reconcileHeld(heldNewRows, delta, selection);
+    // A list asked for after this delta already has all of it, and laying the older rows over it would bring
+    // back a conversation that has left since (a3006).
+    const res = requestedAt < listAskedAt ? { changed: false }
+      : bentoCache.patchThreadList(allThreads, delta, selection);
+    if (res.changed && searchMode) {
+      listReloading = true; // not on screen now: clearSearch reads it again (a3031)
+    } else if (res.changed) {
+      // The delta was asked for a moment ago; an action settled since isn't in it.
+      if (!res.inserted.length || newRowsCanSlideIn()) {
+        allThreads = withUnsettledActions(res.list, Date.now() - 3000);
+        applyCurrentView();
+      } else {
+        // Hold the new rows behind the pill, but apply the delta's updates/tombstones at once so the
+        // rest of the view stays current. res.list has the new rows inserted, so take them back out.
+        const held = new Set(res.inserted.map(function (r) { return String(r.thread_id); }));
+        allThreads = withUnsettledActions(res.list.filter(function (r) {
+          return !held.has(String(r.thread_id));
+        }), Date.now() - 3000);
+        // Dedupe: a thread already parked (and just reconciled above to its fresh copy) isn't held again.
+        const alreadyHeld = new Set(heldNewRows.map(function (r) { return String(r.thread_id); }));
+        res.inserted.forEach(function (r) {
+          if (!alreadyHeld.has(String(r.thread_id))) heldNewRows.push(r);
+        });
+        heldNewView = viewKey;
         renderNewPill();
-      }
-      const res = bentoCache.patchThreadList(allThreads, delta, selection);
-      if (res.changed) {
-        // The delta was asked for a moment ago; an action settled since isn't in it.
-        if (!res.inserted.length || newRowsCanSlideIn()) {
-          allThreads = withUnsettledActions(res.list, Date.now() - 3000);
-          applyCurrentView();
-        } else {
-          // Hold the new rows behind the pill, but apply the delta's updates/tombstones at once so the
-          // rest of the view stays current. res.list has the new rows inserted, so take them back out.
-          const held = new Set(res.inserted.map(function (r) { return String(r.thread_id); }));
-          allThreads = withUnsettledActions(res.list.filter(function (r) {
-            return !held.has(String(r.thread_id));
-          }), Date.now() - 3000);
-          // Dedupe: a thread already parked (and just reconciled above to its fresh copy) isn't held again.
-          const alreadyHeld = new Set(heldNewRows.map(function (r) { return String(r.thread_id); }));
-          res.inserted.forEach(function (r) {
-            if (!alreadyHeld.has(String(r.thread_id))) heldNewRows.push(r);
-          });
-          heldNewView = viewKey;
-          renderNewPill();
-          applyCurrentView();
-        }
+        applyCurrentView();
       }
     }
     // The open thread (only when the detail pane is actually on screen): close it if
@@ -740,7 +791,10 @@
     }).catch(function (e) { console.warn("Bento: loading source declarations failed", e); });
     try { appSettings = (await settingsLoad) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
     await loadLabels();
-    await loadThreads(route.view ? route.page : 0);
+    // He can search from the cached list before this line is reached, and loadThreads would throw that search
+    // away (a3000). The search stays, and the list is read when he leaves it.
+    if (searchMode) listReloading = true;
+    else await loadThreads(route.view ? route.page : 0);
     // The thread the hash names, after the list so the stepper's "N of M" and prev/next have allThreads to work
     // with, and after the account preferences that pick its reading tab. The sidebar comes last: its counts can
     // take many seconds on a busy server, and a reloaded conversation must not wait for them (a2795).

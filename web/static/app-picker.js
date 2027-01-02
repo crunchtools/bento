@@ -10,109 +10,214 @@
     if (message) pickerStatus.appendChild(buildAlert(kind, "status", message));
   }
 
-  // Reflect an add/remove of one label on the given target messages at once (optimistic), and record it
-  // for the undo toast -- WITHOUT touching the server. The write follows in the background via
-  // writeLabelChanges, so a slow Gmail/Messages mirror never leaves the picker modal (and with it the
-  // whole UI) inert while it lands (a2853).
-  function reflectLabelChange(messages, labelId, add) {
-    // labelsById is built from the per-account nav tree; a global/customer label (e.g. JPMC) lives in the
-    // picker's own `labels` list but not there, so fall back to it to name the undo toast and the chip.
-    const lab = labelsById.get(labelId) || labels.find(function (l) { return l.id === labelId; });
-    for (let i = 0; i < messages.length; i++) {
-      const m = messages[i];
-      if (!m || m.message_id == null) continue;
-      const has = (m.labels || []).some(function (l) { return l && l.id === labelId; });
-      if (add && !has && lab) m.labels = (m.labels || []).concat([lab]);
-      else if (!add && has) m.labels = (m.labels || []).filter(function (l) { return !(l && l.id === labelId); });
+  // labelsById is built from the per-account nav tree; a global/customer label (e.g. JPMC) lives in
+  // the picker's own `labels` list but not there, so fall back to it to resolve an id to its object.
+  function labelLookup(id) {
+    return labelsById.get(id) || labels.find(function (l) { return l.id === id; }) || null;
+  }
+
+  // The label objects for the server's ids: those already ``held`` where they show, else the catalog's.
+  function labelObjects(ids, held) {
+    return ids.map(function (id) {
+      return (held || []).find(function (l) { return l.id === id; }) || labelLookup(id);
+    }).filter(Boolean);
+  }
+
+  // A label list with some labels put on and others taken off.
+  function relabelled(held, addIds, removeIds) {
+    const kept = (held || []).filter(function (l) { return removeIds.indexOf(l.id) === -1; });
+    const has = new Set(kept.map(function (l) { return l.id; }));
+    return kept.concat(labelObjects(addIds.filter(function (id) { return !has.has(id); })));
+  }
+
+  // Put a thread's labels everywhere the UI holds them: its row in the list AND in search results, and, when it
+  // is the conversation on screen, each message -- the open thread draws every chip from its messages (a2900).
+  // ``labelsOf(message)`` gives one message's labels. The change is tracked like any other action, so a cached or
+  // older list painted meanwhile can't bring the old chips back; ``settledAt`` is 0 until the server has it.
+  // Returns the tracked change, whose threadIds empty once a newer label change replaces it. The caller redraws.
+  function reflectThreadLabels(threadId, labelObjs, labelsOf, settledAt) {
+    // Rows never show the system labels (Starred, Sent) that a message carries, and the catalog leaves them out.
+    const shown = labelObjs.filter(function (l) { return labelLookup(l.id); });
+    const change = { verb: "labels", threadIds: [threadId], labels: shown, settledAt: settledAt };
+    trackUnsettled(change);
+    applyActionLocally("labels", change.threadIds, shown);
+    if (currentThread && currentThread.thread_id === threadId) {
+      currentThread.labels = labelObjs;
+      (currentThread.messages || []).forEach(function (m) { m.labels = labelsOf(m); });
     }
+    return change;
+  }
+
+  // Redraw the list and, when it is one of these threads, the open conversation. setViewMode keeps the scroll
+  // position and which messages are open.
+  function drawThreadLabels(threadIds) {
+    applyCurrentView();
+    if (currentThread && threadIds.indexOf(currentThread.thread_id) !== -1) {
+      renderDetailLabelsBar();
+      setViewMode(viewMode);
+    }
+  }
+
+  // Show the server's answer to a label write: the thread's label union and each message's label ids.
+  function reflectServerLabels(threadId, res, held) {
+    const perMessage = (res && res.message_labels) || {};
+    const labelObjs = labelObjects((res && res.label_ids) || [], held);
+    reflectThreadLabels(threadId, labelObjs, function (m) {
+      const ids = perMessage[m.message_id];
+      return ids ? labelObjects(ids, m.labels) : m.labels;
+    }, Date.now());
+    return labelObjs;
+  }
+
+  // Optimistic + non-blocking (a2853): reflect the net add/remove on ONE target thread at once, WITHOUT
+  // touching the server, and record it for the undo toast. The honest write (incl. the server's @-label
+  // strip) follows in the background via saveLabelEdits, so a slow Gmail/Messages mirror never leaves
+  // the picker modal -- and with it the whole UI -- inert while it lands. Returns the edit: the target, its
+  // tracked change, and the labels it had, to put back if the write is refused.
+  function reflectLabelsOptimistic(target, addIds, removeIds) {
+    const before = target.labels || [];
+    const has = new Set(before.map(function (l) { return l.id; }));
+    const messagesBefore = new Map();
+    target.labels = relabelled(before, addIds, removeIds);
+    const change = reflectThreadLabels(target.thread_id, target.labels, function (m) {
+      messagesBefore.set(m.message_id, m.labels);
+      return relabelled(m.labels, addIds, removeIds);
+    }, 0);
     pickerDirty = true;
-    // Track the session's net adds (for undo) and a name for the toast.
-    if (add) {
-      labelUndoAdded.add(labelId);
-      if (lab) labelUndoName = lab.name || lab.path || "";
-    } else {
-      labelUndoAdded.delete(labelId);
-    }
+    addIds.forEach(function (id) { if (!has.has(id)) labelUndoAdded.add(id); });
+    removeIds.forEach(function (id) { labelUndoAdded.delete(id); });
+    return { target: target, change: change, before: before, messagesBefore: messagesBefore };
   }
 
-  // Write the already-reflected label changes to the server in the background. Each POST returns the
-  // message's full label_ids (the server strips @-labels when a customer label goes on), so reconcile each
-  // target from its answer -- the honest server state follows the optimistic one. Never awaited by the UI
-  // path: the picker is already closed, so the page stays clickable while the mirror lands (a2853).
-  async function writeLabelChanges(messages, changes) {
-    for (let c = 0; c < changes.length; c++) {
-      const body = changes[c].add ? { add: [changes[c].id] } : { remove: [changes[c].id] };
-      for (let i = 0; i < messages.length; i++) {
-        const m = messages[i];
-        if (!m || m.message_id == null) continue;
-        const res = await postJSON(
-          "/api/messages/" + encodeURIComponent(m.message_id) + "/labels",
-          body
-        );
-        const ids = (res && res.label_ids) || [];
-        m.labels = ids
-          .map(function (id) { return labelsById.get(id); })
-          .filter(function (l) { return !!l; });
+  // Write already-reflected edits, each thread in a single request (a2887): the whole conversation, every
+  // message, in one server transaction -- so a 1,000-message chat is one round trip, not a thousand. The
+  // response reconciles the optimistic view with the honest server state; a thread whose write fails gets its
+  // old labels back. An edit that a newer one on the same thread has replaced changes nothing on screen: the
+  // newer one's answer will. Never awaited by the UI path (a2853): the picker is already closed, so the page
+  // stays clickable while the mirror lands. Resolves to whether every write landed.
+  async function saveLabelEdits(edits, addIds, removeIds) {
+    const landed = await Promise.all(edits.map(async function (edit) {
+      const target = edit.target;
+      let res;
+      try {
+        // postKept (keepalive) so a reload a moment after Apply / Move to can't cancel the write (a2923).
+        res = await postKept("/api/threads/" + encodeURIComponent(target.thread_id) + "/labels",
+          { add: addIds, remove: removeIds });
+      } catch (err) {
+        console.warn("Bento: saving a thread's labels failed, putting them back", err);
+        if (edit.change.threadIds.length) {
+          target.labels = edit.before;
+          reflectThreadLabels(target.thread_id, edit.before, function (m) {
+            return edit.messagesBefore.has(m.message_id) ? edit.messagesBefore.get(m.message_id) : m.labels;
+          }, Date.now());
+          drawThreadLabels([target.thread_id]);
+        }
+        return false;
       }
-    }
+      if (edit.change.threadIds.length) {
+        const drawn = labelIdKey(target.labels);
+        target.labels = reflectServerLabels(target.thread_id, res, target.labels);
+        if (labelIdKey(target.labels) !== drawn) drawThreadLabels([target.thread_id]);
+      }
+      return true;
+    }));
+    return landed.every(Boolean);
   }
 
-  // Restore every target message to its pre-picker labels: re-add the originals (incl. the @-labels
-  // the server stripped on a customer-label apply) and remove the labels added this session. Customer
-  // labels are left out of the add set so re-adding never re-triggers the server's @-label strip; a
-  // pre-existing customer label is untouched (it was never removed), so it stays.
-  async function undoLabelChange(snap, addedIds) {
-    const CUSTOMER = "organizations/customers/";
-    try {
-      for (let i = 0; i < snap.length; i++) {
-        const s = snap[i];
-        const snapSet = new Set(s.labels);
-        const remove = addedIds.filter(function (id) { return !snapSet.has(id); });
-        const add = s.labels.filter(function (id) {
-          const l = labelsById.get(id);
-          return !(l && String(l.path || "").toLowerCase().indexOf(CUSTOMER) === 0);
-        });
-        await postJSON("/api/messages/" + encodeURIComponent(s.id) + "/labels",
-          { add: add, remove: remove });
+  // The labels in a list as one comparable string, whatever their order.
+  function labelIdKey(labelObjs) {
+    return labelObjs.map(function (l) { return l.id; }).sort().join(",");
+  }
+
+  // Gmail refused a label change and the server took it back: show what the server has now, on the open
+  // conversation and its rows. A thread with a newer label change still on its way is left to that one's answer,
+  // and one that can't be read right now to the change feed.
+  async function showServerLabels(threadIds) {
+    const pending = new Set();
+    unsettledActions.forEach(function (a) {
+      if (a.verb === "labels" && !a.settledAt) a.threadIds.forEach(function (id) { pending.add(id); });
+    });
+    const ids = Array.from(new Set(threadIds)).filter(function (id) { return !pending.has(id); });
+    if (!ids.length) return;
+    const answers = await Promise.allSettled(ids.map(function (id) {
+      return getJSON("/api/threads/" + encodeURIComponent(id));
+    }));
+    answers.forEach(function (a, i) {
+      if (a.status !== "fulfilled") return;
+      const byId = new Map((a.value.messages || []).map(function (m) { return [m.message_id, m.labels]; }));
+      reflectThreadLabels(ids[i], a.value.labels || [], function (m) {
+        return byId.has(m.message_id) ? byId.get(m.message_id) : m.labels;
+      }, Date.now());
+    });
+    drawThreadLabels(ids);
+  }
+
+  // Restore every target thread to its pre-picker labels: re-add the originals (incl. the @-labels
+  // the server stripped on a customer-label apply) and remove the labels added this session. ``restore`` tells
+  // the server so: putting a customer label back must not strip the @-labels put back with it. One request per
+  // thread, like the apply, and every one of them is sent before this returns to the click: sent in turn, a
+  // reload right after Undo lost all but the first (a2927). One that fails doesn't hold back the others.
+  // ``undoing`` (Move to) promises the threads whose archive was undone: the rest stay moved, so they get the
+  // added labels back.
+  async function undoLabelChange(snap, addedIds, undoing) {
+    const write = async function (threadId, add, remove, restore) {
+      try {
+        // postKept (keepalive) so a reload right after pressing Undo can't cancel the restore (a2923).
+        const res = await postKept("/api/threads/" + encodeURIComponent(threadId) + "/labels",
+          { add: add, remove: remove, restore: restore });
+        reflectServerLabels(threadId, res);
+        drawThreadLabels([threadId]);
+        return true;
+      } catch (err) {
+        console.warn("Bento: undoing a thread's label change failed", err);
+        return false;
       }
-    } catch (e) {
-      showToast("Couldn't undo the label change.", "danger");
+    };
+    const landed = await Promise.all(snap.map(function (s) {
+      const snapSet = new Set(s.labels);
+      const remove = addedIds.filter(function (id) { return !snapSet.has(id); });
+      return write(s.thread_id, s.labels, remove, true);
+    }));
+    let failed = landed.filter(function (ok) { return !ok; }).length;
+    if (undoing) {
+      const undone = await undoing;
+      const moved = snap.filter(function (s, i) { return landed[i] && !undone.includes(s.thread_id); });
+      const putBack = await Promise.all(moved.map(function (s) { return write(s.thread_id, addedIds, [], false); }));
+      if (putBack.includes(false)) showToast("Couldn't put the label back on what stayed moved.", "danger");
+      // One that stayed moved and kept its label is as it should be: undoAction has said why.
+      failed = snap.filter(function (s, i) { return !landed[i] && undone.includes(s.thread_id); }).length;
+    }
+    if (failed) {
+      showToast("Couldn't undo the label change"
+        + (failed < snap.length ? " on " + failed + " of " + snap.length + " conversations" : "") + ".", "danger");
     }
     loadLabels();
     loadFolders(); // restore sidebar label counts (undo re-adds the stripped @-labels)
-    loadThreads();
+    if (!searchMode) loadThreads(); // it would leave the search, whose rows already show the undo
   }
 
-  // After the picker closes with changes, offer an undo of the whole session's label edits.
-  function showLabelUndoToast() {
+  // After the picker closes with changes, offer an undo of the whole session's label edits. ``removed`` is
+  // true when labels only came off, so the toast doesn't claim one was put on (a2900).
+  function showLabelUndoToast(removed) {
     if (!labelUndoSnapshot) return;
     const snap = labelUndoSnapshot;
     const added = Array.from(labelUndoAdded);
-    const msg = labelUndoName ? ("Labeled “" + labelUndoName + "”") : "Labels updated";
+    const msg = labelUndoName ? ((removed ? "Removed label “" : "Labeled “") + labelUndoName + "”") : "Labels updated";
     showToast(msg, "success", { label: "Undo", onClick: function () { undoLabelChange(snap, added); } });
   }
 
-  // The tri-state of a label across the picker's targets: "on" (every target has it), "off" (none
-  // do), "some" (a subset -> the checkbox shows a dash). Drives the Gmail-style indeterminate state.
+  // The tri-state of a label across the picker's target threads: "on" (every target thread carries
+  // it), "off" (none do), "some" (a subset -> the checkbox shows a dash). Drives the Gmail-style
+  // indeterminate state. Thread-level now: a label is on a conversation or not, as Gmail treats it.
   function labelTriState(labelId) {
     let have = 0;
-    for (let i = 0; i < pickerMessages.length; i++) {
-      const m = pickerMessages[i];
-      if ((m.labels || []).some(function (l) { return l && l.id === labelId; })) have++;
+    for (let i = 0; i < pickerTargets.length; i++) {
+      const t = pickerTargets[i];
+      if ((t.labels || []).some(function (l) { return l && l.id === labelId; })) have++;
     }
     if (have === 0) return "off";
-    if (have === pickerMessages.length) return "on";
+    if (have === pickerTargets.length) return "on";
     return "some";
-  }
-
-  // Whether the user has toggled any label away from its initial state (so the footer swaps the
-  // Create-new / Manage-labels links for a single Apply, Gmail-style).
-  function pickerTouched() {
-    let touched = false;
-    pickerDesiredState.forEach(function (desired, id) {
-      if (desired !== pickerInitialState.get(id)) touched = true;
-    });
-    return touched;
   }
 
   function renderPicker() {
@@ -206,16 +311,112 @@
   // (Move mode applies on one click, so it never shows Apply.)
   function renderPickerFooter() {
     pickerFooter.textContent = "";
-    if (!pickerMoveHandler && pickerTouched()) {
-      const apply = el("button", "pf-v6-c-button pf-m-link pf-m-inline bento-picker__apply");
-      apply.type = "button";
-      apply.appendChild(el("span", "pf-v6-c-button__text", "Apply"));
-      apply.addEventListener("click", applyPickerChanges);
-      pickerFooter.appendChild(apply);
-      return;
+    if (!pickerMoveHandler) {
+      // Has the user toggled any label away from its initial state? If so the footer swaps the
+      // Create-new / Manage-labels links for a single Apply, Gmail-style.
+      let touched = false;
+      pickerDesiredState.forEach(function (desired, id) {
+        if (desired !== pickerInitialState.get(id)) touched = true;
+      });
+      if (touched) {
+        const apply = el("button", "pf-v6-c-button pf-m-link pf-m-inline bento-picker__apply");
+        apply.type = "button";
+        apply.appendChild(el("span", "pf-v6-c-button__text", "Apply"));
+        apply.addEventListener("click", applyPickerChanges);
+        pickerFooter.appendChild(apply);
+        return;
+      }
     }
     pickerFooter.appendChild(pickerFootLink("Create new", showPickerCreate));
     pickerFooter.appendChild(pickerFootLink("Manage labels", openManageLabels));
+  }
+
+  // The list/search row a target thread shows in now: the searchResults copy in a search (it can be newer
+  // than allThreads there), else the allThreads copy.
+  function pickerRowFor(threadId) {
+    const lists = searchMode ? [searchResults, allThreads] : [allThreads, searchResults];
+    for (let i = 0; i < lists.length; i++) {
+      const row = (lists[i] || []).find(function (r) { return r.thread_id === threadId; });
+      if (row) return row;
+    }
+    return null;
+  }
+
+  // Remember, per target, the labels its row and (when it is the open conversation) its own copy show right
+  // now, so refreshPickerTicks can later tell which source actually CHANGED rather than always trusting one.
+  function rememberPickerRows() {
+    pickerTargets.forEach(function (t) {
+      const row = pickerRowFor(t.thread_id);
+      t._rowKey = row ? labelIdKey(row.labels || []) : null;
+      const isOpen = currentThread && currentThread.thread_id === t.thread_id;
+      t._convKey = isOpen ? labelIdKey(threadLabelObjects(currentThread)) : null;
+    });
+  }
+
+  // An open picker snapshots each target thread's labels once (openLabelPicker). If a label is then added or
+  // removed elsewhere -- another device, Gmail, the change feed -- and fresh data lands under it, the ticks and
+  // the Apply diff would still be against the stale snapshot (a2923). Re-sync each target to the labels the page
+  // now holds: a label Scott hasn't touched follows the new state (both initial and desired); one he HAS touched
+  // keeps his choice and moves only its initial, so Apply sends nothing if the server now agrees with him and
+  // sends his change if it doesn't; the undo snapshot tracks what was really there before his change. Does
+  // nothing when the picker is hidden; redraws only on a change, keeping the filter, scroll and focus.
+  function refreshPickerTicks() {
+    if (labelPickerView.hidden) return;
+    pickerTargets.forEach(function (t, i) {
+      // Adopt whichever source actually CHANGED since we last looked -- a plain list reload refreshes the row
+      // but not currentThread, while an unrelated repaint must not let an older row flip the ticks back. The
+      // row never carries system labels (Starred, Sent), so when it is the one that changed, keep the target's
+      // own system labels (the ones labelLookup can't resolve) alongside it. A target whose neither source
+      // moved is left alone.
+      const row = pickerRowFor(t.thread_id);
+      const rowKey = row ? labelIdKey(row.labels || []) : null;
+      const isOpen = !!(currentThread && currentThread.thread_id === t.thread_id);
+      const convObjs = isOpen ? threadLabelObjects(currentThread) : null;
+      const convKey = isOpen ? labelIdKey(convObjs) : null;
+      let fresh = null;
+      if (row && rowKey !== t._rowKey) {
+        const sys = (t.labels || []).filter(function (l) { return !labelLookup(l.id); });
+        fresh = (row.labels || []).slice().concat(sys);
+      } else if (isOpen && convKey !== t._convKey) {
+        fresh = convObjs;
+      }
+      t._rowKey = rowKey;
+      t._convKey = convKey;
+      if (!fresh) return;
+      t.labels = fresh;
+      // Undo must restore what was really there before HIS change, not the older open-time state.
+      if (labelUndoSnapshot && labelUndoSnapshot[i]) {
+        labelUndoSnapshot[i].labels = fresh.map(function (l) { return l.id; });
+      }
+    });
+    // "Move to" has no checkboxes, but its targets and undo snapshot still needed the refresh above.
+    if (pickerMoveHandler) return;
+    let changed = false;
+    pickerDesiredState.forEach(function (desired, id) {
+      const was = pickerInitialState.get(id);
+      const now = labelTriState(id);
+      if (now === was) return; // the label he created a moment ago (initial off, not on any target) stays put
+      pickerInitialState.set(id, now);
+      if (desired === was) pickerDesiredState.set(id, now); // untouched -> follow the new state
+      changed = true; // a touched label keeps its desired choice; only its initial (and so the footer) moved
+    });
+    if (changed) redrawPickerKeepingPlace();
+  }
+
+  // Redraw the picker list after a tick refresh without losing Scott's place: the type-ahead filter survives
+  // because renderPicker reads pickerFilter, and the filter field lives outside the list so its own focus is
+  // kept; only the list scroll and a focused row checkbox, which renderPicker rebuilds, are restored here. The
+  // "Create new" form is left alone (renderPicker never touches it).
+  function redrawPickerKeepingPlace() {
+    const scrollTop = pickerListEl.scrollTop;
+    const active = document.activeElement;
+    const focusId = active && active.id && active.id.indexOf("pick-") === 0 ? active.id : null;
+    renderPicker();
+    pickerListEl.scrollTop = scrollTop;
+    if (focusId) {
+      const again = document.getElementById(focusId);
+      if (again && again.focus) again.focus();
+    }
   }
 
   function showPickerCreate() {
@@ -230,38 +431,37 @@
     else showPickerCreate();
   }
 
-  // Commit the deferred toggles: add labels turned on and remove labels turned off, across every
-  // target. Nothing was written before now. applyLabelToTargets sets pickerDirty, so closing then
-  // shows the undo toast and reconciles counts.
+  // Commit the deferred toggles: the net set of labels turned on (add) and off (remove). Optimistic +
+  // non-blocking (a2853 + a2887): reflect the change and the undo on the target threads now, close the
+  // picker at once so the UI is never inert, then write each thread to the server in ONE request in the
+  // background and reconcile the spine and list only once it lands. We snapshot the targets because
+  // pickerTargets is reused when the picker reopens for another thread.
   function applyPickerChanges() {
-    const changes = [];
+    const add = [];
+    const remove = [];
     pickerDesiredState.forEach(function (desired, id) {
       if (desired === pickerInitialState.get(id)) return;
-      if (desired === "on") changes.push({ id: id, add: true });
-      else if (desired === "off") changes.push({ id: id, add: false });
+      if (desired === "on") add.push(id);
+      else if (desired === "off") remove.push(id);
     });
-    if (!changes.length) { closeOverlay(labelPickerView); return; }
+    if (!add.length && !remove.length) { closeOverlay(labelPickerView); return; }
+    // Name the undo toast after the first label added (or removed, if nothing was added).
+    const named = labelLookup(add.length ? add[0] : remove[0]);
+    if (named) labelUndoName = named.name || named.path || "";
     showPickerStatus("success", "");
-    // Optimistic + non-blocking (a2853): reflect the toggles and the undo on the targets now, close the
-    // picker at once so the UI is never inert, then write to the server in the background and reconcile the
-    // spine and list only once it lands. We snapshot the targets because pickerMessages is reused when the
-    // picker reopens for another thread.
-    const targets = pickerMessages.slice();
-    changes.forEach(function (c) { reflectLabelChange(targets, c.id, c.add); });
-    if (typeof pickerOnApplied === "function") pickerOnApplied();
-    showLabelUndoToast();
+    const targets = pickerTargets.slice();
+    const edits = targets.map(function (t) { return reflectLabelsOptimistic(t, add, remove); });
+    showLabelUndoToast(!add.length);
     pickerDirty = false; // we own the reconcile below; don't let closeOverlay run it a second time
+    // Close BEFORE the list redraw (a2923): drawThreadLabels -> applyCurrentView -> refreshPickerTicks would
+    // otherwise re-sync the still-open picker against our own optimistic change and corrupt the undo snapshot.
     closeOverlay(labelPickerView);
-    writeLabelChanges(targets, changes).then(function () {
+    drawThreadLabels(targets.map(function (t) { return t.thread_id; }));
+    saveLabelEdits(edits, add, remove).then(function (landed) {
+      if (!landed) showToast("Couldn't update those labels — restored.", "danger");
       loadLabels();
       loadFolders();
-      if (searchMode) applyCurrentView(); else loadThreads();
-    }).catch(function (err) {
-      console.warn("Bento: label apply failed", err);
-      showToast("Couldn't update those labels — restored.", "danger");
-      loadLabels();
-      loadFolders();
-      loadThreads();
+      if (!searchMode) loadThreads(); // it would leave the search, whose rows already show the change
     });
   }
 
@@ -290,28 +490,28 @@
   // handler (which archives them). A failure is reported in the picker and leaves it open.
   function pickMoveLabel(label) {
     showPickerStatus("success", "");
-    // Optimistic + non-blocking (a2853): apply the chosen label locally, close the picker at once, and
-    // write it in the background. The move handler (archive) is itself optimistic, so the whole "Move to"
-    // step reacts immediately instead of freezing the UI behind the modal while the mirror lands.
-    const targets = pickerMessages.slice();
-    reflectLabelChange(targets, label.id, true);
+    // Optimistic + non-blocking (a2853 + a2887): apply the chosen label to the targets locally, close the
+    // picker at once, and write each thread in one background request. The move handler (archive) is itself
+    // optimistic, so the whole "Move to" step reacts immediately instead of freezing behind the modal.
+    const targets = pickerTargets.slice();
+    const edits = targets.map(function (t) { return reflectLabelsOptimistic(t, [label.id], []); });
+    labelUndoName = labelUndoName || label.name || label.path || "";
+    const saved = saveLabelEdits(edits, [label.id], []);
     const move = {
+      saved: saved,
       snap: labelUndoSnapshot,
       added: Array.from(labelUndoAdded),
-      name: labelUndoName || label.name || label.path || "",
+      name: labelUndoName,
     };
     const handler = pickerMoveHandler;
     pickerDirty = false;      // suppress the generic label-undo toast; the move shows its own combined one
     pickerMoveHandler = null;
     closeOverlay(labelPickerView);
-    writeLabelChanges(targets, [{ id: label.id, add: true }]).then(function () {
+    saved.then(function (landed) {
       loadLabels();
       loadFolders();
-    }).catch(function (err) {
-      console.warn("Bento: move label apply failed", err);
+      if (landed) return;
       showToast("Couldn't move to that label — restored.", "danger");
-      loadLabels();
-      loadFolders();
       loadThreads();
     });
     if (handler) handler(move);
@@ -456,32 +656,30 @@
     });
   }
 
-  async function doMoveTo(threadIds) {
+  // One picker target per conversation, from labels the UI ALREADY holds -- the open conversation's messages, or
+  // the row's own label union -- so the picker opens instantly without fetching any message bodies (a2887).
+  function pickerTargetsFor(threadIds) {
+    return threadIds.map(function (id) {
+      if (currentThread && currentThread.thread_id === id) {
+        return { thread_id: id, account: currentThread.account || "", labels: threadLabelObjects(currentThread) };
+      }
+      const row = pickerRowFor(id) || {};
+      return { thread_id: id, account: row.account || "", labels: (row.labels || []).slice() };
+    });
+  }
+
+  // The account every target shares, or "" for a mixed set.
+  function sharedAccount(targets) {
+    const accounts = new Set(targets.map(function (t) { return t.account; }).filter(Boolean));
+    return accounts.size === 1 ? Array.from(accounts)[0] : "";
+  }
+
+  function doMoveTo(threadIds) {
     const ids = (threadIds || []).slice();
     if (!ids.length) return;
-    // Gather each target thread's messages (id + current labels) so the label applies across the whole
-    // conversation, as the label picker does.
-    let messages = [];
-    const threadOf = new Map(); // message id -> its thread, for Undo
-    // Scope the picker to one account when every target shares it; a mixed set falls back to all labels.
-    const accounts = new Set();
-    if (currentThread && ids.length === 1 && currentThread.thread_id === ids[0]) {
-      messages = currentThread.messages || [];
-      messages.forEach(function (m) { threadOf.set(m.message_id, ids[0]); });
-      if (currentThread.account) accounts.add(currentThread.account);
-    } else {
-      for (let i = 0; i < ids.length; i++) {
-        try {
-          const d = await getJSON("/api/threads/" + encodeURIComponent(ids[i]));
-          messages = messages.concat(d.messages || []);
-          (d.messages || []).forEach(function (m) { threadOf.set(m.message_id, ids[i]); });
-          if (d && d.account) accounts.add(d.account);
-        } catch (e) { console.warn("Bento: skipping a thread that could not be loaded", e); }
-      }
-    }
-    if (!messages.length) { showToast("Couldn't move that conversation.", "danger"); return; }
-    openLabelPicker(messages, null, {
-      account: accounts.size === 1 ? Array.from(accounts)[0] : "",
+    const targets = pickerTargetsFor(ids);
+    openLabelPicker(targets, {
+      account: sharedAccount(targets),
       moveTo: function (move) {
         // The label is already applied; refresh the sidebar counts, then archive as one undoable
         // action whose undo also reverts the label.
@@ -492,8 +690,9 @@
           (move.name ? " to “" + move.name + "”" : "");
         doThreadAction("archive", ids, null, {
           toastText: toastText,
-          onUndoExtra: function (undone) {
-            undoLabelChange(move.snap.filter(function (s) { return undone.includes(threadOf.get(s.id)); }), move.added);
+          onUndoExtra: function (undoing) {
+            // After the Move's own label write: overtaken by it, the restore would leave the label on (a2929).
+            move.saved.then(function () { undoLabelChange(move.snap, move.added, undoing); });
           },
         });
         if (currentThread) exitThread();
@@ -533,12 +732,13 @@
       });
   }
 
-  // Open the picker for an explicit set of message objects (each needs a
-  // message_id and a .labels array). onApplied refreshes the caller's chips.
-  function openLabelPicker(messages, onApplied, opts) {
+  // Open the picker for an explicit set of target threads. Each target is
+  // { thread_id, account, labels: [labelObj] } -- the labels the caller already holds (the open
+  // conversation's, or a list row's own), so the picker never fetches message bodies to open.
+  // The picker redraws the list and the open conversation itself.
+  function openLabelPicker(targets, opts) {
     opts = opts || {};
-    pickerMessages = messages || [];
-    pickerOnApplied = onApplied || null;
+    pickerTargets = targets || [];
     pickerMoveHandler = opts.moveTo || null;
     pickerAnchor = opts.anchor || null;
     // Scope the list to the target thread's account's labels (Gmail labels are per-account); fall
@@ -547,13 +747,16 @@
     const pickerTitleEl = document.getElementById("picker-title");
     if (pickerTitleEl) pickerTitleEl.textContent = pickerMoveHandler ? "Move to:" : "Label as:";
     pickerDirty = false;
-    // Snapshot each target's original labels so an undo can restore them (incl. @-labels the server
-    // strips when a customer label is applied).
-    labelUndoSnapshot = pickerMessages.map(function (m) {
-      return { id: m.message_id, labels: (m.labels || []).map(function (l) { return l.id; }) };
+    // Snapshot each target thread's original labels so an undo can restore them (incl. @-labels the
+    // server strips when a customer label is applied).
+    labelUndoSnapshot = pickerTargets.map(function (t) {
+      return { thread_id: t.thread_id, account: t.account, labels: (t.labels || []).map(function (l) { return l.id; }) };
     });
     labelUndoAdded = new Set();
     labelUndoName = "";
+    // Remember each target's row / open-conversation label keys so refreshPickerTicks can later spot which
+    // source changed under an open picker (a2923).
+    rememberPickerRows();
     // Seed the deferred tri-state for every label; desired starts equal to the initial state so
     // nothing counts as touched until the user clicks a checkbox.
     pickerInitialState = new Map();
@@ -577,22 +780,14 @@
     }
   }
 
-  // From a list row: fetch the thread's messages (ids + current labels) so edits
-  // apply across the whole thread, Gmail-style.
-  async function openLabelPickerForThreadRow(thread, anchor) {
-    let detail;
-    try {
-      detail = await getJSON("/api/threads/" + encodeURIComponent(thread.thread_id));
-    } catch (err) {
-      showError("Couldn't load that thread's labels.");
-      return;
-    }
-    const messages = (detail && detail.messages) || [];
-    openLabelPicker(messages, function () {
-      // Reflect the change on the row immediately from the edited messages.
-      thread.labels = threadLabelObjects(messages);
-      applyCurrentView();
-    }, { anchor: anchor || null, account: thread.account || (detail && detail.account) || "" });
+  // From a list row: open the picker straight from the row's OWN labels -- no thread fetch, so a
+  // 1,000-message chat opens as fast as a short one (a2887).
+  function openLabelPickerForThreadRow(thread, anchor) {
+    openLabelPicker([{
+      thread_id: thread.thread_id,
+      account: thread.account || "",
+      labels: (thread.labels || []).slice(),
+    }], { anchor: anchor || null, account: thread.account || "" });
   }
 
   // Add a brand-new label, then apply it to the current target.

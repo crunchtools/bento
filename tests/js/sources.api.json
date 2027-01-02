@@ -25,7 +25,10 @@
     "mirror_setting": "gmail_label_mirror",
     "multi_account": true,
     "personal": false,
+    "picker_new_from_number": false,
     "picker_new_from_search": false,
+    "picker_people_group": true,
+    "picker_people_search": false,
     "reaction_reactors": true,
     "reaction_set": "any",
     "reasons": {
@@ -79,8 +82,11 @@
     "mirror_setting": null,
     "multi_account": false,
     "personal": true,
-    "picker_new_from_search": false,
-    "reaction_reactors": false,
+    "picker_new_from_number": false,
+    "picker_new_from_search": true,
+    "picker_people_group": true,
+    "picker_people_search": true,
+    "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -133,8 +139,11 @@
     "mirror_setting": "messages_mirror",
     "multi_account": false,
     "personal": true,
+    "picker_new_from_number": true,
     "picker_new_from_search": false,
-    "reaction_reactors": false,
+    "picker_people_group": true,
+    "picker_people_search": false,
+    "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -151,7 +160,7 @@
       "wake_tries": 0
     },
     "requires_picker": true,
-    "search": true,
+    "search": false,
     "spam_requires_e2ee": false,
     "url_example": "https://messages.google.com/web/",
     "url_pattern": "^https://messages\\.google\\.com/web/"
@@ -191,8 +200,11 @@
     "mirror_setting": "messenger_mirror",
     "multi_account": false,
     "personal": true,
+    "picker_new_from_number": false,
     "picker_new_from_search": true,
-    "reaction_reactors": false,
+    "picker_people_group": true,
+    "picker_people_search": false,
+    "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -214,7 +226,7 @@
   },
   "slack": {
     "capabilities": {
-      "archive": "bento",
+      "archive": "native",
       "delete": "n/a",
       "edit_unsend": "n/a",
       "label": "bento",
@@ -229,16 +241,22 @@
       "send_attachments": "n/a",
       "snooze": "bento",
       "spam": "n/a",
-      "unarchive": "bento"
+      "unarchive": "native"
     },
     "health_cadence_s": 1800,
     "id": "slack",
     "label": "Slack",
-    "mirror_actions": [],
+    "mirror_actions": [
+      "archive",
+      "unarchive"
+    ],
     "mirror_setting": null,
     "multi_account": true,
     "personal": false,
-    "picker_new_from_search": false,
+    "picker_new_from_number": false,
+    "picker_new_from_search": true,
+    "picker_people_group": false,
+    "picker_people_search": true,
     "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {

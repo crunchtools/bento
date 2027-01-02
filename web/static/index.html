@@ -150,6 +150,8 @@
                an edit button that opens the label picker. Populated by JS. -->
           <div class="bento-panel__labels" id="detail-labels"></div>
         </div>
+        <!-- What the conversation's site hasn't taken yet. Populated by JS. -->
+        <div class="bento-held" id="detail-held" role="status" hidden></div>
         <div class="bento-panel__content" id="detail-content"></div>
       </div>
     </section>
@@ -273,6 +275,16 @@
               <datalist id="editor-to-list"></datalist>
             </span>
           </label>
+          <!-- Why Send is off: a phone never shows the button's tooltip (a2911). -->
+          <p class="bento-editor__why" id="editor-to-why" aria-live="polite" hidden></p>
+          <!-- Someone new, found with the service's own people search and picked here (a2869). -->
+          <div class="bento-editor__people" id="editor-people" hidden>
+            <button class="pf-v6-c-button pf-m-secondary pf-m-small" type="button" id="editor-people-find">
+              <span class="pf-v6-c-button__text">Find people</span>
+            </button>
+            <span class="bento-editor__people-note" id="editor-people-note" aria-live="polite"></span>
+            <ul class="bento-editor__people-list" id="editor-people-list" aria-label="People found"></ul>
+          </div>
           <label class="bento-editor__row">
             <span class="bento-editor__label">Cc</span>
             <span class="pf-v6-c-form-control">
@@ -285,9 +297,11 @@
               <input id="editor-subject" type="text" autocomplete="off" aria-label="Subject">
             </span>
           </label>
+          <section class="bento-editor__replying" id="editor-replying" aria-label="Where this reply goes" hidden></section>
           <span class="pf-v6-c-form-control pf-m-resize-vertical bento-editor__bodywrap">
             <textarea id="editor-body" rows="12" aria-label="Message body"></textarea>
           </span>
+          <section class="bento-editor__forwarded" id="editor-forwarded" aria-label="Message being forwarded" hidden></section>
           <div class="bento-editor__actions">
             <button class="pf-v6-c-button pf-m-primary" type="button" id="editor-send">
               <span class="pf-v6-c-button__text">Send</span>
@@ -322,6 +336,7 @@
   <script src="/static/app-inbox.js?v=__BENTO_BUILD__" defer></script>
   <script src="/static/app-thread.js?v=__BENTO_BUILD__" defer></script>
   <script src="/static/app-compose.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-composer.js?v=__BENTO_BUILD__" defer></script>
   <script src="/static/app-texts.js?v=__BENTO_BUILD__" defer></script>
   <script src="/static/app-picker.js?v=__BENTO_BUILD__" defer></script>
   <script src="/static/app-settings.js?v=__BENTO_BUILD__" defer></script>

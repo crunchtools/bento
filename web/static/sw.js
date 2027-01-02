@@ -46,6 +46,7 @@ const SHELL_ASSETS = [
   "/static/app-inbox.js?v=__BENTO_BUILD__",
   "/static/app-thread.js?v=__BENTO_BUILD__",
   "/static/app-compose.js?v=__BENTO_BUILD__",
+  "/static/app-composer.js?v=__BENTO_BUILD__",
   "/static/app-texts.js?v=__BENTO_BUILD__",
   "/static/app-picker.js?v=__BENTO_BUILD__",
   "/static/app-settings.js?v=__BENTO_BUILD__",

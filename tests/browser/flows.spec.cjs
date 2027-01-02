@@ -73,15 +73,21 @@ async function openList(page) {
   // authoritative GET /api/threads. Waiting only for a row to appear can therefore return on the stale
   // cached paint -- so a flow that then reads freshly-written state (e.g. the label picker reopening to
   // confirm an applied label) races the refresh and, on a loaded host, loses. Wait for the list fetch
-  // itself to land so every flow drives the authoritative list. Armed before navigating so the request
-  // the load fires is the one awaited; a cold start and every reload both fire this GET, so the wait is
+  // itself to land so every flow drives the authoritative list. Armed before navigating, and only a request
+  // made once the new page is in place counts: the page being left may still be asking for, or hearing back
+  // about, a list of its own (a3006). A cold start and every reload both fire this GET, so the wait is
   // NOT swallowed -- if the refresh never lands the flow must fail loudly, not proceed on a stale paint.
-  const listLoaded = page.waitForResponse(
-    (r) => new URL(r.url()).pathname === "/api/threads" && r.request().method() === "GET",
+  let arrived = false;
+  const onNavigated = (frame) => { if (frame === page.mainFrame()) arrived = true; };
+  page.on("framenavigated", onNavigated);
+  const listAsked = page.waitForRequest(
+    (r) => arrived && new URL(r.url()).pathname === "/api/threads" && r.method() === "GET",
     { timeout: 30_000 },
   );
   await page.goto("/static/index.html", { waitUntil: "domcontentloaded" });
-  await listLoaded;
+  const listLoaded = await (await listAsked).response();
+  page.off("framenavigated", onNavigated);
+  expect(listLoaded, "the new page's list request was answered").not.toBeNull();
   // Auto-waiting assertion (inherits the config's generous expect timeout) rather than a tighter
   // fixed waitForSelector: the inbox's first paint waits on the server, which is slower on a loaded
   // fleet host, so a shorter hard deadline here was a flake source.
@@ -181,7 +187,7 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   await openList(page);
   const t0 = await total(page);
   await page.locator("li.bento-thread").first().click(); // open a gmail thread
-  const moveBtn = page.locator('button[aria-label="Move to"]');
+  const moveBtn = page.locator('#detail-actionrow button[aria-label="Move to"]');
   await expect(moveBtn).toBeVisible();
   await moveBtn.click();
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
@@ -206,7 +212,7 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   // Confirm it is really the Slack conversation that opened, not a leftover Gmail one.
   await expect(page.locator("#detail-view")).toContainText(/ping on the thing|on it, sending/i);
-  const slackMoveBtn = page.locator('button[aria-label="Move to"]');
+  const slackMoveBtn = page.locator('#detail-actionrow button[aria-label="Move to"]');
   await expect(slackMoveBtn).toBeVisible();
 
   // Actually move the Slack conversation, not just confirm the control exists: pick a
@@ -227,7 +233,7 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   await expect(moved).toHaveCount(0);
 
   // Undo brings it back and takes the label off again, on the server too.
-  const unlabelled = page.waitForResponse((r) => /\/api\/messages\/slack.*\/labels$/.test(decodeURIComponent(r.url()))
+  const unlabelled = page.waitForResponse((r) => /\/api\/threads\/slack.*\/labels$/.test(decodeURIComponent(r.url()))
     && r.request().postDataJSON().remove.length > 0);
   await page.locator("#bento-toast").getByText("Undo").click();
   expect((await unlabelled).status()).toBe(200);
@@ -267,17 +273,39 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
   expect(afterEsc && afterEsc.checked).toBe(wasChecked); // Esc discarded the toggle
 
   // Apply writes: toggle Acme on (if not already) and Apply closes the picker.
-  if (afterEsc && !afterEsc.checked) {
+  const willWrite = !!(afterEsc && !afterEsc.checked);
+  if (willWrite) {
     await page.click("#" + afterEsc.id);
   }
   await expect(page.locator(".bento-picker__apply")).toBeVisible();
+  // Apply is optimistic and fire-and-forget (app-picker.js applyPickerChanges, a2853): the picker
+  // closes at once and the label write lands on the server in the background. Wait for that write
+  // BEFORE reloading -- otherwise the reload's authoritative GET /api/threads can be served before
+  // the label is stored, and the reopened picker reads Acme unchecked (the ~1-in-15 flake, seen
+  // under a loaded host's write latency). flow 3 and flow 4b wait on their own writes the same way.
+  // Only a real toggle produces a write: an already-checked Acme makes Apply a no-op (no POST).
+  const written = willWrite
+    ? page.waitForResponse(
+        (r) => /\/api\/threads\/.*\/labels$/.test(new URL(r.url()).pathname)
+          && r.request().method() === "POST",
+      )
+    : null;
   await page.click(".bento-picker__apply");
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(true);
+  if (written) expect((await written).status()).toBe(200);
 
   // Apply must persist, not just close the UI. The write refreshes the list (dropping the
   // keyboard cursor), so reload, return to the same row via the same navigation, reopen the
   // picker, and confirm Acme now reads checked -- i.e. the write reached the server.
   await openList(page);
+  // The reload repaints from the device cache (stored BEFORE the apply, so Acme-off) and only then
+  // re-renders from the authoritative GET /api/threads. The picker snapshots a row's labels when it
+  // opens and never re-reads them (app-picker.js openLabelPickerForThreadRow), so a picker opened
+  // during the stale window stays unchecked and the poll below can never flip. Wait for the real
+  // render event -- the Acme chip on the top row, which is present only after the authoritative
+  // paint -- before reopening the picker. "Acme" appears in a row only as that chip (the seed gives
+  // no thread that text), so this cannot be satisfied by the stale paint.
+  await expect(page.locator("li.bento-thread").first()).toContainText("Acme");
   await page.locator(".bento-listbar__range").click();
   await page.keyboard.press("j");
   await expect.poll(() => page.locator("li.bento-thread.is-cursor").count()).toBeGreaterThan(0);
@@ -291,7 +319,7 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
     .toBe(true);
 });
 
-test("flow 4b: labelling from search results keeps the search; from the inbox it reloads the list", async ({ page }) => {
+test("flow 4b: labelling from search results keeps the search, and the inbox is read on leaving it; from the inbox it reloads the list", async ({ page }) => {
   await openList(page);
   const lists = []; // each list the page asks for: the search's words, or null for the inbox
   page.on("request", (r) => {
@@ -321,11 +349,18 @@ test("flow 4b: labelling from search results keeps the search; from the inbox it
   expect(lists).toEqual(["body text"]);
   expect(await rowCount(page)).toBe(found);
 
+  // A change feed says the label moved, which the inbox behind the search doesn't show: leaving reads it, once (a3031).
+  await expect.poll(async () => {
+    await page.evaluate(() => bentoCache.syncNow(onCacheDelta));
+    return page.evaluate(() => listReloading);
+  }).toBe(true);
+  expect(lists).toEqual(["body text"]);
   await page.fill("#search-input", ""); // leaves the search
-  await expect.poll(() => lists.length).toBe(1);
+  await expect.poll(() => lists).toEqual(["body text", null]);
+  await expect.poll(() => page.evaluate(() => listReloading)).toBe(false);
   await expect.poll(() => total(page)).toBeGreaterThan(0);
   await applyLabel();
-  await expect.poll(() => lists).toEqual(["body text", null]);
+  await expect.poll(() => lists).toEqual(["body text", null, null]);
 });
 
 test("flow 5: Summary / Original toggle flips and keeps the body rendered", async ({ page }) => {
@@ -360,7 +395,7 @@ test("flow 6: selecting several rows and bulk-archiving removes them, and one Un
   await cbs.nth(0).click();
   await cbs.nth(1).click();
   await expect(page.locator(".bento-listbar__selactions")).toHaveClass(/is-shown/);
-  await page.click('button[aria-label="Archive selected"]');
+  await page.click('.bento-listbar__selactions button[aria-label="Archive"]');
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0 - 2);
   const undone = page.waitForResponse((r) => r.url().endsWith("/api/actions/undo"));
   await page.locator("#bento-toast").getByText("Undo").click();
@@ -368,6 +403,90 @@ test("flow 6: selecting several rows and bulk-archiving removes them, and one Un
   await openList(page);
   expect(await total(page)).toBe(t0);
 });
+
+// WCAG contrast of each visible piece of an element, against the background actually painted behind it
+// (every ancestor's background, composited). Returns [{ what, ratio }].
+const contrastOf = (locator, pieces) =>
+  locator.evaluate((root, selector) => {
+    const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 })
+      .getContext("2d", { willReadFrequently: true });
+    const paint = (colors) => {
+      ctx.clearRect(0, 0, 1, 1);
+      for (const c of colors) { ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1); }
+      return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
+    };
+    const luminance = (rgb) => {
+      const [r, g, b] = rgb.map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    return Array.from(root.querySelectorAll(selector)).filter((p) => p.getClientRects().length).map((p) => {
+      const behind = ["#fff"];
+      const layers = [];
+      for (let n = p; n; n = n.parentElement) layers.unshift(getComputedStyle(n).backgroundColor);
+      behind.push(...layers);
+      const [hi, lo] = [luminance(paint([...behind, getComputedStyle(p).color])), luminance(paint(behind))]
+        .sort((a, b) => b - a);
+      return { what: p.getAttribute("class"), ratio: (hi + 0.05) / (lo + 0.05) };
+    });
+  }, pieces);
+const rowContrast = (row) => contrastOf(row,
+  ".bento-thread__names, .bento-thread__count, .bento-thread__subject, .bento-thread__sep, " +
+  ".bento-thread__snippet, .bento-thread__actions .bento-rowaction svg");
+
+for (const theme of ["light", "dark"]) {
+  test(`flow 6c: a ticked row under the pointer is readable in ${theme} mode`, async ({ page }) => {
+    await page.addInitScript((t) => localStorage.setItem("bento-theme", t), theme);
+    await openList(page);
+    expect(await page.evaluate(() => document.documentElement.classList.contains("pf-v6-theme-dark")))
+      .toBe(theme === "dark");
+    for (const state of ["is-unread", "is-read"]) {
+      const row = page.locator(`li.bento-thread.${state}`).first();
+      const plain = await row.evaluate((li) => getComputedStyle(li).backgroundColor);
+      await row.locator(".bento-thread__cb").click();
+      // A background sync can redraw the list, and a fresh row is not :hover until the pointer moves:
+      // point at whichever row is on screen now, and retry until one measurement is of a ticked, hovered row.
+      let parts;
+      await expect(async () => {
+        await row.hover();
+        parts = await rowContrast(row);
+        expect(parts.map((p) => p.what)).toEqual(expect.arrayContaining(
+          ["bento-thread__names", "bento-thread__subject", "bento-svg"].map((c) => expect.stringContaining(c))));
+        const now = await row.evaluate((li) => ({
+          tickedAndHovered: li.matches(".is-selected:hover"), background: getComputedStyle(li).backgroundColor,
+        }));
+        expect(now.tickedAndHovered).toBe(true);
+        expect(now.background, "a ticked row looks different from an unticked one").not.toBe(plain);
+      }).toPass({ timeout: 20_000 });
+      expect(parts.filter((p) => p.ratio < 4.5), `${state} row, below WCAG AA`).toEqual([]);
+    }
+  });
+}
+
+// No script draws the summary strip today, only the stylesheet knows it, so the test puts one in the
+// reading pane itself: this checks the strip's colours, not that the strip appears.
+for (const theme of ["light", "dark"]) {
+  test(`flow 6d: the AI summary strip is readable in ${theme} mode`, async ({ page }) => {
+    await page.addInitScript((t) => localStorage.setItem("bento-theme", t), theme);
+    await openList(page);
+    expect(await page.evaluate(() => document.documentElement.classList.contains("pf-v6-theme-dark")))
+      .toBe(theme === "dark");
+    await page.locator("li.bento-thread").first().click();
+    await expect(page.locator(".bento-panel__subject").first()).toBeVisible();
+    await page.locator(".bento-panel__subject").first().evaluate((subject) => {
+      const strip = Object.assign(document.createElement("div"), { className: "bento-summary-strip" });
+      const toggle = Object.assign(document.createElement("button"),
+        { className: "bento-summary-strip__toggle", textContent: "\u25be" });
+      toggle.setAttribute("aria-expanded", "true");
+      strip.append(toggle, Object.assign(document.createElement("p"),
+        { className: "bento-panel__summary", textContent: "A one-line summary." }));
+      subject.after(strip);
+    });
+    const parts = await contrastOf(page.locator(".bento-summary-strip"),
+      ".bento-summary-strip__toggle, .bento-panel__summary");
+    expect(parts.map((p) => p.what)).toEqual(["bento-summary-strip__toggle", "bento-panel__summary"]);
+    expect(parts.filter((p) => p.ratio < 4.5), "below WCAG AA").toEqual([]);
+  });
+}
 
 test("flow 6b: the list's More button is greyed and says why", async ({ page }) => {
   await openList(page);
@@ -443,7 +562,7 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   // The email toolbar is the same: Archive, Delete and Move to all present (Bento applies them).
   await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
-  await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+  await expect(page.locator('#detail-actionrow button[aria-label="Move to"]')).toBeVisible();
 });
 
 // a2863 (Scott's call): Settings is ONE Accounts list, each account a self-contained box carrying its own
@@ -502,6 +621,59 @@ test("flow 9b: Compose offers the Messages account and opens its recipient picke
   await expect(page.locator("#editor-to")).toHaveAttribute("placeholder", /pick a conversation/i);
 });
 
+// a2911: on his phone Send stayed grey with no reason, since a phone shows no tooltip; and a typed number was refused.
+test("flow 9d: at phone width Compose says why Send is off, and takes a typed phone number", async ({ page }) => {
+  page.setDefaultTimeout(15_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openList(page);
+  await page.locator("button.bento-fab, [aria-label=\"Compose\"]").first().click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  await expect(page.locator("#editor-to-why")).toBeHidden(); // plain mail has nothing to say there
+  await page.locator("#editor-from").selectOption("messages");
+  const why = page.locator("#editor-to-why");
+  const send = page.locator("#editor-send");
+  await page.locator("#editor-to").fill("24273");
+  await expect(why).toBeVisible();
+  await expect(why).toContainText(/isn't a full phone number/i);
+  await expect(send).toBeDisabled();
+  await page.locator("#editor-to").fill("(330) 555-0123");
+  await expect(why).toBeHidden();
+  await expect(send).toBeEnabled();
+  await expect(send).toHaveText(/Send to \(330\) 555-0123 \(new conversation if there isn't one\)/);
+  const box = await send.boundingBox();
+  expect(box.x + box.width).toBeLessThanOrEqual(390);
+  if (process.env.BENTO_SHOTS) await page.screenshot({ path: path.join(process.env.BENTO_SHOTS, "number.png") });
+  await page.locator("#editor-body").fill("on my way");
+  const saved = page.waitForRequest((r) => r.method() === "PATCH" && (r.postData() || "").includes("messages:new:13305550123"));
+  const queued = page.waitForResponse((r) => r.url().endsWith("/send") && r.request().method() === "POST");
+  await send.click();
+  await saved;
+  expect((await queued).status()).toBe(200); // the server takes a whole number with no conversation behind it
+});
+
+// a2922: picking From reads that account's names first, and the answer used to put the old draft back over what he typed.
+test("flow 9l: what is typed in Compose while the names load is still there, and goes out", async ({ page }) => {
+  page.setDefaultTimeout(15_000);
+  await openList(page);
+  await page.locator("#compose-btn").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  let letThrough;
+  const held = new Promise((resolve) => { letThrough = resolve; });
+  await page.route("**/api/recipients?source=messages**", async (route) => { await held; await route.continue(); });
+  const asked = page.waitForRequest((r) => r.url().includes("/api/recipients?source=messages"));
+  const answered = page.waitForResponse((r) => r.url().includes("/api/recipients?source=messages"));
+  await page.locator("#editor-from").selectOption("messages");
+  await asked;
+  await page.locator("#editor-to").fill("(330) 555-0123");
+  await page.locator("#editor-body").fill("on my way");
+  letThrough();
+  await answered;
+  await expect(page.locator("#editor-to")).toHaveAttribute("list", "editor-to-list"); // it has become a text by now
+  await expect(page.locator("#editor-to")).toHaveValue("(330) 555-0123");
+  await expect(page.locator("#editor-body")).toHaveValue("on my way");
+  await expect(page.locator("#editor-send")).toBeEnabled();
+});
+
 // Slack is a sending source: a Slack thread is presented exactly like a Gmail thread AND offers a
 // reply (Slack posts it back into the thread). Same email-shaped header with a "to …" line (the DM
 // members), no participants row, the same toolbar, plus an "Open in Slack" link. (a2769)
@@ -537,8 +709,26 @@ test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page
   // Same email toolbar, plus Slack's link out.
   await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
-  await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+  await expect(page.locator('#detail-actionrow button[aria-label="Move to"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Open in Slack"]')).toHaveCount(1);
+});
+
+// A change Slack hasn't taken yet is said on the conversation's row: opening one that waits to be marked unread would
+// read it, so the row is the only place that can say so (a2908). Once Slack has it, the row stops saying it.
+test.describe("held actions", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 11b: a row says what its service hasn't taken yet, and why, until it has (a2908)", async ({ page }) => {
+    let held = [{ id: 1, action: "unread", thread_id: "slack:D0ABC456", reason: "no answer from the Slack tab", emoji: "" }];
+    await page.route("**/api/actions/failures*", (route) => route.fulfill({ json: { failures: [], cursor: "", held } }));
+    await openList(page);
+    const row = page.locator("li.bento-thread").filter({ hasText: /Jparrish|ping on the thing|on it, sending/i }).first();
+    const waiting = row.getByText("Waiting for Slack", { exact: true });
+    await expect(waiting).toHaveAttribute("title", "Waiting for Slack: marking this unread. No answer from the Slack tab.");
+    await expect(page.getByText(/^Waiting for /)).toHaveCount(1); // no other row says it
+    held = [];
+    await page.evaluate(() => pollActionFailures());
+    await expect(waiting).toHaveCount(0);
+  });
 });
 
 // The point of a2769: the three sources read as one presentation. Open a Gmail, a Slack and a
@@ -577,35 +767,26 @@ test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", a
 // sender, date, snippet), the newest opens expanded with its "to …" line and action icons. Clicking a
 // collapsed card expands it. A card with no recipient shows no "to …" line at all (the old "to …"
 // placeholder was the bug Scott saw on channel posts and texts).
-test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no 'to' line", async ({ page }) => {
-  await stabilizeOpenThread(page); // keep a background sync from collapsing the card we expand
+test("flow 16: chat messages all render expanded; a recipient-less card shows no 'to' line (a2890)", async ({ page }) => {
+  await stabilizeOpenThread(page); // keep a background sync from re-rendering mid-assert
   await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   const cards = page.locator("#detail-content .bento-msg");
   await expect.poll(() => cards.count()).toBe(2);
-  const oldest = cards.first(); // "ping on the thing" -- collapses
-  const newest = cards.last();  // "on it, sending"   -- opens expanded
+  const oldest = cards.first(); // "ping on the thing"
+  const newest = cards.last();  // "on it, sending"
 
-  // The newest card is expanded: its "to …" line and its action icons show, its preview is hidden.
-  await expect(newest).toHaveClass(/is-open/);
-  await expect(newest.locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
-  await expect(newest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeVisible();
-  await expect(newest.locator(".bento-msg__preview")).toBeHidden();
-
-  // The oldest card is collapsed: just the snippet line shows; the "to …" line and the action icons
-  // are hidden, while the avatar, sender and date stay.
-  await expect(oldest).toHaveClass(/is-collapsed/);
-  await expect(oldest.locator(".bento-msg__preview")).toBeVisible();
-  await expect(oldest.locator(".bento-msg__meta")).toBeHidden();
-  await expect(oldest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeHidden();
-  await expect(oldest.locator(".bento-msg__avatar")).toBeVisible();
-  await expect(oldest.locator(".bento-msg__name")).toBeVisible();
-
-  // Clicking the collapsed card's head expands it: its "to …" line and icons appear, preview goes away.
-  await oldest.locator(".bento-msg__head").click();
-  await expect(oldest).toHaveClass(/is-open/);
-  await expect(oldest.locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
-  await expect(oldest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeVisible();
-  await expect(oldest.locator(".bento-msg__preview")).toBeHidden();
+  // A chat conversation reads as a run of open bubbles: EVERY message is expanded, keyed off the chat
+  // source, not just the newest (email-style collapse of older messages is covered by flow 15's long
+  // Gmail thread). So both cards show their "to …" line and action icons, with no collapsed preview.
+  for (const card of [oldest, newest]) {
+    await expect(card).toHaveClass(/is-open/);
+    await expect(card).not.toHaveClass(/is-collapsed/);
+    await expect(card.locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
+    await expect(card.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeVisible();
+    await expect(card.locator(".bento-msg__preview")).toBeHidden();
+    await expect(card.locator(".bento-msg__avatar")).toBeVisible();
+    await expect(card.locator(".bento-msg__name")).toBeVisible();
+  }
 
   // A recipient-less card (a Slack channel post, recipientHint → "") renders no "to …" line at all,
   // not even expanded -- never the old "to …" placeholder. Back to the list first (we are in the
@@ -622,15 +803,23 @@ test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no
   await expect(chanCard.locator(".bento-msg__to")).toHaveCount(0); // no "to …" line rendered
 });
 
-// a2793: the same collapse behaviour holds at phone width (~400px), where .bento-msg__right wraps to
-// its own line. The collapsed card still hides its "to" line and icons; the newest stays expanded.
+// a2793: email's collapse behaviour holds at phone width (~400px), where .bento-msg__right wraps to
+// its own line. The collapsed card still hides its "to" line and icons; the newest stays expanded. Run
+// on a Gmail thread -- chat threads render every message expanded now (a2890), so collapse is a mail trait.
 test("flow 17: collapsed cards hold at mobile width", async ({ page }) => {
   await page.setViewportSize({ width: 400, height: 844 });
-  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
+  await openList(page);
+  await page.fill("#search-input", "Pagingthread");
+  await page.press("#search-input", "Enter");
+  const longRow = page.locator("li.bento-thread").filter({ hasText: /Pagingthread/i }).first();
+  await expect(longRow).toBeVisible();
+  await longRow.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   const cards = page.locator("#detail-content .bento-msg");
-  await expect.poll(() => cards.count()).toBe(2);
+  await expect.poll(() => cards.count()).toBe(50); // the newest page of the 55-message thread
+  // The newest (last) card is expanded; the oldest loaded (first) is collapsed, its "to" line and
+  // star icon hidden -- the mobile wrap must not undo the collapse.
   await expect(cards.last()).toHaveClass(/is-open/);
-  await expect(cards.last().locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
   await expect(cards.first()).toHaveClass(/is-collapsed/);
   await expect(cards.first().locator(".bento-msg__meta")).toBeHidden();
   await expect(cards.first().locator('[aria-label="Star"], [aria-label="Starred"]')).toBeHidden();
@@ -705,7 +894,7 @@ test("flow 8: Move-to POSTs an archive action, not just a label", async ({ page 
   });
   await openList(page);
   await page.locator("li.bento-thread").first().click();
-  await page.locator('button[aria-label="Move to"]').click();
+  await page.locator('#detail-actionrow button[aria-label="Move to"]').click();
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
   await page.locator(".bento-picker__row--move").first().click();
   await expect
@@ -756,6 +945,16 @@ test.describe("held archive", () => {
   // Whether the server has it in the inbox, whatever the page shows.
   const onServer = (page, id) => page.evaluate(async (x) =>
     (await (await fetch("/api/threads?limit=200")).json()).threads.some((t) => t.thread_id === x), id);
+  // Hold the page's timers, so a busy machine can't use up the Undo offer's 8 seconds before the test presses it.
+  const holdTimers = (page) => page.clock.pauseAt(Date.now() + 300_000);
+  const labelsOf = (page, id) => page.evaluate(async (x) => {
+    const thread = await (await fetch("/api/threads/" + encodeURIComponent(x))).json();
+    return [...new Set(thread.messages.flatMap((m) => m.labels.map((l) => l.id)))].sort((a, b) => a - b);
+  }, id);
+
+  // Mail with no label yet: an earlier flow may have left Acme on some.
+  const unlabelled = (page, n) => page.evaluate((count) =>
+    allThreads.filter((t) => t.source === "gmail" && !t.labels.length).slice(0, count).map((t) => t.thread_id), n);
 
   test("flow 9b: an archived row stays gone through a refresh, and Undo still brings it back", async ({ page }) => {
     await page.clock.install();
@@ -865,26 +1064,60 @@ test.describe("held archive", () => {
       const answer = await resp.json();
       await route.fulfill({ response: resp, json: { ...answer, refused: [{ id: late, reason: "sent" }] } });
     });
-    const labelsOf = (id) => page.evaluate(async (x) => {
-      const thread = await (await fetch("/api/threads/" + encodeURIComponent(x))).json();
-      return [...new Set(thread.messages.flatMap((m) => m.labels.map((l) => l.id)))].sort((a, b) => a - b);
-    }, id);
+    await page.clock.install();
     await openList(page);
-    const ids = await page.evaluate(() =>
-      allThreads.filter((t) => t.source === "gmail").slice(0, 2).map((t) => t.thread_id));
-    const before = [await labelsOf(ids[0]), await labelsOf(ids[1])];
+    await holdTimers(page);
+    const ids = await unlabelled(page, 2);
+    expect(ids).toHaveLength(2);
+    const before = [await labelsOf(page, ids[0]), await labelsOf(page, ids[1])];
     await page.evaluate((x) => { doMoveTo(x); }, ids);
     await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
     await page.locator(".bento-picker__row--move", { hasText: "Acme" }).click(); // archiving takes a triage label off again
     await expect.poll(() => onServer(page, ids[1])).toBe(false);
-    const moved = await labelsOf(ids[1]);
-    expect(moved).not.toEqual(before[1]);
+    // The label is a write of its own, which the archive doesn't wait for.
+    for (const n of [0, 1]) await expect.poll(() => labelsOf(page, ids[n])).not.toEqual(before[n]);
+    const moved = await labelsOf(page, ids[1]);
     await page.locator("#bento-toast").getByText("Undo").click();
     await expect(page.locator("#bento-toast")).toContainText(/too late to undo for 1 of 2/i);
-    await expect.poll(() => labelsOf(ids[0])).toEqual(before[0]);
+    await expect.poll(() => labelsOf(page, ids[0])).toEqual(before[0]);
     expect(await onServer(page, ids[0])).toBe(true);
-    expect(await labelsOf(ids[1])).toEqual(moved);
+    expect(await labelsOf(page, ids[1])).toEqual(moved);
     expect(await onServer(page, ids[1])).toBe(false);
+  });
+
+  test("flow 9m: Undo of a Move whose label is still on its way takes that label off too", async ({ page }) => {
+    // The label reaches the server only after the Undo has been answered, and after the restore if that doesn't wait.
+    let letGo;
+    const undoAnswered = new Promise((resolve) => { letGo = resolve; });
+    let restored;
+    const restoreAnswered = new Promise((resolve) => { restored = resolve; });
+    const labelWrites = [];
+    await page.route("**/api/threads/*/labels", async (route) => {
+      const body = route.request().postDataJSON();
+      labelWrites.push(body);
+      if (labelWrites.length === 1) {
+        await undoAnswered;
+        await Promise.race([restoreAnswered, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+      }
+      await route.fulfill({ response: await route.fetch() });
+      labelWrites[labelWrites.indexOf(body)] = "answered";
+      if (body.remove.length) restored();
+    });
+    await page.route("**/api/actions/undo", async (route) => {
+      await route.fulfill({ response: await route.fetch() });
+      letGo();
+    });
+    await page.clock.install();
+    await openList(page);
+    await holdTimers(page);
+    const [id] = await unlabelled(page, 1);
+    const before = await labelsOf(page, id);
+    await page.evaluate((x) => { doMoveTo([x]); }, id);
+    await page.locator(".bento-picker__row--move", { hasText: "Acme" }).click();
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect.poll(() => labelWrites).toEqual(["answered", "answered"]);
+    expect(await labelsOf(page, id)).toEqual(before);
+    expect(await onServer(page, id)).toBe(true);
   });
 
   test("flow 9g: two quick actions both reach the server, and Undo takes back only the second", async ({ page }) => {
@@ -915,6 +1148,9 @@ test.describe("held archive", () => {
       await feed([id], []);
       expect(await listed(page, id)).toBe(true);
       await expect.poll(() => onServer(page, id)).toBe(true);
+      // The server has the Undo before the page has its answer, which starts the wait anew: landing after the clock
+      // moves on, it would leave the row waiting for one more feed (a2924).
+      await expect.poll(() => page.evaluate(() => actionWrites.length)).toBe(0);
       await feed([], []); // too soon to tell
       expect(await listed(page, id)).toBe(true);
       await page.clock.fastForward(6_000);
@@ -1003,6 +1239,145 @@ test("flow 10a: after an error from the server the list shows what was saved", a
   await page.unroute("**/api/actions");
   await page.evaluate((x) => fetch("/api/actions", { method: "POST",
     body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+});
+
+// Regression (a3006): a change feed asked for before the archive was saved, and answered after the list was read
+// again, still has the conversation in the inbox. It must not put it back over the newer list.
+test.describe("late change feed", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+
+  const listed = (page, id) => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id);
+  const putBack = async (page, id) => {
+    await page.unrouteAll({ behavior: "wait" });
+    await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+      body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+  };
+
+  // Another device archives it, or moves it back.
+  const elsewhere = async (page, action, id) => expect(await page.evaluate(([a, x]) => fetch("/api/actions", {
+    method: "POST", body: JSON.stringify({ action: a, thread_ids: [x] }) }).then((r) => r.ok), [action, id])).toBe(true);
+  // One more poll; false while another is on its way.
+  const poll = (page) => page.evaluate(() => bentoCache.syncNow(onCacheDelta).then((delta) => delta !== null));
+  const waiting = (page) => page.evaluate(() => heldNewRows.map((t) => t.thread_id));
+  // Open the list and name a conversation in it, once the first feed is in: that one only says what is there, not
+  // what has left.
+  const openWithFeed = async (page) => {
+    await openList(page);
+    await expect.poll(() => poll(page)).toBe(true);
+    return page.evaluate(() => {
+      const t = allThreads.find((x) => x.source === "gmail" && x.subject);
+      return { id: t.thread_id, subject: t.subject };
+    });
+  };
+  const archivedElsewhere = async (page, id) => {
+    await elsewhere(page, "archive", id);
+    await expect.poll(async () => { await poll(page); return listed(page, id); }).toBe(false);
+  };
+  // It leaves and comes back while Scott is further down the list, so it waits behind the "N new" pill.
+  const parkBehindPill = async (page, id) => {
+    await archivedElsewhere(page, id);
+    await page.locator(".bento-list-section").evaluate((sec) => { sec.scrollTop = 300; });
+    await elsewhere(page, "unarchive", id);
+    await expect.poll(async () => { await poll(page); return waiting(page); }).toEqual([id]);
+    await expect(page.locator(".bento-new-pill")).toHaveText("1 new");
+    expect(await listed(page, id)).toBe(false);
+  };
+
+  test("flow 10c: a change feed older than the list does not bring an archived conversation back", async ({ page }) => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    let asked;
+    const feedRead = new Promise((resolve) => { asked = resolve; });
+    await page.route("**/api/sync?*", async (route) => {
+      const answer = await route.fetch(); // as the server has it now
+      asked(await answer.json());
+      await held;
+      await route.fulfill({ response: answer });
+    });
+    await page.route("**/api/actions", async (route) => {
+      await route.fetch(); // saved, all the same
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) });
+    });
+    await openList(page);
+    const id = await page.evaluate(() => allThreads[0].thread_id);
+    const listed = () => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id);
+    expect((await feedRead).threads.map((t) => t.thread_id)).toContain(id);
+    const reread = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/threads");
+    await page.evaluate((x) => doThreadAction("archive", [x]), id);
+    await expect(page.locator("#bento-toast")).toContainText(/couldn't apply.*boom/i);
+    await reread;
+    await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+    expect(await listed()).toBe(false);
+    // The feed's cursor is kept last, just before the list on screen hears of it.
+    const applied = page.evaluate(() => new Promise((resolve) => {
+      const settle = settleUndone;
+      settleUndone = (delta) => { setTimeout(resolve, 0); return settle(delta); };
+    }));
+    release();
+    await applied;
+    expect(await listed()).toBe(false);
+    await page.unrouteAll({ behavior: "wait" });
+    await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+      body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+  });
+
+  // Regression (a3031): the pill stayed on screen for good once it had been used.
+  test("flow 10f: pressing the new pill shows what was waiting and takes the pill away", async ({ page }) => {
+    const { id } = await openWithFeed(page);
+    const pill = page.locator(".bento-new-pill");
+    await parkBehindPill(page, id);
+    await expect(pill).toBeVisible();
+    await pill.click();
+    expect(await listed(page, id)).toBe(true);
+    await expect(pill).toBeHidden();
+  });
+
+  // Regression (a3031): the inbox never heard of a feed that landed during a search, and was shown again as it stood
+  // before the search.
+  for (const change of ["leaves", "arrives", "was waiting behind the pill"]) {
+    test(`flow 10g: leaving a search shows the inbox as it is now, when mail ${change}`, async ({ page }) => {
+      const { id } = await openWithFeed(page);
+      const other = await page.evaluate((x) => allThreads.find((t) => t.source === "gmail" && t.thread_id !== x).thread_id, id);
+      if (change === "arrives") await archivedElsewhere(page, id);
+      if (change === "was waiting behind the pill") await parkBehindPill(page, id);
+      await page.fill("#search-input", "running late");
+      await page.press("#search-input", "Enter");
+      await expect(page.locator("li.bento-thread")).toHaveCount(1);
+
+      const [action, moved] = { leaves: ["archive", id], arrives: ["unarchive", id] }[change] || ["archive", other];
+      await elsewhere(page, action, moved);
+      // The device's own copy of the inbox hears of every feed, so it says when this one is in.
+      await expect.poll(async () => {
+        await poll(page);
+        return page.evaluate(async (x) => (await bentoCache.getList(selection)).some((t) => t.thread_id === x), moved);
+      }).toBe(action === "unarchive");
+      await expect(page.locator(".bento-search-header")).toContainText("running late");
+
+      await page.click('button[aria-label="Clear search"]');
+      await expect.poll(() => listed(page, moved)).toBe(action === "unarchive");
+      await expect.poll(() => listed(page, id)).toBe(change !== "leaves");
+      expect(await waiting(page)).toEqual([]);
+      await expect(page.locator(".bento-new-pill").filter({ visible: true })).toHaveCount(0);
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      await putBack(page, moved);
+    });
+  }
+
+  // So does what waits behind the pill: a feed during a search can take that away too, and no later one says so again.
+  test("flow 10h: the new pill does not bring back what left while a search was on screen", async ({ page }) => {
+    const { id } = await openWithFeed(page);
+    await parkBehindPill(page, id);
+    await page.fill("#search-input", "running late");
+    await page.press("#search-input", "Enter");
+    await expect(page.locator("li.bento-thread")).toHaveCount(1);
+    await elsewhere(page, "archive", id);
+    await expect.poll(async () => { await poll(page); return waiting(page); }).toEqual([]);
+    await page.click('button[aria-label="Clear search"]');
+    await expect.poll(() => total(page)).toBeGreaterThan(0);
+    expect(await listed(page, id)).toBe(false);
+    await expect(page.locator(".bento-new-pill").filter({ visible: true })).toHaveCount(0);
+    await putBack(page, id);
+  });
 });
 
 // Regression (a2795 M24): the server accepts the delete, then the extension fails it a while later. The app must
@@ -1202,6 +1577,8 @@ test("flow 14: a Messages thread's photo renders inline in the reader", async ({
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   const photo = page.locator('#detail-view img[src^="/api/media?id="]').first();
   await expect(photo).toBeVisible();
+  // A click opens it at full size (a2913).
+  await expect(photo.locator("xpath=..")).toHaveAttribute("href", (await photo.getAttribute("src")) || "");
 });
 
 // Thread paging (a2772): a long conversation loads its newest page of messages with a "Load older"
@@ -1373,12 +1750,17 @@ test("flow 18: a Slack reply shows in its thread as it is sent, then as itself (
   await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   await page.locator('#detail-view [aria-label="Reply"]').last().click();
   await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  // It names the message it answers, and goes in that message's thread, not the conversation (a2910).
+  await expect(page.locator("#editor-replying")).toContainText("Replying in a thread to Test");
+  await expect(page.locator("#editor-replying")).toContainText("on it, sending");
   await page.fill("#editor-body", "sent from the editor & back");
   await page.click("#editor-send");
   await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
   const sending = page.locator("#detail-content .bento-msg--pending");
   await expect(sending).toHaveCount(1);
   await expect(sending).toContainText("sent from the editor & back");
+  const queued = (await (await page.request.get("/api/drafts")).json()).drafts.find((d) => d.body.startsWith("sent from the editor"));
+  expect([queued.slack_channel, queued.slack_conv_id]).toEqual(["1797000000.000001", "D0ABC456"]);
   await expect(sending).toContainText("Sending…");
 
   // The extension reads it back from Slack: the message itself takes the bubble's place.
@@ -1416,7 +1798,9 @@ test("flow 22: a text that didn't go says why and survives a reload, and Retry s
   const deliver = async (outcome) => {
     let sends = [];
     await expect.poll(async () => {
-      sends = (await api("/api/sends/pending?account=messages&v=" + v)).sends;
+      // The text an earlier flow left in the queue may be handed out along with this one.
+      sends = (await api("/api/sends/pending?account=messages&v=" + v)).sends
+        .filter((draft) => draft.thread_id === "messages:c-solo");
       return sends.map((draft) => [draft.source, draft.thread_id, draft.body, !!draft.reply_to_message_id]);
     }).toEqual([["messages", "messages:c-solo", "on my way", true]]);
     await expect(bubble).toContainText("Waiting for you to press Send in Google Messages");
@@ -1557,20 +1941,80 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
   await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0, { timeout: 30_000 });
 });
 
+// Search used to stop at the newest 200 matches, so an old one a platform had found was cut off (a2988).
+test.describe("search paging", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+
+  test("flow 36: search shows 25 results, Load more adds 25, and a platform's old hit is listed first", async ({ page }) => {
+    const PHRASE = "Quaggaphrase"; // not in the seed
+    const { version: v } = await (await page.request.get("/api/version")).json();
+    const post = (path, data) => page.request.post(path + "?v=" + v, { data });
+    const slack = (n, ts) => ({ source_message_id: ts + ".000100", source_thread_id: "DQUAGGA" + n, from_name: "Robin " + n,
+      from_address: "", to: "Robin " + n, subject: PHRASE + " " + n, body_text: PHRASE + " " + n, chip: "DM", ts });
+    const local = Array.from({ length: 59 }, (_, n) => slack(n, 1_690_000_000 + n * 1000));
+    expect((await (await post("/api/ingest", { account: "slack", source: "slack", messages: local })).json()).stored).toBe(59);
+
+    await openList(page);
+    await page.fill("#search-input", PHRASE);
+    await page.press("#search-input", "Enter");
+    const rows = page.locator("li.bento-thread");
+    const more = page.locator(".bento-load-more button");
+    const range = page.locator(".bento-listbar__range");
+    await expect(rows).toHaveCount(25);
+    await expect(range).toHaveText("1–25 of 59");
+    await expect(more).toHaveText("Load more (34)");
+
+    await more.click();
+    await expect(rows).toHaveCount(50);
+    await expect(more).toHaveText("Load more (9)");
+
+    // Slack's own search brings back one older than all of them: it goes on top, and the rows loaded so far stay.
+    await post("/api/ingest", { account: "slack", source: "slack", view: "search", search_query: PHRASE,
+      messages: [slack("ancient", 1_500_000_000)] });
+    await expect.poll(async () => {
+      const status = async () => (await page.request.get("/api/search/status?q=" + PHRASE)).json();
+      for (const a of (await status()).accounts) {
+        if (a.state !== "done") {
+          await post("/api/search/report", { account: a.account, query: PHRASE, found: a.account === "slack" ? 1 : 0, done: true });
+        }
+      }
+      const s = await status();
+      return s.accounts.length > 0 && s.done;
+    }).toBe(true);
+    await expect(rows.first()).toContainText(PHRASE + " ancient", { timeout: 30_000 });
+    await expect(rows).toHaveCount(50);
+
+    // A failed Load more keeps the rows and can be pressed again.
+    const isSearch = (url) => url.pathname === "/api/threads" && url.searchParams.has("q");
+    await page.route(isSearch, (route) => route.abort());
+    await more.click();
+    await expect(page.locator("#bento-toast")).toContainText("Couldn't load more results.");
+    await expect(rows).toHaveCount(50);
+    await page.unroute(isSearch);
+    await more.click();
+    await expect(rows).toHaveCount(60);
+    await expect(range).toHaveText("1–60 of 60");
+    await expect(more).toHaveCount(0);
+  });
+});
+
 // a2875 part 3: starring a conversation has no optimistic Starred count, so the fix refreshes the
 // sidebar from the server after the star lands. The crux is that a GET /api/folders fires after the
 // star POST and the unified Starred badge then shows a non-zero count.
 test("flow 20: starring refreshes the sidebar's Starred count from the server (a2875)", async ({ page }) => {
   await openList(page);
-  // The Starred badge counts UNREAD starred conversations only (a2882), so star an unread row or the
+  // The Starred badge counts UNREAD starred conversations (Gmail-style, a2882), so star an UNREAD row or the
   // badge stays 0. Unread rows carry .is-unread; the seed makes every third gmail thread unread.
   const top = page.locator("li.bento-thread.is-unread").filter({ has: page.locator('[aria-label="Star"]') }).first();
-  const refreshed = page.waitForResponse(
-    (r) => new URL(r.url()).pathname === "/api/folders" && r.request().method() === "GET",
-    { timeout: 30_000 },
-  );
+  // The page asks for the counts once by itself too, last of all its start-up reads: only a request made after the
+  // server has taken the star is this refresh (a2922).
+  let starred = false;
+  page.on("response", (r) => {
+    if (new URL(r.url()).pathname === "/api/actions" && r.request().method() === "POST") starred = true;
+  });
+  const refreshed = page.waitForRequest((r) => starred && new URL(r.url()).pathname === "/api/folders", { timeout: 30_000 });
   await top.locator('[aria-label="Star"]').click();
-  const resp = await refreshed; // the star triggered a sidebar count refresh
+  const resp = await (await refreshed).response(); // the star triggered a sidebar count refresh
   const folders = await resp.json();
   expect(Number(folders.all_inboxes.starred)).toBeGreaterThan(0);
   // The unified Starred row under All inboxes now carries a count badge (absent at zero).
@@ -1631,5 +2075,610 @@ test.describe("reactions on a phone", () => {
       card.dispatchEvent(new TouchEvent("touchstart", { touches: [start], cancelable: true, bubbles: true }));
     });
     await expect(reactMenu).toBeVisible();
+  });
+});
+
+// a2885: the list bulk toolbar is pinned to the top of the scrolling list pane (Gmail-style), so the bulk
+// actions stay reachable at any scroll depth. The crux is that after scrolling the list to the very bottom
+// the toolbar still sits at the top of the pane, not scrolled off with the rows.
+test("flow 27: the list toolbar stays pinned to the top of the list pane when the list is scrolled to the bottom (a2885)", async ({ page }) => {
+  await openList(page);
+  const listbar = page.locator(".bento-listbar");
+  await expect(listbar).toBeVisible();
+  const pane = page.locator(".bento-list-section");
+  // There must be enough rows to actually scroll, or "stays pinned" proves nothing.
+  await pane.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect.poll(() => pane.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  // Scrolled to the bottom, the toolbar is still in the viewport and its top sits at the top of the pane.
+  await expect(listbar).toBeInViewport();
+  const offset = await page.evaluate(() => {
+    const bar = document.querySelector(".bento-listbar").getBoundingClientRect();
+    const p = document.querySelector(".bento-list-section").getBoundingClientRect();
+    return bar.top - p.top;
+  });
+  expect(Math.abs(offset)).toBeLessThanOrEqual(2); // sticky: the bar's top rides the top of the list pane
+});
+
+// a2885: the list bulk toolbar and the open-conversation (reader) toolbar render the SAME action set --
+// same named SVG icons and the same tooltip wording -- because both are built from the shared BENTO_ACTIONS
+// descriptors with cardIcon(svgIcon(...)). Guards against the two drifting (the bulk bar used to use emoji glyphs).
+test("flow 28: the list bulk toolbar matches the reader toolbar's action set, with named SVG icons not emoji (a2885)", async ({ page }) => {
+  await openList(page);
+  // Select a couple of rows to reveal the bulk actions.
+  const cbs = page.locator(".bento-thread__cb");
+  expect(await cbs.count()).toBeGreaterThanOrEqual(2);
+  await cbs.nth(0).click();
+  await cbs.nth(1).click();
+  await expect(page.locator(".bento-listbar__selactions")).toHaveClass(/is-shown/);
+
+  // The bulk actions are the shared set, in the reader's order, each a named SVG icon (not an emoji glyph).
+  const bulkButtons = page.locator(".bento-listbar__selactions button");
+  const bulkLabels = await bulkButtons.evaluateAll((els) => els.map((e) => e.getAttribute("aria-label")));
+  expect(bulkLabels).toEqual(["Archive", "Delete", "Mark read", "Mark unread", "Snooze", "Move to", "Labels"]);
+  expect(await bulkButtons.locator("svg").count()).toBe(bulkLabels.length); // every action is an inline SVG icon
+  // No leftover emoji text content in the bulk buttons.
+  const bulkText = (await bulkButtons.allInnerTexts()).join("").trim();
+  expect(bulkText).toBe("");
+
+  // Open a Gmail thread and read its reader toolbar's actions.
+  await page.locator("li.bento-thread").first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  const readerLabels = await page.locator(".bento-mtoolbar__left button")
+    .evaluateAll((els) => els.map((e) => e.getAttribute("aria-label")));
+  // Every shared bulk action's tooltip appears in the reader toolbar too (read/unread is one toggling button
+  // there, shown as whichever applies), proving both toolbars draw from the one shared action set.
+  for (const label of ["Archive", "Delete", "Snooze", "Move to", "Labels"]) {
+    expect(readerLabels).toContain(label);
+  }
+  expect(readerLabels.some((l) => l === "Mark read" || l === "Mark unread")).toBe(true);
+});
+
+test("flow 29: a folder is never greyed just because its unread badge is zero (a2882)", async ({ page }) => {
+  await openList(page);
+  // Accounts expand by default, so a Gmail account's system folders render. Sent carries no badge now
+  // (the badge counts unread, and Sent never badges), but it must read PLAIN, not muted — Gmail-style.
+  const sent = page.locator("#folder-list button.pf-v6-c-nav__link").filter({ hasText: "Sent" }).first();
+  await expect(sent).toBeVisible();
+  // The muted "empty folder" treatment is gone entirely: no folder row is greyed by a zero badge.
+  await expect(page.locator(".bento-folder--empty")).toHaveCount(0);
+});
+
+// Messages arriving used to put an empty box over the one he was typing in (a2915). Last, because it brings a chat
+// to the top of the inbox, where flows above expect mail.
+test("flow 30: what he types in a Messenger chat survives messages arriving, a reload, and one landing mid-click", async ({ page }) => {
+  await page.goto("/#thread/" + encodeURIComponent("messenger:7001"));
+  const input = page.locator(".bento-chatcompose__input");
+  const quote = page.locator(".bento-chatcompose__replybar");
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  const arrives = async (text) => {
+    const ts = Date.now() / 1000;
+    const resp = await page.request.post("/api/ingest?v=" + v, { data: { account: "messenger", source: "messenger", messages: [{
+      source_message_id: "M7001_" + Math.round(ts * 1000), source_thread_id: "7001", from_name: "Ann", from_address: "friend", body_text: text, ts }] } });
+    expect((await resp.json()).stored).toBe(1);
+    await expect(page.locator("#detail-content .bento-msg", { hasText: text })).toHaveCount(1, { timeout: 60_000 });
+  };
+  await page.getByRole("button", { name: "Reply", exact: true }).first().click();
+  await expect(input).toBeFocused();
+  await input.pressSequentially("see you Friday");
+  for (let i = 0; i < 6; i += 1) await page.keyboard.press("ArrowLeft");
+  await arrives("first while typing");
+  await page.keyboard.type("on "); // no click back into the box: the cursor never left it
+  await expect(input).toHaveValue("see you on Friday");
+  await expect(quote).toContainText("Replying to");
+  const drafts = async () => (await (await page.request.get("/api/drafts")).json()).drafts
+    .filter((d) => d.thread_id === "messenger:7001").map((d) => [d.body, d.state, !!d.reply_to_message_id]);
+  await expect.poll(drafts).toEqual([["see you on Friday", "draft", true]]);
+
+  await page.reload();
+  await expect(input).toHaveValue("see you on Friday");
+  await expect(quote).toContainText("Replying to");
+  await page.getByRole("button", { name: "Send", exact: true }).hover();
+  await page.mouse.down();
+  await arrives("second, mid-click");
+  await page.getByRole("button", { name: "Send", exact: true }).hover();
+  await page.mouse.up();
+  await expect(page.locator("#detail-content .bento-msg--pending")).toContainText("see you on Friday");
+  await expect(input).toHaveValue("");
+  await expect.poll(drafts).toEqual([["see you on Friday", "queued", true]]);
+
+  await page.locator("#detail-content .bento-msg", { hasText: "first while typing" }).getByRole("button", { name: "Forward" }).click();
+  await expect(page.locator("#editor-body")).toHaveValue(/^Forwarded from .+\n\nfirst while typing/);
+  await expect(page.locator("#editor-to")).toBeVisible();
+  await page.locator("#editor-discard").click();
+});
+
+// The heading quoted the chat's latest message, so words he never chose went out with the forward (a2940).
+test("flow 30b: forwarding an older Slack message carries that message and no other", async ({ page }) => {
+  await page.goto("/#thread/" + encodeURIComponent("slack:D0ABC456"));
+  await page.locator("#detail-content .bento-msg", { hasText: "ping on the thing" }).getByRole("button", { name: "Forward" }).click();
+  await expect(page.locator("#editor-body")).toHaveValue(/^Forwarded from DM with Jparrish\n\nping on the thing/);
+  await expect(page.locator("#editor-body")).not.toHaveValue(/on it, sending/);
+  await page.locator("#editor-discard").click();
+});
+
+// Opening Reply left the keyboard on the page, where "e" archives and "#" deletes (a2914).
+test("flow 31: what he types after Reply lands in the message, and never archives or deletes", async ({ page }) => {
+  const actions = [];
+  page.on("request", (req) => { if (req.method() === "POST" && /\/api\/actions$/.test(req.url())) actions.push(JSON.parse(req.postData()).action); });
+  const harmful = () => actions.filter((a) => a !== "read");
+  await openList(page);
+  await page.locator("li.bento-thread", { hasText: "Subject number" }).first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  await page.locator('#detail-view [aria-label="Reply"]').last().click();
+  const body = page.locator("#editor-body");
+  await expect(body).toBeFocused();
+  await page.keyboard.type("see # me");
+  await expect(body).toHaveValue("see # me");
+  await page.locator("#editor-discard").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
+
+  await page.locator("#detail-view").getByRole("button", { name: /Forward/ }).last().click();
+  await expect(page.locator("#editor-to")).toBeFocused();
+  await expect(page.locator("#editor-forwarded")).toContainText("Gmail adds this message below yours");
+  await expect(page.locator("#editor-forwarded")).toContainText("From:");
+  await page.locator("#editor-discard").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
+
+  await page.goto("/#thread/" + encodeURIComponent("messenger:7001"));
+  const input = page.locator(".bento-chatcompose__input");
+  await page.getByRole("button", { name: "Reply", exact: true }).first().click();
+  await expect(input).toBeFocused();
+  await input.evaluate((box) => box.blur()); // as a click on the page does
+  await page.keyboard.type("e#e");
+  await expect(input).toHaveValue("e#e");
+  expect(harmful()).toEqual([]);
+  expect(await hidden(page, "#detail-view")).toBe(false);
+  await input.fill("");
+  await page.getByRole("button", { name: "Cancel reply" }).click();
+});
+
+// Undo of a label put on several conversations sent its restores in turn, and Move to's only after the archive's own
+// undo was answered, so a reload cancelled them (a2927). Eight conversations: more than the browser's six connections
+// to one server, so some requests are still waiting when the page goes.
+test("flow 32: Undo of a Move to on several conversations survives a reload in the same moment", async ({ page }) => {
+  const NAME = "Undo reload";
+  const COUNT = 8;
+  await page.goto("/static/index.html");
+  const made = await page.evaluate((name) => fetch("/api/labels", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+  }).then((r) => r.status), NAME);
+  expect(made).toBe(200);
+  await openList(page);
+  const t0 = await total(page);
+  const cbs = page.locator(".bento-thread__cb");
+  for (let i = 0; i < COUNT; i += 1) await cbs.nth(i).click();
+  const ids = [];
+  let archived = false;
+  page.on("response", (r) => {
+    if (r.request().method() !== "POST" || r.status() !== 200) return;
+    const at = new URL(r.url()).pathname;
+    const m = /^\/api\/threads\/(.+)\/labels$/.exec(at);
+    if (m) ids.push(m[1]);
+    if (at === "/api/actions") archived = true;
+  });
+  await page.click('.bento-listbar__selactions button[aria-label="Move to"]');
+  await page.locator("#picker-list .bento-picker__row--move", { hasText: NAME }).click();
+  await expect.poll(() => [ids.length, archived]).toEqual([COUNT, true]);
+  const moved = ids.slice();
+  const carrying = async () => {
+    const threads = await Promise.all(moved.map(async (id) => (await page.request.get("/api/threads/" + id)).json()));
+    return threads.filter((t) => t.labels.some((l) => l.path === NAME)).length;
+  };
+  expect(await carrying()).toBe(COUNT);
+
+  // Pressed and reloaded in one go, with no turn of the page's loop between for a late request to start in.
+  const reloaded = page.waitForEvent("load");
+  await page.evaluate(() => {
+    [...document.querySelectorAll("#bento-toast button")].find((b) => b.textContent.trim() === "Undo").click();
+    location.reload();
+  });
+  await reloaded;
+  await expect.poll(carrying).toBe(0);
+  await openList(page);
+  expect(await total(page)).toBe(t0); // and the conversations are back in the inbox
+});
+
+// A source that couldn't be searched used to settle like one that was and had nothing (a2927).
+test("flow 33: search names the sources it could not search, and why", async ({ page }) => {
+  const PHRASE = "Yakphrase"; // in no conversation
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  await openList(page);
+  await page.fill("#search-input", PHRASE);
+  await page.press("#search-input", "Enter");
+  await expect(page.locator(".bento-search-strip__row--running", { hasText: "Searching Slack" })).toHaveCount(1);
+  // Play the extension: Slack has no open tab, every other account was searched and has nothing.
+  await expect.poll(async () => {
+    const status = async () => (await page.request.get("/api/search/status?q=" + PHRASE)).json();
+    for (const a of (await status()).accounts.filter((s) => s.state === "queued")) {
+      await page.request.post("/api/search/report?v=" + v, { data: { account: a.account, query: PHRASE, found: 0, done: true,
+        ...(a.account === "slack" ? { asked: false, reason: "no_tab" } : {}) } });
+    }
+    const s = await status();
+    return s.accounts.length > 0 && s.done;
+  }).toBe(true);
+  await expect(page.locator(".bento-search-strip__row--unasked")).toHaveText(
+    "Couldn't search Slack: it isn't open in a browser tab. Open it and search again.", { timeout: 30_000 });
+  await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0, { timeout: 30_000 });
+  await expect(page.locator(".bento-search-strip__end")).toHaveCount(0); // no "No older matches."
+});
+
+// The bulk Labels button used to post to a conversation called "undefined", and Undo left a customer label off (a2905).
+test("flow 34: the list's Labels labels every ticked conversation, and Undo puts a removed customer label back", async ({ page }) => {
+  await openList(page);
+  const api = async (url, data) => (await (data ? page.request.post(url, { data }) : page.request.get(url))).json();
+  const all = (await api("/api/labels")).labels;
+  const acme = all.find((l) => l.path === "organizations/Customers/Acme");
+  const action = all.find((l) => l.path === "@Action");
+  const posted = [];
+  page.on("response", (r) => {
+    const m = /^\/api\/threads\/(.+)\/labels$/.exec(new URL(r.url()).pathname);
+    if (m && r.request().method() === "POST") posted.push([decodeURIComponent(m[1]), r.status()]);
+  });
+  // Tick the first two rows, open Labels, flip Acme and apply; gives the conversations it was sent for.
+  const flipAcme = async () => {
+    posted.length = 0;
+    for (const i of [0, 1]) await page.locator(".bento-thread__cb").nth(i).check();
+    await page.click('.bento-listbar__selactions button[aria-label="Labels"]');
+    await page.locator("#pick-" + acme.id).click();
+    await page.locator("#label-picker-view").getByRole("button", { name: "Apply" }).click();
+    await expect.poll(() => posted.length).toBe(2);
+    expect(posted.map(([, status]) => status)).toEqual([200, 200]);
+    return posted.map(([id]) => id).sort();
+  };
+  const carrying = async (ids, label) => (await Promise.all(ids.map((id) => api("/api/threads/" + encodeURIComponent(id)))))
+    .filter((t) => t.labels.some((l) => l.id === label.id)).length;
+
+  const ids = await flipAcme();
+  expect(new Set(ids).size).toBe(2);
+  expect(await carrying(ids, acme)).toBe(2);
+  for (const id of ids) await api("/api/threads/" + encodeURIComponent(id) + "/labels", { add: [action.id], remove: [] });
+  await openList(page);
+  expect(await flipAcme()).toEqual(ids);
+  expect(await carrying(ids, acme)).toBe(0);
+  await page.locator("#bento-toast button", { hasText: "Undo" }).click();
+  await expect.poll(() => carrying(ids, acme)).toBe(2);
+  expect(await carrying(ids, action)).toBe(2);
+  for (const id of ids) await api("/api/threads/" + encodeURIComponent(id) + "/labels", { add: [], remove: [acme.id, action.id] });
+});
+
+// A chat's label can sit only on its list line, which the open conversation hides. After a reload the conversation
+// then showed no label, and its picker had nothing to untick (a2991).
+test("flow 37: an open Google Messages conversation shows and removes its label after a reload", async ({ page }) => {
+  const LINE = "Lc-rb42_a2991";
+  const words = "no worries, see you then …"; // the newest text as stored, so this line repeats it and is hidden
+  const threadUrl = "/api/threads/" + encodeURIComponent("messages:c-rb42");
+  const label = (await (await page.request.get("/api/labels")).json()).labels.find((l) => l.path === "organizations/Customers/Acme");
+  const thread = async () => (await page.request.get(threadUrl)).json();
+  const post = async (url, data) => expect((await page.request.post(url, { data })).ok()).toBe(true);
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  await post("/api/ingest?v=" + v, { account: "messages", source: "messages", messages: [{
+    source_message_id: LINE, source_thread_id: "c-rb42", from_name: "Jordan", to: "Jordan", chip: "DM",
+    subject: words, snippet: words, body_text: words, ts: Date.parse("2026-12-21T11:00:00Z") / 1000,
+  }] });
+  await post("/api/messages/" + encodeURIComponent("messages:" + LINE) + "/labels", { add: [label.id], remove: [] });
+  const before = await thread();
+  expect(before.labels.map((l) => l.id)).toEqual([label.id]);
+  expect(before.messages.flatMap((m) => m.labels)).toEqual([]); // on the conversation, on none of its messages
+
+  const chip = page.locator("#detail-labels").getByText("Acme");
+  await openThreadMatching(page, /see you then/);
+  await expect(chip).toBeVisible();
+  await page.click('#detail-view button[aria-label="Labels"]');
+  const tick = page.locator("#pick-" + label.id);
+  await expect(tick).toBeChecked();
+  await tick.click();
+  await page.locator("#label-picker-view").getByRole("button", { name: "Apply" }).click();
+  await expect(chip).toHaveCount(0);
+  await expect.poll(async () => (await thread()).labels).toEqual([]);
+  await openThreadMatching(page, /see you then/); // and it stays off after another reload
+  await expect(chip).toHaveCount(0);
+});
+
+// Google Messages has no labels of its own, so a label lives in Bento only. Labelling one with its row ticked
+// posted to a conversation called "undefined" and put the labels back (a2975).
+test("flow 35: a ticked Google Messages conversation takes a label and gives it back, from the inbox and from search", async ({ page }) => {
+  const THREAD = "messages:c-rb42";
+  const threadUrl = "/api/threads/" + encodeURIComponent(THREAD);
+  const label = (await (await page.request.get("/api/labels")).json()).labels.find((l) => l.path === "organizations/Customers/Acme");
+  const carries = async () => (await (await page.request.get(threadUrl)).json()).labels.some((l) => l.id === label.id);
+  const posted = [];
+  page.on("response", (r) => {
+    const { pathname } = new URL(r.url());
+    if (r.request().method() === "POST" && pathname.endsWith("/labels")) posted.push([decodeURIComponent(pathname), r.status()]);
+  });
+  const row = page.locator("li.bento-thread", { hasText: "see you then" });
+  const openSearch = async () => {
+    await openList(page);
+    await page.fill("#search-input", "running late");
+    await page.press("#search-input", "Enter");
+    await expect(page.locator("li.bento-thread")).toHaveCount(1); // the inbox is gone: only the match is left
+  };
+  for (const open of [() => openList(page), openSearch]) {
+    for (const wanted of [true, false]) {
+      await open(); // a fresh page each time, so the removal also proves the label survived a reload
+      posted.length = 0;
+      await row.locator(".bento-thread__cb").check();
+      await page.click('.bento-listbar__selactions button[aria-label="Labels"]');
+      const tick = page.locator("#pick-" + label.id);
+      await expect(tick).toBeChecked({ checked: !wanted });
+      await tick.click();
+      await page.locator("#label-picker-view").getByRole("button", { name: "Apply" }).click();
+      await expect.poll(() => posted).toEqual([["/api/threads/" + THREAD + "/labels", 200]]);
+      expect(await carries()).toBe(wanted);
+      await expect(row.getByText("Acme")).toHaveCount(wanted ? 1 : 0);
+    }
+  }
+});
+
+// A message found by search is held as its preview only. Opening it left it that way, and Reply with no To, until a
+// background job came round minutes later (a2978). The test stands in for the extension.
+test("flow 38: a message Bento has only the preview of fills in as it is opened, and Reply waits for its To", async ({ page }) => {
+  const ME = "test@example.com"; // his own mail names nobody to answer until its source is read
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  const ext = async (path, data) => {
+    const r = await (data ? page.request.post(path + "?v=" + v, { data }) : page.request.get(path + "?v=" + v));
+    expect(r.ok()).toBe(true);
+    return r.json();
+  };
+  const ingest = (id, subject) => ext("/api/ingest", { account: ME, source: "gmail", view: "search", messages: [{
+    source_message_id: id, source_thread_id: id, from_name: "Me", from_address: ME, subject, snippet: "Only the first words", ts: 1_300_000_000 }] });
+  const deliver = async (id, subject) => {
+    let handed = [];
+    await expect.poll(async () => { handed = (await (await page.request.get("/api/bodies/wanted?v=" + v)).json()).wanted || []; return handed.length; }, { timeout: 10_000 }).toBe(1);
+    expect(handed[0].bodies.map((b) => b.message_id)).toEqual(["gmail:" + id]);
+    await ext("/api/bodies/report", { account: ME, misses: [], bodies: [{ message_id: "gmail:" + id, eml:
+      `From: Me <${ME}>\nTo: Ann <ann@example.com>\nSubject: ${subject}\nMessage-ID: <${id}@example.com>\n\nOnly the first words, then the wombat ledger.\n` }] });
+  };
+  const open = async (subject) => {
+    await openList(page);
+    await page.fill("#search-input", subject);
+    await page.press("#search-input", "Enter");
+    await page.locator("li.bento-thread", { hasText: subject }).click();
+    await expect(page.locator("#detail-title")).toHaveText(subject);
+    await page.click("#toggle-original");
+  };
+  await ingest("a2978a", "Quokkanote one");
+  await ingest("a2978b", "Quokkanote two");
+
+  await open("Quokkanote one");
+  await expect(page.locator("#detail-content")).toContainText("Only the first words");
+  await expect(page.locator("#detail-content")).not.toContainText("wombat ledger");
+  await deliver("a2978a", "Quokkanote one");
+  await expect(page.locator("#detail-content")).toContainText("wombat ledger", { timeout: 5_000 }); // without reopening it
+  await expect(page.locator("#toggle-original")).toHaveAttribute("aria-pressed", "true");
+
+  // Reply pressed before the text is in.
+  await open("Quokkanote two");
+  await page.locator("#detail-view").getByRole("button", { name: "Reply", exact: true }).first().click();
+  await expect(page.locator("#bento-toast")).toContainText("Getting the rest of this message first.");
+  await deliver("a2978b", "Quokkanote two");
+  await expect(page.locator("#editor-to")).toHaveValue("ann@example.com");
+});
+
+test.describe("search while the list loads", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  const holdOn = async (page, match, answer) => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route(match, async (route) => { await held; await (answer ? route.fulfill(answer) : route.continue()); });
+    return release;
+  };
+  const isList = (url) => url.pathname === "/api/threads" && !url.searchParams.has("q");
+  const isSearch = (url) => url.pathname === "/api/threads" && url.searchParams.has("q");
+  test("flow 38: a search made while a reloaded page is still loading stays, and leaving it shows the inbox", async ({ page }) => {
+    const rows = page.locator("li.bento-thread");
+    const answered = (pathname) => page.waitForResponse((r) => new URL(r.url()).pathname === pathname);
+    // The search comes before the inbox is asked for, then while its answer is on the way.
+    for (const slow of [(url) => url.pathname === "/api/labels", isList]) {
+      await openList(page);
+      const releaseLoad = await holdOn(page, slow);
+      const releaseSearch = await holdOn(page, isSearch);
+      const loading = page.waitForRequest((r) => slow(new URL(r.url())));
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await loading;
+      await expect(rows.first()).toBeVisible(); // the last inbox, from the device cache
+      await page.fill("#search-input", "running late");
+      await page.press("#search-input", "Enter");
+      const loaded = answered("/api/folders"); // the last thing a loading page asks for
+      releaseLoad();
+      await loaded;
+      await expect(page.locator(".bento-status")).toHaveText("Searching…");
+      releaseSearch();
+      await expect(rows).toHaveCount(1);
+      await expect(page.locator(".bento-search-header")).toContainText("running late");
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      const list = page.waitForResponse((r) => isList(new URL(r.url())));
+      await page.click('button[aria-label="Clear search"]');
+      await list;
+      await expect.poll(() => total(page)).toBeGreaterThan(1);
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  });
+
+  test("flow 39: a search made while Refresh is running stays, and leaving it shows the inbox", async ({ page }) => {
+    const rows = page.locator("li.bento-thread");
+    const refresh = page.locator("#refresh-btn");
+    const isPull = (url) => url.pathname === "/api/sync" && !url.searchParams.has("since");
+    const pulled = { status: 200, contentType: "application/json",
+      body: JSON.stringify({ synced: true, responded: true, connected: true }) };
+    // The search comes while the browser is fetching new mail, then while the inbox is read again after it.
+    for (const slow of [isPull, isList]) {
+      await openList(page);
+      if (slow !== isPull) await page.route(isPull, (route) => route.fulfill(pulled));
+      const release = await holdOn(page, slow, slow === isPull ? pulled : null);
+      const refreshing = page.waitForRequest((r) => slow(new URL(r.url())));
+      await refresh.click();
+      await refreshing;
+      await page.fill("#search-input", "running late");
+      await page.press("#search-input", "Enter");
+      await expect(rows).toHaveCount(1);
+      // What the refresh brought in may match the search too, so its results are read again.
+      const reread = slow === isPull ? page.waitForResponse((r) => isSearch(new URL(r.url()))) : null;
+      release();
+      await reread;
+      await expect(refresh).toBeEnabled();
+      await expect(page.locator(".bento-search-header")).toContainText("running late");
+      await expect(rows).toHaveCount(1);
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      const list = page.waitForResponse((r) => isList(new URL(r.url())));
+      await page.click('button[aria-label="Clear search"]');
+      await list;
+      await expect.poll(() => total(page)).toBeGreaterThan(1);
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  });
+});
+
+// A long conversation, read partway up. Redrawing one without putting the scroll back threw the reader to the oldest
+// message in the live runs (a3041). The scroll is lost when the browser lays the pane out while it is half empty. This
+// one doesn't by itself, so this makes it, by reading the pane's height as each message is taken out.
+async function openLongChat(page, source) {
+  await openList(page);
+  await page.fill("#search-input", `${source}longchat`);
+  await page.press("#search-input", "Enter");
+  await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  const content = page.locator("#detail-content");
+  const card = content.locator(".bento-msg").nth(20);
+  await expect(card).toBeVisible();
+  await content.evaluate((el) => {
+    const remove = Element.prototype.remove;
+    Element.prototype.remove = function () { remove.call(this); void el.scrollHeight; };
+  });
+  const readPartway = () => card.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  // Where the message sits on the screen is what he sees move, whatever the scroll offset says.
+  const top = () => card.evaluate((el) => Math.round(el.getBoundingClientRect().top));
+  await readPartway();
+  expect(await content.evaluate((el) => el.scrollTop)).toBeGreaterThan(500);
+  return { card, top, before: await top(), readPartway };
+}
+
+for (const source of ["slack", "linkedin"]) {
+  test(`flow 40: reacting partway up a long ${source} conversation leaves it where it was, refused or not (a3041)`, async ({ page }) => {
+    const { card, top, before } = await openLongChat(page, source);
+    const react = async (emoji) => {
+      const answer = page.waitForResponse((r) => r.url().includes("/api/messenger/react"));
+      await card.locator('.bento-msg__react button[aria-label="React"]').click();
+      await card.locator(`button[aria-label="React ${emoji}"]`).click();
+      return answer;
+    };
+
+    expect((await react("👍")).status()).toBe(200);
+    await expect(card.locator(".bento-reaction.is-mine")).toContainText("👍");
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+    // Nor does the reread that follows a reaction move it.
+    await page.waitForResponse((r) => r.url().includes("/api/actions/failures"));
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+
+    // One the server refuses is taken back off, in place.
+    await page.route("**/api/messenger/react", (route) =>
+      route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "no" }) }));
+    await react("😂");
+    await expect(card.locator(".bento-reaction")).not.toContainText("😂");
+    await expect(card.locator(".bento-reaction.is-mine")).toContainText("👍");
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+  });
+}
+
+// a3051: so did a send that failed, and Retry, Edit and Dismiss on it.
+test.describe("a failed send in a long conversation", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+
+  // The conversation, with the server's answers about sending in the test's hands.
+  async function openWithFailures(page, source) {
+    const chat = await openLongChat(page, source);
+    const bubble = page.locator("#detail-content .bento-msg--pending");
+    const drafts = async () => (await (await page.request.get("/api/drafts")).json()).drafts;
+    return {
+      ...chat, bubble, drafts,
+      async send(words) {
+        if (source === "slack") {
+          await page.locator('#detail-view [aria-label="Reply"]').last().click();
+          await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+          await page.fill("#editor-body", words);
+          await page.click("#editor-send");
+        } else {
+          await page.getByRole("textbox", { name: "Message", exact: true }).fill(words);
+          await page.keyboard.press("Enter");
+        }
+        await expect(bubble).toContainText("Sending…");
+        await chat.readPartway(); // sending took him to the end; he reads on up
+      },
+      // The button is at the end and he is partway up, so it is pressed without bringing it into view.
+      press: (name) => bubble.getByRole("button", { name }).evaluate((el) => el.click()),
+      async inPlace(what) { expect(Math.abs((await chat.top()) - chat.before), what).toBeLessThanOrEqual(2); },
+      /** Hold every try at sending until the returned function is called, then refuse it. */
+      async refuseSends() {
+        let refuse;
+        const told = new Promise((resolve) => { refuse = resolve; });
+        await page.unroute("**/api/drafts/*/arm");
+        await page.route("**/api/drafts/*/arm", async (route) => {
+          await told;
+          await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "no" }) });
+        });
+        return refuse;
+      },
+    };
+  }
+
+  for (const source of ["slack", "linkedin"]) {
+    test(`flow 41: a ${source} send that fails later, and Retry, Dismiss and Edit on it, leave the conversation where it was (a3051)`, async ({ page }) => {
+      let failed = [];
+      await page.route("**/api/sends/failures**", (route) => route.fulfill({
+        status: 200, contentType: "application/json", body: JSON.stringify({ cursor: "c", failures: failed }) }));
+      const chat = await openWithFailures(page, source);
+      const sendAndFail = async (words) => {
+        failed = [];
+        await chat.send(words);
+        let draft;
+        await expect.poll(async () => { draft = (await chat.drafts()).find((d) => d.body === words); return draft && draft.state; }).toBe("queued");
+        failed = [{ id: draft.id, source, thread_id: draft.thread_id, result: "the tab was closed", maybe_sent: false }];
+        await expect(chat.bubble).toContainText("Not sent: the tab was closed");
+        await chat.inPlace("the failure arrives");
+        failed = [];
+        return draft;
+      };
+
+      await sendAndFail("fails once");
+      const refuse = await chat.refuseSends();
+      await chat.press("Retry");
+      await expect(chat.bubble).toContainText("Sending…");
+      await chat.inPlace("Retry");
+      refuse();
+      await expect(chat.bubble).toContainText("Not sent");
+      await chat.inPlace("the retry is refused");
+      await chat.press("Dismiss");
+      await expect(chat.bubble).toHaveCount(0);
+      await chat.inPlace("Dismiss");
+      await expect.poll(async () => (await chat.drafts()).filter((d) => d.body === "fails once").length).toBe(0);
+
+      await page.unroute("**/api/drafts/*/arm");
+      const draft = await sendAndFail("fails twice");
+      await chat.press("Edit");
+      await expect(chat.bubble).toHaveCount(0);
+      await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+      await expect(page.locator("#editor-body")).toHaveValue("fails twice");
+      await chat.inPlace("Edit");
+      await page.request.delete(`/api/drafts/${draft.id}`);
+    });
+  }
+
+  test("flow 42: a send refused at once, and one that failed on another device, leave the conversation where it was (a3051)", async ({ page }) => {
+    const chat = await openWithFailures(page, "linkedin");
+    const refuse = await chat.refuseSends();
+    await chat.send("refused at once");
+    refuse();
+    await expect(chat.bubble).toContainText("Not sent");
+    await chat.inPlace("the send is refused");
+    const mine = (await chat.drafts()).find((d) => d.body === "refused at once");
+
+    const elsewhere = { ...mine, id: mine.id + 1000, body: "failed on the phone", result: "the tab was closed" };
+    await page.route("**/api/drafts", (route) => route.fulfill({
+      status: 200, contentType: "application/json", body: JSON.stringify({ drafts: [elsewhere] }) }));
+    await expect(chat.bubble.filter({ hasText: "failed on the phone" })).toContainText("Not sent: the tab was closed", { timeout: 45_000 });
+    await chat.inPlace("the other device's failure arrives");
+    await page.request.delete(`/api/drafts/${mine.id}`);
   });
 });

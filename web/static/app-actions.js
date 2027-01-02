@@ -12,6 +12,7 @@
   // The server's time at the last failure poll, so the next one only surfaces new ones. Seeded at init
   // (nothing to catch up on at load).
   let actionFailureCursor = "";
+  let heldActions = []; // what the sites haven't taken yet, as last polled; the open conversation shows its own
   const toldActionFailures = new Set(); // ids already toasted: two polls can overlap on a busy server
 
   function isInboxView() {
@@ -25,9 +26,13 @@
     return selection.kind === "folder" && selection.folder === "archived";
   }
 
+  function isTrashView() {
+    return selection.kind === "folder" && selection.folder === "trash";
+  }
+
   // One list with an action applied, for the view on screen. Changed rows are copied, never edited in place:
-  // the undo snapshot and the device cache keep the originals.
-  function listAfterAction(verb, ids, list) {
+  // the undo snapshot and the device cache keep the originals. ``labelList`` is what a "labels" change left on them.
+  function listAfterAction(verb, ids, list, labelList) {
     const set = new Set(ids);
     const without = function () { return list.filter(function (t) { return !set.has(t.thread_id); }); };
     const flagged = function (flag, on) {
@@ -37,35 +42,41 @@
     };
     if (verb === "trash") {
       // Trash drops it from every view but Trash.
-      return selection.kind === "folder" && selection.folder === "trash" ? list : without();
+      return isTrashView() ? list : without();
+    }
+    // Archiving a chat takes it out of Trash. Mail stays in Gmail's (a2909).
+    if (verb === "archive" && isTrashView()) {
+      return list.filter(function (t) { return !set.has(t.thread_id) || !bentoIsChatSource(t.source); });
     }
     // Archive (and Messenger's Delete chat / Report spam) drops it from the inbox views; the outbound part
     // of delete/spam is the mirror.
     if (verb === "archive" || verb === "delete" || verb === "spam") return isInboxView() ? without() : list;
-    // "Move to Inbox": the thread leaves the Archived view, symmetric to archive (a2795).
-    if (verb === "unarchive") return isArchivedView() ? without() : list;
+    // "Move to Inbox": the thread leaves the Archived view, symmetric to archive (a2795), and Trash (a2909).
+    if (verb === "unarchive") return isArchivedView() || isTrashView() ? without() : list;
     if (verb === "read" || verb === "unread") return flagged("unread", verb === "unread");
     if (verb === "star" || verb === "unstar") return flagged("starred", verb === "star");
+    if (verb === "labels") return flagged("labels", labelList);
     return list;
   }
 
   // Mirror an applied action in the loaded threads so the list reacts before the server replies.
   // searchResults is a separate array; a search row must change at once too (a2821: a starred search row
   // stayed an outline, so a second click re-sent star instead of unstar).
-  function applyActionLocally(verb, ids) {
-    allThreads = listAfterAction(verb, ids, allThreads);
-    searchResults = listAfterAction(verb, ids, searchResults);
+  function applyActionLocally(verb, ids, labelList) {
+    allThreads = listAfterAction(verb, ids, allThreads, labelList);
+    searchResults = listAfterAction(verb, ids, searchResults, labelList);
   }
 
   // Actions the server's copy of a list may not show yet: still on their way to it, or recorded only after
   // that list was asked for. A list loaded meanwhile must not bring an archived row back (a2795).
-  // { verb, threadIds, settledAt } -- settledAt is 0 until the server has it.
+  // { verb, threadIds, settledAt } -- settledAt is 0 until the server has it. A "labels" one carries its labels too.
   let unsettledActions = [];
   const SETTLED_KEEP_MS = 60000; // longer than any list request takes
 
   function actionTopic(verb) {
     if (verb === "read" || verb === "unread") return "unread";
     if (verb === "star" || verb === "unstar") return "starred";
+    if (verb === "labels") return "labels";
     return "place";
   }
 
@@ -88,7 +99,7 @@
   // A list as the server (or the cache) had it at ``requestedAt``, with every action it can't know about applied.
   function withUnsettledActions(list, requestedAt) {
     return unsettledActions.reduce(function (out, a) {
-      return a.settledAt && a.settledAt < requestedAt ? out : listAfterAction(a.verb, a.threadIds, out);
+      return a.settledAt && a.settledAt < requestedAt ? out : listAfterAction(a.verb, a.threadIds, out, a.labels);
     }, list);
   }
 
@@ -133,7 +144,7 @@
   }
 
   function reloadLists() {
-    return searchMode ? runSearch() : loadThreads(pageIndex);
+    return searchMode ? runSearch(true) : loadThreads(pageIndex);
   }
 
   // Writes about the same conversation go out one after the other: sent together, a quick second press (or the Undo)
@@ -226,15 +237,17 @@
     noteUndone(p.threadIds);
     const shown = putListsBack(p.snapshot);
     hideToast();
-    const outcome = await inTurn(p.threadIds, function () { return p.saved.then(sendUndo); });
+    const undoing = inTurn(p.threadIds, function () { return p.saved.then(sendUndo); });
+    // Composite action (Move to): also take off the label that was applied before the archive. Sent along with the
+    // undo, not after its answer, or a reload in between would leave the label on (a2927).
+    if (p.onUndoExtra) p.onUndoExtra(undoing.then(function (o) { return o.undone; }));
+    const outcome = await undoing;
     p.threadIds.forEach(function (id) { justUndone.delete(id); });
     noteUndone(outcome.undone);
     if (!shown || outcome.trouble) reloadLists();
     if (outcome.trouble) showToast(outcome.trouble, "danger");
     // Undoing a star/unstar reverts the Starred counts too; refresh the sidebar to match (a2875).
     if (actionTopic(p.unsettled.verb) === "starred") loadFolders();
-    // Composite action (Move to): also take off the label that was applied before the archive.
-    if (p.onUndoExtra && outcome.undone.length) p.onUndoExtra(outcome.undone);
   }
 
   // Ask the server to take back what saveAction recorded. Resolves to the conversations it did that for and, when
@@ -287,7 +300,7 @@
   }
 
   // ``opts`` lets a composite action (Move to = label + archive) override the toast text and add an
-  // extra undo step (reverting the label) that gets the conversations whose archive was undone.
+  // extra undo step (reverting the label), which gets a promise of the conversations whose archive was undone.
   function doThreadAction(action, threadIds, value, opts) {
     if (!threadIds || !threadIds.length) return;
     opts = opts || {};
@@ -372,7 +385,8 @@
     if (cursorIndex >= rows.length) cursorIndex = rows.length - 1;
     rows.forEach(function (r, i) { r.classList.toggle("is-cursor", i === cursorIndex); });
   }
-  function setCursor(i) {
+  function moveCursor(delta) {
+    const i = cursorIndex < 0 ? 0 : cursorIndex + delta;
     const rows = listRowEls();
     if (!rows.length) { cursorIndex = -1; return; }
     cursorIndex = Math.max(0, Math.min(i, rows.length - 1));
@@ -380,7 +394,6 @@
     const row = rows[cursorIndex];
     if (row && row.scrollIntoView) row.scrollIntoView({ block: "nearest" });
   }
-  function moveCursor(delta) { setCursor(cursorIndex < 0 ? 0 : cursorIndex + delta); }
 
   // Whether the shortcut's target (the open thread, else the cursor row) is a chat conversation
   // (Slack or Messages). Slack has no Reply all / Forward (a/f) equivalent, so those stay no-ops on
@@ -446,6 +459,7 @@
     // Never hijack typing (search box, editor, any input/contenteditable).
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT"
         || t.isContentEditable)) return;
+    if (keyGoesToMessageBox(e)) return;
     const intent = window.BentoKeymap.keyToAction(e, { pendingG: pendingG });
     if (!intent) return;
     if (pendingG && intent.type !== "startG") { pendingG = false; if (gTimer) clearTimeout(gTimer); }
@@ -505,10 +519,10 @@
       case "compose": {
         e.preventDefault();
         if (intent.kind === "compose") { openEditor("compose", ""); break; }
-        // Reply (r) goes where the source can send (Gmail, Slack); a read-only text takes none.
+        // Reply (r) goes where the source can send: the editor, or the chat's own box where it has one.
         // Reply all / Forward (a/f) are email-only, so they stay no-ops on any chat thread.
-        if (intent.kind === "reply" && currentThread && currentThread.source === "messages") {
-          if (textArea) textArea.input.focus();
+        if (intent.kind === "reply" && currentThread && UNSENT_BOX_SOURCES.indexOf(currentThread.source) >= 0) {
+          focusMessageBox();
           break;
         }
         if (!targetCanSend()) break;
@@ -547,7 +561,52 @@
     try {
       const res = await getJSON("/api/actions/failures");
       actionFailureCursor = (res && res.cursor) || "";
+      showHeld(res);
     } catch (err) { console.warn("Bento: seeding action failures failed", err); }
+  }
+
+  function showHeld(res) {
+    heldActions = (res && res.held) || [];
+    renderHeld();
+    listRowEls().forEach(function (row, i) { if (pageThreads[i]) drawHeldOnRow(row, pageThreads[i]); });
+  }
+
+  // A reaction lands within seconds or is held, so look every 3 seconds for a while after one. The latest restarts
+  // the clock; once it is up the usual poll takes over.
+  const REACTION_WATCH_MS = 30000;
+  let reactionWatch = null;
+  function watchReaction() {
+    clearInterval(reactionWatch);
+    const until = Date.now() + REACTION_WATCH_MS;
+    reactionWatch = setInterval(function () {
+      if (Date.now() > until) clearInterval(reactionWatch);
+      else {
+        pollActionFailures();
+        // Once sent, a Gmail reaction can't be changed, so its button goes (a2924).
+        const open = currentThread && bentoReactionSet(currentThread.source) === "any" ? [currentThread.thread_id] : [];
+        showServerReactions(open).catch(function (err) { console.warn("Bento: rereading the reactions failed", err); });
+      }
+    }, 3000);
+  }
+
+  // Reactions the source refused and the server took back, or has sent for good: show what the open conversation has
+  // now (a2902). Only the conversation itself draws them, and nothing else rereads it while it stays open.
+  async function showServerReactions(threadIds) {
+    const open = currentThread && currentThread.thread_id;
+    if (!open || threadIds.indexOf(open) === -1) return;
+    const fresh = await getJSON("/api/threads/" + encodeURIComponent(open));
+    if (!currentThread || currentThread.thread_id !== open) return;
+    const byId = new Map((fresh.messages || []).map(function (m) { return [m.message_id, m]; }));
+    const state = function (m) { return JSON.stringify([m.reactions || [], m.react_refusal || ""]); };
+    const changed = (currentThread.messages || []).filter(function (m) {
+      return byId.has(m.message_id) && state(byId.get(m.message_id)) !== state(m);
+    });
+    if (!changed.length) return; // a redraw would close a menu he has open
+    changed.forEach(function (m) {
+      m.reactions = byId.get(m.message_id).reactions;
+      m.react_refusal = byId.get(m.message_id).react_refusal;
+    });
+    setViewMode(viewMode);
   }
 
   // Poll for actions the source refused (server already rolled Bento back); toast and refresh. Covers Gmail
@@ -557,6 +616,7 @@
     try {
       const res = await getJSON("/api/actions/failures?since=" + encodeURIComponent(actionFailureCursor));
       if (res && res.cursor) actionFailureCursor = res.cursor;
+      showHeld(res);
       const failures = ((res && res.failures) || []).filter(function (f) { return !toldActionFailures.has(f.id); });
       failures.forEach(function (f) { toldActionFailures.add(f.id); });
       if (failures.length) {
@@ -567,7 +627,12 @@
             : "Couldn't apply " + n + " " + (n === 1 ? "action" : "actions") + " — restored.",
           "danger"
         );
-        loadThreads();
+        const relabels = failures.filter(function (f) { return f.action === "relabel" || f.action === "delabel"; });
+        await showServerLabels(relabels.map(function (f) { return f.thread_id; }));
+        const reacts = failures.filter(function (f) { return f.action === "react"; });
+        // Refused labels and reactions are put right where they show, and loadThreads would leave a search.
+        if (!searchMode || relabels.length + reacts.length < n) loadThreads();
+        await showServerReactions(reacts.map(function (f) { return f.thread_id; }));
       }
     } catch (err) { console.warn("Bento: action-failure poll failed", err); }
   }
@@ -592,7 +657,7 @@
         // Flip the still-showing optimistic bubble to its failed state (a2795 M19), then toast. A maybe_sent
         // one reads "Check first: …", never "Couldn't send", and its button says Open, not Retry (a2828).
         markPendingSendFailed(d.id, d.result, d.maybe_sent);
-        if (d.source === "messages") { // Retry and Edit sit under the text itself, not in the mail editor
+        if (d.source === "messages" && !bentoIsNewChat(d.thread_id)) { // Retry and Edit sit under the text itself, not in the mail editor
           showToast(bentoSendTrouble(d.maybe_sent, d.result), "danger");
           return;
         }
@@ -601,6 +666,7 @@
           onClick: function () { openDraftById(d.id); },
         });
       });
+      loadDrafts(); // a send that went out, or came back, changes what the Drafts row counts
     } catch (err) { console.warn("Bento: send-failure poll failed", err); } finally { sendPollRunning = false; }
   }
 

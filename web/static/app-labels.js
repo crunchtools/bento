@@ -66,27 +66,6 @@
     return "pf-m-purple";
   }
 
-  // Build one PatternFly label chip for a label object. Name/path are set as
-  // text (safe); colour only ever reaches the DOM as an allowlisted class: prefer
-  // the label's own #rrggbb mapped via the allowlist ("" is a valid grey answer),
-  // else a stable hash of its path/name into LABEL_COLOR_CLASSES.
-  function labelChip(label) {
-    let cls = hexToColorClass(label && label.color);
-    if (cls === null) {
-      const key = (label && (label.path || label.name)) || "";
-      let h = 0;
-      for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
-      cls = LABEL_COLOR_CLASSES[h % LABEL_COLOR_CLASSES.length];
-    }
-    const chip = el("span", "pf-v6-c-label pf-m-compact" + (cls ? " " + cls : ""));
-    const content = el("span", "pf-v6-c-label__content");
-    content.appendChild(el("span", "pf-v6-c-label__text", label.name || label.path || "(label)"));
-    chip.appendChild(content);
-    // .title is a property assignment (not HTML parsing) -> safe for arbitrary text.
-    if (label.path) chip.title = label.path;
-    return chip;
-  }
-
   // A round coloured dot marking a row's account, using the account's own colour (from the
   // nav); the full account name/address is the hover title. A deterministic hash is the
   // fallback colour for an account not yet in the nav. Gmail-style: a dot, not a chip.
@@ -118,17 +97,6 @@
     for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
     return h;
   }
-  // The sender palette with every in-use account colour removed, so no participant can look like an
-  // account (Prime's rule). Falls back to the full palette if filtering would empty it.
-  function senderPalette() {
-    const accts = (nav.accounts || []).map(function (a) { return accountColor(a.address); });
-    const pal = SENDER_PALETTE.filter(function (c) {
-      return !accts.some(function (ac) {
-        return /^#[0-9a-fA-F]{6}$/.test(ac) && _colorClose(c, ac);
-      });
-    });
-    return pal.length ? pal : SENDER_PALETTE;
-  }
   // Scott's own message in a thread: chat sources (Slack, Messages) mark it from_address='self';
   // Gmail's own sent message carries his account address as the sender. Those get the ACCOUNT
   // colour, not a sender hue.
@@ -143,7 +111,15 @@
     if (isOwnMessage(m, account)) return accountColor(account);
     const key = ((m.from_address && m.from_address !== "self")
       ? m.from_address : (m.from_name || "")).trim().toLowerCase() || "?";
-    const pal = senderPalette();
+    // The sender palette with every in-use account colour removed, so no participant can look like an
+    // account (Prime's rule). Falls back to the full palette if filtering would empty it.
+    const accts = (nav.accounts || []).map(function (a) { return accountColor(a.address); });
+    const filtered = SENDER_PALETTE.filter(function (c) {
+      return !accts.some(function (ac) {
+        return /^#[0-9a-fA-F]{6}$/.test(ac) && _colorClose(c, ac);
+      });
+    });
+    const pal = filtered.length ? filtered : SENDER_PALETTE;
     return pal[_hashStr(key) % pal.length];
   }
 
@@ -205,11 +181,29 @@
   }
 
   // A chips container for a list of label objects. Returns an element (possibly
-  // empty; CSS hides :empty).
+  // empty; CSS hides :empty). Each chip is built inline (SECURITY-SENSITIVE): name/path
+  // are set as text (safe); colour only ever reaches the DOM as an allowlisted class:
+  // prefer the label's own #rrggbb mapped via the allowlist ("" is a valid grey answer),
+  // else a stable hash of its path/name into LABEL_COLOR_CLASSES.
   function labelChipRow(labelList) {
     const wrap = el("div", "bento-chips");
     (labelList || []).forEach(function (l) {
-      if (l && l.id != null) wrap.appendChild(labelChip(l));
+      if (l && l.id != null) {
+        let cls = hexToColorClass(l && l.color);
+        if (cls === null) {
+          const key = (l && (l.path || l.name)) || "";
+          let h = 0;
+          for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+          cls = LABEL_COLOR_CLASSES[h % LABEL_COLOR_CLASSES.length];
+        }
+        const chip = el("span", "pf-v6-c-label pf-m-compact" + (cls ? " " + cls : ""));
+        const content = el("span", "pf-v6-c-label__content");
+        content.appendChild(el("span", "pf-v6-c-label__text", l.name || l.path || "(label)"));
+        chip.appendChild(content);
+        // .title is a property assignment (not HTML parsing) -> safe for arbitrary text.
+        if (l.path) chip.title = l.path;
+        wrap.appendChild(chip);
+      }
     });
     return wrap;
   }

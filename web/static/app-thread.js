@@ -13,11 +13,6 @@
   // edited or dismissed.
   const bubbledDrafts = new Set();
 
-  // The bubble a Messenger direct reply targets: {smid, snippet} (a2795 M04), or null for a plain reply. Set
-  // by a message card's Reply; shows a "Replying to <snippet>" bar over the inline composer, drives Messenger's
-  // own Reply on that bubble, and is cleared on send, cancel, or leaving the thread.
-  let replyTarget = null;
-
   function setViewMode(mode) {
     // Switching tabs within the same thread keeps the scroll position and which messages are
     // expanded (Prime's spec); a fresh thread open (renderedThreadId differs) takes the defaults.
@@ -43,6 +38,12 @@
     }
   }
 
+  // Draw the conversation on screen again where the reader left it: renderDetailBody alone loses the scroll position
+  // and the open cards (a3041, a3051). One he has closed is drawn when he opens it again, on the account's own tab.
+  function redrawInPlace() {
+    if (currentThread && renderedThreadId === currentThread.thread_id) setViewMode(viewMode);
+  }
+
   // Which message cards are currently expanded, by order, so a re-render (tab toggle, summary
   // landing) can put them back exactly as the reader left them.
   function captureCardOpenState() {
@@ -59,11 +60,12 @@
     }
   }
 
-  // The union of label objects across every message in the open thread.
-  function threadLabelObjects(messages) {
+  // The union of label objects across the open thread: on its messages, and on the conversation itself when the
+  // label sits on a row the page doesn't show, like a chat's hidden list line (a2991).
+  function threadLabelObjects(thread) {
     const seen = new Map();
-    (messages || []).forEach(function (m) {
-      (m.labels || []).forEach(function (l) {
+    (thread.messages || []).concat(thread).forEach(function (held) {
+      (held.labels || []).forEach(function (l) {
         if (l && l.id != null && !seen.has(l.id)) seen.set(l.id, l);
       });
     });
@@ -75,42 +77,42 @@
   function renderDetailLabelsBar() {
     detailLabels.textContent = "";
     if (!currentThread) return;
-    const messages = currentThread.messages || [];
     // Chips only: the duplicate "Labels" link that used to sit here above the toolbar is dropped;
     // label editing lives in the message toolbar's Labels action (in the ⋮ overflow on narrow).
-    const chips = labelChipRow(threadLabelObjects(messages));
+    const chips = labelChipRow(threadLabelObjects(currentThread));
     detailLabels.appendChild(chips);
   }
 
   // --- Gmail-like thread detail ---------------------------------------------
 
-  // A relative-age phrase for a date ("17 hours ago", "just now", "3 days ago"), or "" if the
-  // date doesn't parse. Mirrors Gmail's parenthetical next to the absolute time.
-  function relativeTime(timestamp, fallback) {
-    const d = parseDate(timestamp) || parseDate(fallback);
-    if (!d) return "";
-    let secs = Math.round((Date.now() - d.getTime()) / 1000);
-    const future = secs < 0;
-    secs = Math.abs(secs);
-    const units = [
-      ["year", 31536000], ["month", 2592000], ["day", 86400],
-      ["hour", 3600], ["minute", 60],
-    ];
-    for (let i = 0; i < units.length; i++) {
-      const n = Math.floor(secs / units[i][1]);
-      if (n >= 1) {
-        const phrase = n + " " + units[i][0] + (n === 1 ? "" : "s");
-        return future ? "in " + phrase : phrase + " ago";
-      }
-    }
-    return "just now";
-  }
-
   // The card's right-hand time: "6:05 AM (17 hours ago)". Absolute clock time (today) or a short
   // date (older), plus the relative age in parentheses.
   function cardTimeText(timestamp, fallback) {
     const abs = formatDetailDate(timestamp, fallback);
-    const rel = relativeTime(timestamp, fallback);
+    // A relative-age phrase for the date ("17 hours ago", "just now", "3 days ago"), or "" if the
+    // date doesn't parse. Mirrors Gmail's parenthetical next to the absolute time.
+    let rel;
+    const d = parseDate(timestamp) || parseDate(fallback);
+    if (!d) {
+      rel = "";
+    } else {
+      let secs = Math.round((Date.now() - d.getTime()) / 1000);
+      const future = secs < 0;
+      secs = Math.abs(secs);
+      const units = [
+        ["year", 31536000], ["month", 2592000], ["day", 86400],
+        ["hour", 3600], ["minute", 60],
+      ];
+      rel = "just now";
+      for (let i = 0; i < units.length; i++) {
+        const n = Math.floor(secs / units[i][1]);
+        if (n >= 1) {
+          const phrase = n + " " + units[i][0] + (n === 1 ? "" : "s");
+          rel = future ? "in " + phrase : phrase + " ago";
+          break;
+        }
+      }
+    }
     return rel ? abs + " (" + rel + ")" : abs;
   }
 
@@ -375,14 +377,15 @@
     if (!smid) return;
     const prev = m.reactions;
     m.reactions = remove ? bentoRemoveReaction(m.reactions, emoji)
-      : bentoAddReaction(m.reactions, emoji, m.source === "slack");
-    renderDetailBody();
+      : bentoAddReaction(m.reactions, emoji, BENTO_REACTIONS_KEPT.indexOf(m.source) >= 0 ? BENTO_REACTIONS[m.source] : null);
+    redrawInPlace();
     postJSON("/api/messenger/react", { thread_id: currentThread.thread_id, source_message_id: smid, emoji: emoji, remove: remove })
+      .then(watchReaction)
       .catch(function (err) {
         console.warn("Bento: react failed", err);
         m.reactions = prev;
-        renderDetailBody();
-        showToast(remove ? "Couldn't remove that reaction." : "Couldn't add that reaction.", "danger");
+        redrawInPlace();
+        showToast(err.reason || (remove ? "Couldn't remove that reaction." : "Couldn't add that reaction."), "danger");
       });
   }
 
@@ -507,7 +510,7 @@
   // Inline photos attached to a message (Google Messages SMS/RCS images). Each entry is
   // { id, mime, url } where url is a same-origin Bento endpoint serving the image bytes. The url is
   // set via img.src (a DOM property, never innerHTML) and the bytes stay private — never logged.
-  // Renders nothing when the message has no photos.
+  // Each opens at its full size in a new tab. Renders nothing when the message has no photos.
   function renderPhotos(m, host) {
     const photos = (m && m.photos) || [];
     if (!photos.length) return;
@@ -518,8 +521,15 @@
       const img = el("img", "bento-msg__photo");
       img.src = p.url; // same-origin media endpoint; set as a property, never innerHTML
       img.loading = "lazy";
-      img.alt = "Photo"; // no caption text available
-      gallery.appendChild(img);
+      img.alt = p.name || "Photo";
+      // A Slack picture is also a file, not listed again below, so it opens as that file; any other opens full size.
+      const open = el("a", "bento-msg__photolink");
+      open.href = p.opens || p.url;
+      open.target = "_blank";
+      open.rel = "noopener noreferrer";
+      open.title = p.name || "Open picture";
+      open.appendChild(img);
+      gallery.appendChild(open);
     }
     if (gallery.childNodes.length) host.appendChild(gallery);
   }
@@ -575,6 +585,9 @@
     slack: ["👍", "❤️", "😂", "🎉", "👀", "✅"],
     linkedin: ["👍", "❤", "👏", "😂", "😮", "😊"],
   };
+  // Where he can have several on one message: another pick takes the place of these only, and one he put on there that
+  // Bento can't pick stays.
+  const BENTO_REACTIONS_KEPT = ["slack", "linkedin"];
 
   // Whether Bento can offer a react picker for this source: a fixed quick set (the chat sources) or a free
   // single-emoji input where the source takes any emoji (Gmail, reaction_set "any"). A source declaring react
@@ -677,6 +690,10 @@
   // One message card. Earlier messages in a multi-message thread start collapsed (a single line:
   // sender · snippet · date) and expand on click; the newest stays open.
   function renderMessageCard(m, expanded, summaryMode) {
+    // A chat message (Slack/Messages/Messenger/LinkedIn) always renders expanded: a chat log reads as
+    // a run of open bubbles, not a stack of collapsed preview lines. Keyed off the source predicate,
+    // never a single source literal, so every chat mirror behaves the same (bento#48 is the fuller view).
+    if (bentoIsChatSource(m.source)) expanded = true;
     const card = el("div", "bento-msg" + (expanded ? " is-open" : " is-collapsed"));
 
     const head = el("div", "bento-msg__head");
@@ -684,8 +701,8 @@
 
     const idblock = el("div", "bento-msg__idblock");
     const nameRow = el("div", "bento-msg__namerow");
-    const name = (m.from_name || "").trim();
     const addr = (m.from_address || "").trim();
+    const name = (m.from_name || "").trim() || (addr === "self" ? selfIdent.name || "me" : "");
     nameRow.appendChild(el("span", "bento-msg__name", name || addr || "(unknown sender)"));
     // Chat sources have no email addresses; from_address is only ever the internal "self" marker (or
     // a phone number for Messages), so never render it as an address (it would show "<self>" on
@@ -750,7 +767,7 @@
     // "any"). A source that declares react native but offers neither stays hidden. A bubble Bento can't yet
     // react to (a list preview) is greyed with its reason (bentoControlReason, runtime).
     if (bentoCapability(m.source, "react").tier !== "n/a" && bentoReactsHere(m.source)) {
-      const noReact = bentoControlReason(m.source, "react", m.message_id);
+      const noReact = m.react_refusal || bentoControlReason(m.source, "react", m.message_id);
       if (noReact) right.appendChild(greyedIcon("react", "React", noReact));
       else {
         picker = reactionPicker(m);
@@ -765,15 +782,20 @@
       right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
         if (!currentThread) return;
         if (m.source === "messenger" || m.source === "messages" || m.source === "linkedin") {
-          replyTarget = { tid: currentThread.thread_id,
-            smid: bareMessageId(m),
-            snippet: (m.snippet || (m.body_text || "").slice(0, 80) || "").trim() };
-          renderDetailBody();
-          focusChatComposer();
+          replyInBox(currentThread.thread_id, { smid: bareMessageId(m), snippet: messageSnippet(m) });
         } else {
-          openEditor("reply", currentThread.thread_id);
+          // Slack's Reply goes in this message's own thread (a2910); mail's answers the conversation's latest.
+          openEditor("reply", currentThread.thread_id, m.source === "slack" ? m.message_id : "");
         }
       }));
+    }
+    // Forward on a chat: a new message with this one's text, to whoever he picks (B6, a2915). Mail has it under the thread.
+    if (isChat && bentoCapability(m.source, "new_message").tier !== "n/a") {
+      right.appendChild(!/^\s*(\(no body captured\)\s*)?$/.test(m.body_text || "") // the server's word for no text at all
+        ? cardIcon(svgIcon("forward"), "Forward", function () {
+          if (currentThread) openEditor("forward", currentThread.thread_id, m.message_id);
+        })
+        : greyedIcon("forward", "Forward", "This message has no text to forward"));
     }
     right.appendChild(greyedIcon("more", "More", "Bento has no other actions for a single message"));
     head.appendChild(right);
@@ -799,21 +821,41 @@
       bodyWrap.appendChild(quote);
     }
     const tiles = bentoMediaTiles(m, bentoMessengerThreadUrl(currentThread));
-    if (!tiles.length || !bentoIsAttachmentLine(m.body_text)) {
-      if (summaryMode) renderSummaryBody(m, bodyWrap);
-      else renderMessageBody(m, bodyWrap);
+    const pictured = bentoPhotoLines(m);
+    const onlyPictures = pictured.message !== m && !pictured.message.body_text;
+    if (!onlyPictures && (!tiles.length || !bentoIsAttachmentLine(m.body_text))) {
+      if (summaryMode) renderSummaryBody(pictured.message, bodyWrap);
+      else renderMessageBody(pictured.message, bodyWrap);
     }
     if (tiles.length) tiles.forEach(function (tile) { bodyWrap.appendChild(mediaTile(tile)); });
     else renderPhotos(m, bodyWrap);
-    // Each attached file by name; a PDF or picture opens in a new tab, anything else downloads.
-    if (m.files && m.files.length) {
+    for (let i = 0; i < pictured.missing; i++) {
+      bodyWrap.appendChild(mediaTile({ kind: "photo", label: "Photo", detail: "Open in LinkedIn", url: bentoLinkedinThreadUrl(currentThread), thumb: "" }));
+    }
+    // Each attached file by name; a PDF or picture opens in a new tab, anything else downloads. A message drawn as
+    // tiles has one for each file already.
+    if (m.files && m.files.length && !tiles.length) {
       const files = el("div", "bento-msg__files");
       m.files.forEach(function (f) {
-        if (!f.url) { // the message was too big for Bento to hold its files
-          files.appendChild(el("span", "bento-msg__file", f.name + " (too big for Bento; open in Gmail)"));
+        const site = f.link || bentoLinkedinThreadUrl(currentThread);
+        if (!f.url && site) { // Bento hasn't this chat file's contents (yet, or it is too big or kept elsewhere)
+          const there = el("a", "bento-msg__file", f.name + " (opens in " + (f.link ? "Slack" : "LinkedIn") + ")");
+          there.href = site;
+          there.target = "_blank";
+          there.rel = "noopener noreferrer";
+          files.appendChild(there);
           return;
         }
-        const link = el("a", "bento-msg__file", f.name);
+        const size = f.size ? " (" + f.size + ")" : "";
+        if (!f.url && m.source === "messages") { // too big for Bento, or not handed over by the page (yet)
+          files.appendChild(el("span", "bento-msg__file", f.name + size + ": open Google Messages to get it"));
+          return;
+        }
+        if (!f.url) { // the message was too big for Bento to hold its files
+          files.appendChild(el("span", "bento-msg__file", f.name + " (too big for Bento; open in " + (m.source === "slack" ? "Slack" : "Gmail") + ")"));
+          return;
+        }
+        const link = el("a", "bento-msg__file", f.name + size);
         link.href = f.url;
         link.target = "_blank";
         link.rel = "noopener";
@@ -980,6 +1022,8 @@
     left.appendChild(back);
     const tid = currentThread && currentThread.thread_id;
     function act(icon, label, fn, cls, reason) {
+      // cardIcon(svgIcon(...)) is the shared button builder the list bulk toolbar (app-inbox.js) also uses;
+      // both draw their icon + wording from the shared BENTO_ACTIONS descriptors so the two can't drift (a2885).
       const b = cardIcon(svgIcon(icon), label, fn);
       // Capability contract (#10): an inert action (fn == null) is shown greyed with a SPECIFIC reason,
       // never as a live button that silently swallows the click. PatternFly styles [disabled] as greyed,
@@ -995,18 +1039,18 @@
     }
     function openLabels(e) {
       const anchor = e && (e.currentTarget || (e.target && e.target.closest("button")));
-      if (currentThread) openLabelPicker(currentThread.messages || [], function () {
-        renderDetailLabelsBar(); renderDetailBody();
-      }, { anchor: anchor, account: currentThread.account || "" });
+      if (!currentThread) return;
+      // One target: the open conversation, seeded from the labels already on screen. The picker
+      // redraws the row and the chips here as soon as a change is applied.
+      openLabelPicker([{
+        thread_id: currentThread.thread_id,
+        account: currentThread.account || "",
+        labels: threadLabelObjects(currentThread),
+      }], { anchor: anchor, account: currentThread.account || "" });
     }
     // One email-shaped toolbar for every source. Archive, Delete (trash), Mark unread, Snooze, Move to
     // and Labels all apply to Slack and Messages too — Bento applies them locally and (for Gmail)
-    // mirrors them out. The only Slack-specific affordance is the web permalink, folded into the
-    // right-hand "Open in …" button below; Messages has no link out.
-    const slackPermalink = currentThread && (currentThread.source === "slack" ||
-      (currentThread.messages || []).some(function (m) { return m && m.source === "slack"; }))
-      ? (currentThread.messages || []).map(function (m) { return m && m.permalink; }).find(Boolean)
-      : null;
+    // mirrors them out.
     // The thread's source decides which actions are real: spam and Open-in-Gmail are Gmail (email) only.
     const threadSource = (currentThread && (currentThread.source
       || (currentThread.messages || []).map(function (m) { return m && m.source; }).find(Boolean))) || "gmail";
@@ -1019,7 +1063,7 @@
       || (currentThread.messages || []).map(function (m) { return m && m.chip; }).find(Boolean))) || "";
     const isSlackChannel = threadSource === "slack" && threadChip.charAt(0) === "#";
     // Primary actions: always visible, even on the narrowest phone (Gmail-app style).
-    left.appendChild(act("archive", "Archive", function () {
+    left.appendChild(act(BENTO_ACTIONS.archive.icon, BENTO_ACTIONS.archive.label, function () {
       if (tid) { doThreadAction("archive", [tid]); exitThread(); }
     }));
     // ``appSettings`` is a cross-file global in the browser; guard with typeof so the toolbar also renders
@@ -1028,7 +1072,7 @@
     // The conversation's display name, to name it in the confirm modal ("Delete chat with <name> …").
     const threadTitle = ((currentThread && (currentThread.title || currentThread.subject)) || "").trim();
     const del = bentoDeleteControl(threadSource, bentoMirrorOn(threadSource, settings), threadTitle);
-    left.appendChild(act("delete", del.label, function () {
+    left.appendChild(act(BENTO_ACTIONS.delete.icon, del.label, function () {
       if (!tid) return;
       // A reversible local trash goes straight through; the irreversible Messenger "Delete chat" takes an
       // in-page confirm whose red button arms this one mirror to run live (M24).
@@ -1046,7 +1090,7 @@
     const readVerb = (listRow || currentThread || {}).unread && !isSlackChannel ? "read" : "unread";
     // Mark unread is live on everything except a Slack channel: Slack reports read state only for DMs and
     // group DMs, so a channel's unread can't be driven back (item 6) -- grey it with a reason, never hide it.
-    left.appendChild(act(readVerb, "Mark " + readVerb,
+    left.appendChild(act(BENTO_ACTIONS[readVerb].icon, BENTO_ACTIONS[readVerb].label,
       isSlackChannel ? null : function () {
         if (tid) { doThreadAction(readVerb, [tid]); exitThread(); }
       },
@@ -1066,15 +1110,15 @@
     // (Messenger, LinkedIn) is greyed with the plugin's own reason rather than offering the picker. The reason
     // is "" for a source that does take labels, so the controls stay live (spec 003 §4.3, S10/D2).
     const orgReason = bentoCapability(threadSource, "label").reason;
-    // "Move to Inbox" (unarchive) shows only in the Archived view, for a source whose unarchive action is not
-    // n/a (every source today), reading the declaration, never a source list (spec 003 §4.3, S10/D2).
-    const canUnarchive = isArchivedView() && bentoCapability(threadSource, "unarchive").tier !== "n/a";
+    // "Move to Inbox" (unarchive) shows only in the Archived and Trash views, for a source whose unarchive action is
+    // not n/a (every source today), reading the declaration, never a source list (spec 003 §4.3, S10/D2).
+    const canUnarchive = (isArchivedView() || isTrashView()) && bentoCapability(threadSource, "unarchive").tier !== "n/a";
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
       ...(canUnarchive ? [{ icon: "inbox", label: "Move to Inbox", fn: function () {
         if (tid) { doThreadAction("unarchive", [tid]); exitThread(); }
       } }] : []),
-      { icon: "spam", label: "Report spam", reason: spamCtl.reason,
+      { icon: BENTO_ACTIONS.spam.icon, label: BENTO_ACTIONS.spam.label, reason: spamCtl.reason,
         fn: spamCtl.active ? function () {
           if (!tid) return;
           // Gmail's spam is reversible and goes straight through; the Messenger e2ee report takes the in-page
@@ -1085,12 +1129,12 @@
             onConfirm: function () { doThreadAction("spam", [tid], undefined, { confirmLive: true }); exitThread(); },
           });
         } : null },
-      { icon: "snooze", label: "Snooze", fn: function () { if (tid) openSnoozePicker([tid]); } },
+      { icon: BENTO_ACTIONS.snooze.icon, label: BENTO_ACTIONS.snooze.label, fn: function () { if (tid) openSnoozePicker([tid]); } },
       // Add to tasks is not built yet: greyed with the specific reason, not a bare "not available".
       { icon: "tasks", label: "Add to tasks", fn: null, reason: "Gmail Tasks isn't connected to Bento" },
-      { icon: "move", label: "Move to", reason: orgReason,
+      { icon: BENTO_ACTIONS.move.icon, label: BENTO_ACTIONS.move.label, reason: orgReason,
         fn: orgReason ? null : function () { if (tid) doMoveTo([tid]); } },
-      { icon: "label", label: "Labels", reason: orgReason, fn: orgReason ? null : openLabels }
+      { icon: BENTO_ACTIONS.label.icon, label: BENTO_ACTIONS.label.label, reason: orgReason, fn: orgReason ? null : openLabels }
     ];
     secondary.forEach(function (it) {
       left.appendChild(act(it.icon, it.label, it.fn, "bento-mtoolbar__secondary", it.reason));
@@ -1111,16 +1155,17 @@
       right.appendChild(next);
     }
     right.appendChild(act("print", "Print", function () { window.print(); }, "bento-mtoolbar__secondary"));
-    // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens its web permalink, Messenger opens
-    // the conversation on messenger.com (/e2ee/t/<id> for an encrypted chat, /t/<id> otherwise), LinkedIn
+    // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens the conversation in its web client, Messenger opens
+    // the conversation on messenger.com (see bentoMessengerThreadUrl for which address), LinkedIn
     // opens the conversation on linkedin.com (/messaging/thread/<id>/); Google Messages has no
     // link to give (a second tab can break its pairing), so the extension brings the open one forward.
     const gmailUrl = isGmailThread ? gmailThreadUrl(currentThread) : "";
+    const slackUrl = bentoSlackThreadUrl(currentThread);
     const messengerUrl = bentoMessengerThreadUrl(currentThread);
     const linkedinUrl = bentoLinkedinThreadUrl(currentThread);
     right.appendChild(
-      slackPermalink
-        ? act("openNew", "Open in Slack", function () { window.open(slackPermalink, "_blank", "noopener"); },
+      slackUrl
+        ? act("openNew", "Open in Slack", function () { window.open(slackUrl, "_blank", "noopener"); },
           "bento-mtoolbar__secondary")
         : gmailUrl
           ? act("openNew", "Open in Gmail", function () { window.open(gmailUrl, "_blank", "noopener"); },
@@ -1254,59 +1299,79 @@
       });
   }
 
+  // What ``thread``'s site is called, and the actions on it that it hasn't taken yet, a line each.
+  function heldOn(thread) {
+    const descriptor = (BENTO_SOURCES || {})[thread.source];
+    const label = (descriptor && descriptor.label) || "the site";
+    return { label: label, lines: bentoHeldLines(heldActions, thread.thread_id, label) };
+  }
+
+  // The actions on the open conversation that its site hasn't taken yet, above the messages so they stay in view.
+  function renderHeld() {
+    const box = document.getElementById("detail-held");
+    if (!box) return;
+    const lines = currentThread ? heldOn(currentThread).lines : [];
+    box.textContent = "";
+    lines.forEach(function (line) { box.appendChild(el("p", "bento-held__line", line)); });
+    box.hidden = !lines.length;
+  }
+
   function renderDetailBody() {
-    // The box is drawn anew below: he keeps typing where he was, whatever made the thread redraw.
-    const typing = textArea && document.activeElement === textArea.input
-      ? { tid: textArea.tid, from: textArea.input.selectionStart, to: textArea.input.selectionEnd } : null;
-    detailContent.textContent = "";
+    renderHeld();
+    // The box he types in stays on the page, and the rest is drawn anew above it (a2915).
+    const box = messageBoxToKeep();
+    Array.from(detailContent.childNodes).forEach(function (node) { if (node !== box) node.remove(); });
     detailFrames = [];
     if (!currentThread) return;
 
+    const body = document.createDocumentFragment();
     const messages = currentThread.messages || [];
     if (messages.length === 0) {
-      detailContent.appendChild(el("p", "bento-note", "This thread has no messages."));
+      detailContent.insertBefore(el("p", "bento-note", "This thread has no messages."), box);
       return;
     }
 
     // One card per message, oldest first (newest at the bottom), drawn the same email shape for every
-    // source: only the newest message stays expanded, the rest collapse to their preview line. Slack's
-    // channel/DM members ride each message's "to …" header line, so there is no separate participants
-    // row above the thread. (A chat-log view that expands the whole history is later work, bento#48.)
+    // source. On mail, only the newest message passed here stays expanded and the rest collapse to a
+    // preview line; a chat conversation overrides that in renderMessageCard and keeps every message
+    // expanded (a2890), reading as a run of bubbles. Slack's channel/DM members ride each message's
+    // "to …" header line, so there is no separate participants row above the thread.
     const summaryMode = viewMode === "summary";
     // Long threads load the newest page; a "Load older" control at the top pages the rest in on
     // demand (older messages collapsed, like Gmail), keeping the reader's scroll position put.
-    if (currentThread.older_cursor) detailContent.appendChild(loadOlderControl());
+    if (currentThread.older_cursor) body.appendChild(loadOlderControl());
     const lastIndex = messages.length - 1;
     messages.forEach(function (m, i) {
-      detailContent.appendChild(renderMessageCard(m, i === lastIndex, summaryMode));
+      body.appendChild(renderMessageCard(m, i === lastIndex, summaryMode));
     });
 
     // Footer. Messenger and LinkedIn get an INLINE chat composer at the bottom of the thread, plus any
     // optimistic pending bubbles not yet reconciled with a harvested one (a2795 live-QE #14/#1, a2820). Gmail
     // and Slack keep the email-shaped Reply/Forward pills (Slack still posts via its own tab through the
-    // overlay, and shows the same bubble until the message comes back: a2805). Google Messages has its own message box (app-texts.js).
+    // overlay, and shows the same bubble until the message comes back: a2805). Google Messages has its own (app-texts.js).
     const source = (messages[0] && messages[0].source) || currentThread.source;
     if (source === "messenger" || source === "linkedin") {
       restoreFailedSends(currentThread.thread_id);
-      drawPending(source, messages);
-      detailContent.appendChild(chatComposer());
+      drawPending(source, messages, body);
+      if (!box) body.appendChild(chatComposer(currentThread.thread_id));
     } else if (source === "messages") {
-      detailContent.appendChild(textComposer(currentThread.thread_id, messages));
-      if (typing && typing.tid === currentThread.thread_id) {
-        textArea.input.focus();
-        textArea.input.setSelectionRange(typing.from, typing.to);
-      }
+      if (!box) body.appendChild(textComposer(currentThread.thread_id));
+      const tid = currentThread.thread_id;
+      textSends[tid] = textSendsToShow(textSends[tid] || [], messages); // those that have arrived are done with
+      drawTextSends(tid);
     } else if (bentoCapability(source, "reply").tier !== "n/a") {
-      drawPending(source, messages); // a Slack reply on its way
-      detailContent.appendChild(bottomReplyPills(source));
+      drawPending(source, messages, body); // a Slack reply on its way
+      body.appendChild(bottomReplyPills(source));
     }
+    detailContent.insertBefore(body, box);
+    if (box) messageBox.redraw();
   }
 
   // The open thread's sends that aren't among its messages yet, drawn after them; the others are done with.
-  function drawPending(source, messages) {
+  function drawPending(source, messages, body) {
     const stillPending = bentoPendingToShow(pendingByThread[currentThread.thread_id] || [], messages);
     pendingByThread[currentThread.thread_id] = stillPending;
-    stillPending.forEach(function (p) { detailContent.appendChild(pendingBubble(p, source)); });
+    stillPending.forEach(function (p) { body.appendChild(pendingBubble(p, source)); });
   }
 
   // A reply sent from the full editor, shown in its thread at once (a2805).
@@ -1314,6 +1379,7 @@
     const entry = { id: "pending:draft-" + draft.id, draftId: draft.id, body: draft.body, ts: Date.now() / 1000 };
     const others = (pendingByThread[draft.thread_id] || []).filter(function (p) { return p.draftId !== draft.id; });
     pendingByThread[draft.thread_id] = others.concat(entry); // sent again after a failure: one bubble, not two
+    bubbledDrafts.add(draft.id);
     if (!currentThread || currentThread.thread_id !== draft.thread_id) return;
     renderDetailBody();
     detailContent.scrollTop = detailContent.scrollHeight;
@@ -1347,12 +1413,12 @@
       actions.appendChild(pendingSendAction("Edit", function () {
         openDraftById(p.draftId);
         removePending(p); // the editor owns the draft now
-        renderDetailBody();
+        redrawInPlace();
       }));
       actions.appendChild(pendingSendAction("Dismiss", function () {
-        discardChatDraft(p.draftId).catch(function (e) { console.warn("Bento: draft discard failed", e); });
+        discardChatDraft(p.draftId).then(loadDrafts).catch(function (e) { console.warn("Bento: draft discard failed", e); });
         removePending(p);
-        renderDetailBody();
+        redrawInPlace();
       }));
       body.appendChild(actions);
     }
@@ -1379,7 +1445,7 @@
         if (e.draftId === draftId) { e.failed = true; e.why = why || ""; e.maybeSent = !!maybeSent; hit = true; }
       });
     });
-    if (hit && currentThread) renderDetailBody();
+    if (hit) redrawInPlace();
   }
 
   // Put a thread's failed replies back on it after a reload, so the failure stays on the conversation and not only
@@ -1403,91 +1469,14 @@
   function retryPendingSend(p) {
     p.failed = false;
     p.ts = Date.now() / 1000;
-    renderDetailBody();
+    redrawInPlace();
     // maybeSent means the labelled Retry he pressed confirms the resend, so the re-arm carries confirm_resend (a2828).
     retryChatDraft(p.draftId, p.maybeSent).catch(function (err) {
       console.warn("Bento: chat resend failed", err);
       p.failed = true;
       showToast("Still couldn't send that message.", "danger");
-      renderDetailBody();
+      redrawInPlace();
     });
-  }
-
-  // The inline chat composer at the bottom of a Messenger/Slack thread: a growing textarea and Send. Enter
-  // sends, Shift+Enter makes a newline. On send it shows the text at once as a pending bubble, then drives the
-  // draft send; a failure marks that bubble "Not sent". (a2795 live-QE #14.)
-  // Focus the inline composer's textarea (after a message's Reply set a target, a2795 M04).
-  function focusChatComposer() {
-    const ta = detailContent && detailContent.querySelector(".bento-chatcompose__input, .bento-textbox__input");
-    if (ta && typeof ta.focus === "function") ta.focus();
-  }
-
-  // Put the "Replying to <snippet>" bar in a composer when a bubble is targeted (a2795 M04): shows the quoted
-  // bubble and an × to cancel back to a plain thread reply. Only shown for the thread the target belongs to.
-  function addReplyBar(wrap, tid) {
-    if (replyTarget && replyTarget.tid === tid) {
-      const replyBar = el("div", "bento-chatcompose__replybar");
-      replyBar.appendChild(el("span", "bento-chatcompose__replylabel", "Replying to"));
-      replyBar.appendChild(el("span", "bento-chatcompose__replysnippet", replyTarget.snippet || "message"));
-      const cancel = el("button", "bento-chatcompose__replycancel");
-      cancel.type = "button";
-      cancel.setAttribute("aria-label", "Cancel reply");
-      cancel.appendChild(el("span", "bento-icon", "×"));
-      cancel.addEventListener("click", function () { replyTarget = null; renderDetailBody(); });
-      replyBar.appendChild(cancel);
-      wrap.appendChild(replyBar);
-    }
-  }
-
-  // The bubble this send replies to, if one is targeted in this thread. Taking it clears the bar.
-  function takeReplyTarget(tid) {
-    const target = (replyTarget && replyTarget.tid === tid) ? replyTarget : null;
-    if (target) replyTarget = null;
-    return target;
-  }
-
-  function chatComposer() {
-    const wrap = el("div", "bento-chatcompose");
-    const tid = currentThread && currentThread.thread_id;
-    addReplyBar(wrap, tid);
-    const inputRow = el("div", "bento-chatcompose__row");
-    const ta = el("textarea", "bento-chatcompose__input");
-    ta.rows = 1;
-    ta.placeholder = "Message…";
-    const send = el("button", "pf-v6-c-button pf-m-primary bento-chatcompose__send");
-    send.type = "button";
-    send.appendChild(el("span", "pf-v6-c-button__text", "Send"));
-    function submit() {
-      const text = ta.value.trim();
-      if (!text || !tid) return;
-      ta.value = "";
-      const target = takeReplyTarget(tid);
-      const entry = { id: "pending:" + Date.now(), body: text, ts: Date.now() / 1000 };
-      (pendingByThread[tid] = pendingByThread[tid] || []).push(entry);
-      renderDetailBody();
-      detailContent.scrollTop = detailContent.scrollHeight;
-      sendChatReply(tid, text, target && target.smid).then(function (draftId) {
-        // Keep the draft id on the pending bubble: a delivery failure that comes back later (pollSendFailures)
-        // is matched to this bubble by it, and Retry/Edit act on it (a2795 M19).
-        entry.draftId = draftId;
-        bubbledDrafts.add(draftId);
-      }, function (err) {
-        console.warn("Bento: chat send failed", err);
-        entry.failed = true;
-        entry.draftId = err && err.draftId;
-        if (entry.draftId) bubbledDrafts.add(entry.draftId);
-        showToast("Couldn't send that message.", "danger");
-        renderDetailBody();
-      });
-    }
-    send.addEventListener("click", submit);
-    ta.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
-    });
-    inputRow.appendChild(ta);
-    inputRow.appendChild(send);
-    wrap.appendChild(inputRow);
-    return wrap;
   }
 
   // The Summary tab's body for ONE message: a summary of this message plus a one-line note of its

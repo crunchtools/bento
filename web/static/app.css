@@ -168,6 +168,9 @@ body { margin: 0; }
   --pf-v6-c-page__main-section--PaddingInlineEnd: 0;
   --pf-v6-c-page__main-section--PaddingBlockEnd: 0;
 }
+/* The "N new" pill, at the top of the scrolling list. Its display outranks the UA `[hidden]` rule, so restate that. */
+.bento-new-pill { position: sticky; top: 0; z-index: 5; display: block; margin: 0 auto; }
+.bento-new-pill[hidden] { display: none; }
 
 /* ---- Folder pane (PatternFly sidebar) ----------------------------------- */
 /* Phone-first: the sidebar is an off-canvas drawer, hidden to the inline-start
@@ -604,6 +607,13 @@ body { margin: 0; }
   flex: 0 0 auto;
 }
 .bento-panel__labels:empty { display: none; }
+/* Actions the open conversation's site hasn't taken yet, one line each, between the header and the messages. */
+.bento-held {
+  padding: 0.5rem var(--pf-t--global--spacer--md, 1rem);
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #c7c7c7);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+}
 
 /* Gmail-style detail header: the action row holds the message toolbar full-width (back arrow +
  * actions + "N of M"); the subject block sits below it, above the scrolling messages. */
@@ -804,9 +814,6 @@ body { margin: 0; }
   width: 100%;
 }
 
-/* Greyed, inert folders (Starred/Sent/Drafts/Spam/Trash until backed). */
-.bento-folder--empty { opacity: 0.6; }
-
 /* --- Settings → Accounts rows (clickable row + enable switch). --- */
 .bento-accounts { display: flex; flex-direction: column; gap: 0.5rem; }
 .bento-account-row {
@@ -965,6 +972,9 @@ body { margin: 0; }
 }
 .bento-search-header__clear:hover { color: var(--pf-t--global--text--color--regular, #151515); }
 
+/* "Load more" under the search results (a2988). */
+.bento-load-more { display: flex; justify-content: center; padding-block: 0.75rem; }
+
 /* Platform phrase-search status strip (a2871): one row per source under the search header, each spinning
  * while that source searches its own history and settling to a done/couldn't-reach marker as it reports. */
 .bento-search-strip {
@@ -990,7 +1000,11 @@ body { margin: 0; }
 .bento-search-strip__row--done .bento-search-strip__dot {
   background: var(--pf-t--global--color--status--success--default, #3d7317);
 }
-.bento-search-strip__row--unreachable { font-style: italic; }
+.bento-search-strip__row--unreachable,
+.bento-search-strip__row--unasked,
+.bento-search-strip__row--stored-only { font-style: italic; }
+.bento-search-strip__row--stored-only { color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+.bento-search-strip__unchecked,
 .bento-search-strip__end {
   flex-basis: 100%;
   color: var(--pf-t--global--text--color--subtle, #6a6e73);
@@ -1139,6 +1153,13 @@ body { margin: 0; }
   display: flex; align-items: center; justify-content: space-between;
   gap: 0.5rem; padding: 0.25rem 0.75rem;
   border-block-end: 1px solid var(--pf-t--global--border--color--default, #ededed);
+  /* Gmail-style: pin the action toolbar to the top of the scrolling list pane (.bento-list-section is the
+     scroll container) so the bulk actions stay reachable at any scroll depth, incl. the very bottom. The
+     list sits below the masthead in the page grid, so top:0 (no safe-area-inset-top) is the right offset. */
+  position: sticky;
+  top: 0;
+  z-index: var(--pf-t--global--z-index--md, 300);
+  background: var(--pf-t--global--background--color--primary--default, #ffffff);
 }
 .bento-listbar__left, .bento-listbar__right { display: flex; align-items: center; gap: 0.25rem; }
 .bento-listbar__select { display: inline-flex; align-items: center; gap: 0.1rem; }
@@ -1172,8 +1193,10 @@ body { margin: 0; }
 }
 
 /* ===== Selection, bulk actions, and toasts ========================================= */
-/* A ticked row gets Gmail's selected tint and overrides the read/unread background. */
-.bento-thread.is-selected { background: var(--pf-t--global--background--color--highlight--default, #c2dbff); }
+/* A ticked row gets Gmail's selected tint and overrides the read/unread background, hovered or not.
+   Not PatternFly's highlight token: that is yellow in both themes, and dark-mode text on it is white. */
+.bento-thread.is-selected { background: var(--pf-t--color--blue--20, #b9dafc); }
+.pf-v6-theme-dark .bento-thread.is-selected { background: var(--pf-t--color--blue--70, #003366); }
 .bento-thread__star.is-on { color: #f4b400; }
 
 /* The bulk-action group in the toolbar: hidden until a row is ticked. */
@@ -1284,8 +1307,41 @@ body { margin: 0; }
   font-size: 0.9rem;
 }
 .bento-editor__row .pf-v6-c-form-control { flex: 1 1 auto; }
+.bento-editor__why { margin: -0.3rem 0 0 4.6rem; font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #5f6368); }
+.bento-editor__people { margin-inline-start: 4.6rem; }
+.bento-editor__people-note { margin-inline-start: 0.5rem; font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #5f6368); }
+.bento-editor__people-list { list-style: none; margin: 0.4rem 0 0; padding: 0; max-block-size: 14rem; overflow-y: auto; }
+.bento-editor__person {
+  display: block; inline-size: 100%; padding: 0.4rem 0.5rem; text-align: start; font: inherit; color: inherit;
+  background: none; border: 0; border-radius: 6px; cursor: pointer;
+}
+.bento-editor__person:hover, .bento-editor__person:focus-visible { background: var(--pf-t--global--background--color--secondary--default, #f2f2f2); }
+.bento-editor__person:disabled { opacity: 0.55; cursor: default; background: none; }
+.bento-editor__person-headline { display: block; font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #5f6368); }
 .bento-editor__bodywrap { display: block; }
 .bento-editor__bodywrap textarea { inline-size: 100%; min-block-size: 14rem; resize: vertical; }
+.bento-editor__replying {
+  border-inline-start: 3px solid var(--pf-t--global--border--color--default, #c7c7c7);
+  padding-inline-start: 0.75rem;
+  font-size: 0.9rem;
+}
+.bento-editor__replying[hidden] { display: none; }
+.bento-editor__replying p { margin: 0; }
+.bento-editor__replying-to { color: var(--pf-t--global--text--color--subtle, #5f6368); }
+.bento-editor__replying-text {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
+}
+.bento-editor__forwarded {
+  border-inline-start: 3px solid var(--pf-t--global--border--color--default, #c7c7c7);
+  padding-inline-start: 0.75rem;
+  max-block-size: 16rem;
+  overflow-y: auto;
+  font-size: 0.9rem;
+}
+.bento-editor__forwarded[hidden] { display: none; }
+.bento-editor__forwarded p { margin: 0; }
+.bento-editor__forwarded-note { color: var(--pf-t--global--text--color--subtle, #5f6368); }
+.bento-editor__forwarded-body { margin-block-start: 0.6rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .bento-editor__actions {
   display: flex; align-items: center; gap: 0.5rem;
   margin-block-start: 0.25rem; flex-wrap: wrap;
@@ -1306,14 +1362,16 @@ body { margin: 0; }
 }
 .bento-panel__toolbar .bento-reply-actions { display: none; }
 
-/* AI one-line summary: a slim tinted, collapsible strip under the subject. */
+/* AI one-line summary: a slim tinted, collapsible strip under the subject. Blue, not PatternFly's
+   highlight token: that is yellow in both themes, and dark-mode text on it is white. */
 .bento-summary-strip {
   display: flex; align-items: flex-start; gap: 0.4rem;
   margin-block-start: 0.4rem; padding: 0.35rem 0.6rem;
-  background: var(--pf-t--global--background--color--highlight--default, #e7f1fa);
+  background: var(--pf-t--color--blue--10, #e0f0ff);
   border-inline-start: 3px solid var(--pf-t--global--color--brand--default, #0066cc);
   border-radius: 4px;
 }
+.pf-v6-theme-dark .bento-summary-strip { background: var(--pf-t--color--blue--70, #003366); }
 .bento-summary-strip__toggle {
   flex: 0 0 auto; border: none; background: transparent; cursor: pointer;
   color: var(--pf-t--global--color--brand--default, #0066cc); padding: 0; line-height: 1;

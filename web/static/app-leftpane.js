@@ -53,17 +53,15 @@
     return item;
   }
 
-  // One account's folder row. Only Inbox and All Mail are backed; the rest render greyed
-  // and inert, like Gmail showing an empty Starred/Sent/Trash.
+  // One account's folder row. Every folder opens and reads the same whether or not it holds mail,
+  // Gmail-style: Sent, Trash and All Mail are plain, with no count badge (a2882). A folder is NEVER
+  // muted just because its badge is zero -- the badge now counts unread, so a zero badge means "nothing
+  // new", not "empty", and a folder full of read mail must not look disabled.
   function accountFolderItem(account, f) {
-    // Every folder opens, empty or not (an empty Spam is just empty). An empty system folder is
-    // drawn muted so the full ones stand out.
-    const empty = f.id !== "inbox" && f.id !== "allmail" && !(Number(f.count) || 0);
     const item = el("li", "pf-v6-c-nav__item");
     item.setAttribute("role", "listitem");
     const link = el("button", "pf-v6-c-nav__link");
     link.type = "button";
-    if (empty) link.classList.add("bento-folder--empty");
     const isCurrent =
       !searchMode &&
       selection.kind === "folder" &&
@@ -328,18 +326,30 @@
     return frag;
   }
 
+  // Read the drafts that need him, for the Drafts row, its count and its list. Two reads can overlap and answer out of
+  // order, so only the last one asked for counts: the other put a count back that was no longer true (a2914).
+  let draftsAsked = 0;
   async function loadDrafts() {
+    const asked = ++draftsAsked;
+    let drafts;
     try {
       const res = await getJSON("/api/drafts");
-      draftsNeeding = (res && res.drafts) || [];
+      drafts = (res && res.drafts) || [];
     } catch (err) {
       // Server unreachable: no Drafts row until the next refresh, like the folders on the same failure.
-      draftsNeeding = [];
+      drafts = [];
       console.warn("Bento: /api/drafts unavailable:", err);
     }
-    renderSidebar();
-    if (!draftsView.hidden) renderDraftsList();
-    if (currentThread && restoreFailedSends(currentThread.thread_id)) renderDetailBody();
+    if (asked !== draftsAsked) return;
+    const changed = JSON.stringify(drafts) !== JSON.stringify(draftsNeeding);
+    draftsNeeding = drafts;
+    if (changed) { // it is also read every few seconds, and a redraw takes the keyboard off the sidebar
+      renderSidebar();
+      if (!draftsView.hidden) renderDraftsList();
+    }
+    if (!currentThread) return;
+    restoreUnsent(currentThread.thread_id);
+    if (restoreFailedSends(currentThread.thread_id)) redrawInPlace();
   }
 
   // Why a draft is listed, in Scott's words.
@@ -380,7 +390,7 @@
         }));
       } else if (d.state === "draft") {
         actions.appendChild(draftButton("Discard", function () {
-          return deleteDraft(d.id);
+          return deleteDraft(d.id).then(function (gone) { if (gone) forgetUnsent(d.id); });
         }));
       }
       li.appendChild(actions);
@@ -393,7 +403,7 @@
     btn.type = "button";
     btn.addEventListener("click", function () {
       btn.disabled = true;
-      Promise.resolve(act()).then(loadDrafts, function (err) {
+      Promise.resolve(act()).then(loadDrafts).then(function () { btn.disabled = false; }, function (err) {
         console.warn("Bento: draft " + label + " failed", err);
         btn.disabled = false;
         showToast("Couldn't do that.", "danger");
@@ -584,9 +594,19 @@
     }
   }
 
+  // Clicking Inbox, a folder or a label is a list navigation: it must leave any open conversation
+  // behind. Close the detail pane in place and drop the thread out of the hash (replaceState, not
+  // history.back — a nav click goes to the NEW view, not back to the previous list), so the new
+  // selection's list is what shows and the URL no longer names a thread.
+  function leaveThreadForNav() {
+    closeThreadPane();
+    history.replaceState(null, "", listHash());
+  }
+
   function selectAllInboxes() {
     selection = { kind: "allinboxes" };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();
@@ -595,6 +615,7 @@
   function selectFolder(account, folder) {
     selection = { kind: "folder", account: account, folder: folder };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();
@@ -605,6 +626,7 @@
     // history (every conversation ever, Gmail + Slack), not the windowed per-account list.
     selection = { kind: "label", account: account, id: id, path: path || "" };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();

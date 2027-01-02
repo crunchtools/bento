@@ -39,24 +39,25 @@
     return { field: field, input: input };
   }
 
-  // A per-million price string for a model option, when /api/models supplies pricing. Accepts either a
-  // ready-made `price` string ("$0.10/$0.50 per M") or numeric `price_in`/`price_out` (USD per million
-  // input/output tokens). Returns "" when no price is available (e.g. Vertex models).
-  function modelPrice(m) {
-    if (m && typeof m.price === "string" && m.price.trim()) return m.price.trim();
-    const pin = m && m.price_in, pout = m && m.price_out;
-    if (pin != null && pout != null) {
-      const fmt = function (v) { return "$" + Number(v).toFixed(2); };
-      return fmt(pin) + "/" + fmt(pout) + " per M";
-    }
-    return "";
-  }
-
   // "<name> · <tier> · <price> · <status>" label for a model option from /api/models. Price only when
   // the provider supplies it; "no access" only when the probe says the model isn't callable.
   function modelOptionLabel(m) {
     const tier = m.tier ? " · " + m.tier : "";
-    const price = modelPrice(m);
+    // Per-million price string when /api/models supplies pricing: a ready-made `price` string
+    // ("$0.10/$0.50 per M") or numeric `price_in`/`price_out` (USD per million input/output tokens).
+    // "" when no price is available (e.g. Vertex models).
+    let price;
+    if (m && typeof m.price === "string" && m.price.trim()) {
+      price = m.price.trim();
+    } else {
+      const pin = m && m.price_in, pout = m && m.price_out;
+      if (pin != null && pout != null) {
+        const fmt = function (v) { return "$" + Number(v).toFixed(2); };
+        price = fmt(pin) + "/" + fmt(pout) + " per M";
+      } else {
+        price = "";
+      }
+    }
     const priceStr = price ? " · " + price : "";
     const status = m.status === "available" ? "" : " · no access";
     return (m.name || m.id) + tier + priceStr + status;
