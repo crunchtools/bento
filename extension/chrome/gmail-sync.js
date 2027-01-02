@@ -727,7 +727,10 @@ function draftRequest(req, now) {
         message[2] = [[1, others[0][1], others[0][2] || ""]];
         message[6] = now;
         message[7] = /^re:/i.test(body[4] || "") ? body[4] : "Re: " + (body[4] || "");
-        message[8] = [null, [[0, '<div><p style="font-size:50px;margin-top:0;margin-bottom:0;">' + req.emoji
+        // Escape the emoji into the HTML the same way the name is, even though the server's is_single_emoji
+        // already vets it: defence in depth, so a crafted req.emoji can't inject markup if that ever loosens.
+        message[8] = [null, [[0, '<div><p style="font-size:50px;margin-top:0;margin-bottom:0;">'
+          + req.emoji.replace(/&/g, "&amp;").replace(/</g, "&lt;")
           + '</p><p style="margin-top:10px;margin-bottom:0;">' + name.replace(/&/g, "&amp;").replace(/</g, "&lt;")
           + " reacted via Gmail</p></div>"]], null, null, null, null, 1];
         message[10] = ["^all", "^pfg", "^f_bt", "^f_btns", "^f_cl"];

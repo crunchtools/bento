@@ -1914,8 +1914,10 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
 
   // Play the worker. Ingest Slack's older hit first (independent of the park), then report every submitted
   // account done. A report for an account the server never saw queued is ignored, and the app fires its
-  // per-account POSTs together, so this reports each account as it shows up and loops until the server
-  // calls the whole phrase done -- robust to a submission that lands a beat late (and to the seed's count).
+  // per-account POSTs together, so this reports each account as it shows up and loops until the STRIP has no
+  // spinner left -- not until the server calls the phrase done. The strip now appears before the submits land,
+  // so a slow submit can put an account on the strip after an earlier status looked done; keying off the
+  // running rows keeps reporting until every account that ever appears has settled (robust to a late submit).
   const ingest = await page.request.post("/api/ingest?v=" + v, { data: { account: "slack", source: "slack", messages: [{
     source_message_id: "1700000000.000100", source_thread_id: "DZEBRA", from_name: "Robin", from_address: "", to: "Robin",
     subject: PHRASE + " — found deep in Slack history", body_text: PHRASE + " older match", chip: "DM",
@@ -1928,7 +1930,7 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
         await api("/api/search/report?v=" + v, { account: a.account, query: PHRASE, found: a.account === "slack" ? 1 : 0, done: true });
       }
     }
-    return s.accounts.length > 0 && (await status()).done;
+    return (await page.locator(".bento-search-strip__row--running").count()) === 0;
   }).toBe(true);
 
   // The poll re-fetches the stored search, so the older Slack hit merges into the list; and the Slack strip

@@ -721,6 +721,20 @@ test("a Gmail reaction is the request Gmail's own page sends (recorded live, a29
   assert.deepEqual(answered[1][1][6], [["^io_re"], ["^io_fwd"], ["msg-f:" + dec(M1)]]); // one added, the other taken off
 });
 
+test("a Gmail reaction HTML-escapes the emoji, so a crafted one can't inject markup (defence in depth, r5121100277)", async () => {
+  // The server's is_single_emoji is the real gate; this is defence in depth -- the client escapes the emoji
+  // into the reaction HTML exactly as it escapes the name, so even a crafted req.emoji can't inject markup.
+  const page = signedIn();
+  const r = await react(page, { emoji: "<b>&" });
+  assert.equal(r.ok, true);
+  const [[, [, slots]]] = page.posts[0][1][0];
+  const [message] = slots[1];
+  const html = message[8][1][0][1];
+  assert.match(html, /&lt;b>&amp;/); // < and & escaped the same way the name is (">" needs no escaping)
+  assert.doesNotMatch(html, /<b>/); // the emoji never becomes a live tag
+  assert.deepEqual(message[70], ["<b>&"]); // the reaction payload is data, not HTML, so it is unescaped there
+});
+
 test("a Gmail reaction on his own mail goes to the one he wrote to, by the ids Gmail gave it (a2942)", async () => {
   const mine = [{ thread: T, hex: M1, labels: [], ts: 100, email: "Me@example.com", native: "msg-a:r7", nativeThread: "thread-a:r8" }];
   const page = signedIn({ mail: mine, to: [["bob@example.com", "Bob"]] });

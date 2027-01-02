@@ -720,9 +720,11 @@
       submitWaitMs: 5000,
       getStatus: function (query) { return getJSON("/api/search/status?q=" + encodeURIComponent(query)); },
       refreshThreads: async function () {
-        // Re-read the stored search so platform hits ingested server-side this tick merge in; the server
-        // owns the row merge, so this is a plain re-fetch, not a client-side splice.
-        try { await readSearchResults(q, seq); } catch (e) { void e; }
+        // Re-read the stored search so platform hits ingested server-side this tick merge in; the server owns
+        // the row merge, so this is a plain re-fetch, not a client-side splice. Resolve true only when the read
+        // actually applied: a failed read (throws) or one superseded by a newer from-top read (false) leaves
+        // the merge pending so the loop retries it, instead of swallowing the error and losing the hit.
+        try { return await readSearchResults(q, seq); } catch (e) { void e; return false; }
       },
       renderStrip: function (rows, meta) { searchStripRows = rows; searchStripMeta = meta; applyCurrentView(); },
       sleep: function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); },

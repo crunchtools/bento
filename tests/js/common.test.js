@@ -466,3 +466,77 @@ test("keepsLines: true when every break is drawn, false when a newline is only h
   // An emoji drawn as an IMG contributes its alt text to the line it sits on.
   assert.equal(keepsLines(div(txt("hi "), img("🙂"), br, txt("bye")), ["hi 🙂", "bye"], plain), true);
 });
+
+// --- collect + removalFloor (the shared scrape helpers in common.js, a3073) ---------------------
+// messages.test.js covers the messages-content.js copies; these cover the SHARED common.js exports
+// directly, driving removalFloor with simple stubs so the floor algorithm is tested on its own.
+const { collect, removalFloor } = require("../../extension/chrome/common.js");
+
+test("collect: a row whose extract throws is counted and the rows after it still collect (a3073)", () => {
+  const seen = [];
+  const fails = collect(4, function (i) {
+    if (i === 1) throw new Error("malformed DOM row");
+    return { i: i };
+  }, function (row) { seen.push(row.i); });
+  assert.equal(fails, 1, "the throwing row is counted once, not fatal");
+  assert.deepEqual(seen, [0, 2, 3], "every row after the throw is still collected");
+});
+
+test("collect: a falsy extract is skipped -- neither collected nor counted a failure", () => {
+  const seen = [];
+  const fails = collect(3, function (i) { return i === 1 ? null : { i: i }; }, function (row) { seen.push(row.i); });
+  assert.equal(fails, 0, "a null row is not a failure");
+  assert.deepEqual(seen, [0, 2], "only the truthy rows reach onRow");
+});
+
+const RF_NOW = new Date(2026, 11, 10, 12, 0); // Dec 10 2026, noon local
+const rfTrim = (s) => String(s == null ? "" : s).trim();
+// A clock "H:MM AM/PM" is minute-coarse; "Dec 3" is a day label; anything else ("bad") is unparseable.
+function rfParse(t, now) {
+  if (t === "2:14 PM") return Math.floor(new Date(now.getFullYear(), now.getMonth(), now.getDate(), 14, 14).getTime() / 1000);
+  if (t === "2:30 PM") return Math.floor(new Date(now.getFullYear(), now.getMonth(), now.getDate(), 14, 30).getTime() / 1000);
+  if (t === "Dec 3") return Math.floor(new Date(now.getFullYear(), 11, 3, 0, 0).getTime() / 1000);
+  return null;
+}
+const rfFloor = (rows) => removalFloor(rows, RF_NOW, rfTrim, rfParse);
+
+test("removalFloor: empty, non-array, and all-unparseable lists yield no floor", () => {
+  assert.equal(rfFloor([]), null);
+  assert.equal(rfFloor(undefined), null);
+  assert.equal(rfFloor([{ whenText: "bad" }, { whenText: "bad" }]), null);
+});
+
+test("removalFloor: an all-pinned block has no recency row to anchor it -> null", () => {
+  assert.equal(rfFloor([{ whenText: "2:30 PM", pinned: true }, { whenText: "2:14 PM", pinned: true }]), null);
+});
+
+test("removalFloor: a pinned row is EXCLUDED, not aborting -- the unpinned rows still set the floor", () => {
+  assert.equal(rfFloor([{ whenText: "2:30 PM", pinned: true }, { whenText: "2:14 PM" }]), rfParse("2:14 PM", RF_NOW) + 60);
+});
+
+test("removalFloor: a clock label rounds up a minute; a day label rounds up to the next local midnight", () => {
+  assert.equal(rfFloor([{ whenText: "2:14 PM" }]), rfParse("2:14 PM", RF_NOW) + 60);
+  const nextMidnight = new Date(rfParse("Dec 3", RF_NOW) * 1000);
+  nextMidnight.setHours(0, 0, 0, 0);
+  nextMidnight.setDate(nextMidnight.getDate() + 1);
+  assert.equal(rfFloor([{ whenText: "Dec 3" }]), Math.floor(nextMidnight.getTime() / 1000));
+});
+
+test("removalFloor: an unparseable row is skipped and the earliest rounded floor wins", () => {
+  const rows = [{ whenText: "bad" }, { whenText: "2:30 PM" }, { whenText: "2:14 PM" }];
+  assert.equal(rfFloor(rows), rfParse("2:14 PM", RF_NOW) + 60); // 2:14+60 < 2:30+60, the minimum wins
+});
+
+test("removalFloor: a day-coarse floor clears a 25-hour autumn DST day (no fixed +86400)", () => {
+  const prevTz = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    const now = new Date(2026, 10, 2, 12, 0); // Nov 2 2026, noon
+    const base = Math.floor(new Date(2026, 10, 1, 0, 0).getTime() / 1000); // Nov 1 local midnight
+    const got = removalFloor([{ whenText: "Nov 1" }], now, rfTrim, function (t) { return t === "Nov 1" ? base : null; });
+    assert.equal(got, Math.floor(new Date(2026, 10, 2, 0, 0).getTime() / 1000)); // exactly the next local midnight
+    assert.equal(got - base, 90000); // 25 hours, not a flat 86400
+  } finally {
+    process.env.TZ = prevTz;
+  }
+});

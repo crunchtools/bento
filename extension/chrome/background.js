@@ -660,7 +660,7 @@ function readListInTab(tabId, type, cutoffMs, lookup) {
 async function postInbox(account, read, full) {
   // Every post of this one inbox read -- rows, truth, each category -- carries that read's start (a2985).
   const observedAt = read.observed_at;
-  await postRows(account, read.rows, full, undefined, undefined, undefined, undefined, observedAt);
+  await postRows(account, read.rows, { labelTruth: full, observedAt: observedAt });
   // A full, complete read still posts its truth when empty so the server clears an inbox Gmail
   // emptied; a quick read with nothing new has no truth to add.
   if (!read.ids.length && !full) return;
@@ -703,7 +703,7 @@ async function postInboxFolder(account, read) {
   // older than now) -- the reply carries that capture time as observed_at. view "inbox": the Inbox-folder
   // read is the real inbox (a2985).
   const observedAt = read.observed_at;
-  await postRows(account, read.rows, false, undefined, undefined, undefined, undefined, observedAt);
+  await postRows(account, read.rows, { labelTruth: false, observedAt: observedAt });
   await bentoFetch(INBOX_TRUTH_PATH, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -713,20 +713,22 @@ async function postInboxFolder(account, read) {
   });
 }
 
-// Hand Bento rows from a read, in chunks. ``labelTruth``: a full inbox read's rows carry Gmail's labels as
-// the truth Bento maps into its own labels; a sent read's rows only add messages. ``drafts`` marks a batch
-// as draft mail so the server files it in Drafts rather than Sent. ``source``/``view`` default to a Gmail
-// inbox read, so every existing caller is unchanged; a search read passes its own source and view "search".
-async function postRows(account, rows, labelTruth, drafts, source, view, searchQuery, observedAt) {
+// Hand Bento rows from a read, in chunks. ``opts`` carries the read's shape: ``labelTruth`` -- a full inbox
+// read's rows carry Gmail's labels as the truth Bento maps into its own labels, a sent read's rows only add
+// messages; ``drafts`` marks a batch as draft mail so the server files it in Drafts rather than Sent;
+// ``source``/``view`` default to a Gmail inbox read, so a plain inbox caller passes none of them, while a
+// search read passes its own source and view "search"; ``observedAt`` is the read's start. All optional.
+async function postRows(account, rows, opts) {
+  const o = opts || {};
   for (let i = 0; i < rows.length; i += INGEST_CHUNK) {
     await bentoFetch(INGEST_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       // observedAt is the Gmail read's start (its reply carries it); every chunk of the one read shares it,
       // and sent_at is stamped per POST (a2985).
-      body: JSON.stringify(Object.assign({ account: account, account_name: "", source: source || "gmail",
-        messages: rows.slice(i, i + INGEST_CHUNK), labels: [], view: view || "", gmail_label_truth: labelTruth,
-        drafts: drafts === true, search_query: searchQuery || "" }, causalStamps(observedAt)))
+      body: JSON.stringify(Object.assign({ account: account, account_name: "", source: o.source || "gmail",
+        messages: rows.slice(i, i + INGEST_CHUNK), labels: [], view: o.view || "", gmail_label_truth: o.labelTruth,
+        drafts: o.drafts === true, search_query: o.searchQuery || "" }, causalStamps(o.observedAt)))
     });
   }
 }
@@ -819,7 +821,7 @@ async function syncInboxes(full) {
         const sent = await readListInTab(tabId, "BENTO_READ_SENT", cutoffMs);
         workerDiag("gmail-sent", { account: account, ok: sent.ok === true, error: sent.error || "",
           messages: Array.isArray(sent.rows) ? sent.rows.length : 0 });
-        if (sent.ok) await postRows(account, sent.rows, false, undefined, undefined, undefined, undefined, sent.observed_at);
+        if (sent.ok) await postRows(account, sent.rows, { labelTruth: false, observedAt: sent.observed_at });
         // Draft mail, mirrored read-only into Bento's Drafts folder (one more list request). The diag
         // is content-free: the parser's id-shape tally is FLATTENED into top-level integer keys
         // ("shape_<prefix>") so the server's /api/diag logger prints the prefixes -- it reduces a
@@ -833,7 +835,7 @@ async function syncInboxes(full) {
         workerDiag("gmail-drafts", draftDiag);
         if (drafts.ok) {
           // drafts=true tells the server this batch is drafts, so it files them in Drafts not Sent.
-          await postRows(account, drafts.rows, false, true, undefined, undefined, undefined, drafts.observed_at);
+          await postRows(account, drafts.rows, { labelTruth: false, drafts: true, observedAt: drafts.observed_at });
           // Drafts truth: a complete read is the whole Drafts folder, so the server sets exactly
           // these in and drops what Gmail no longer has (mirrors postInbox's inbox-truth POST).
           await bentoFetch(DRAFTS_TRUTH_PATH, {
@@ -1524,7 +1526,8 @@ async function runSearch(account, query) {
       if (resp && resp.home) bringLinkedinHome(tabId, resp.home, resp.at);
       // The phrase rides along so the server records these as hits for it: a deep-body match the platform
       // found but Bento holds only the preview of must still list (a2966). Over the loopback, never logged.
-      if (rows.length) await postRows(account, rows, false, false, driverId, "search", query, observedAt);
+      if (rows.length) await postRows(account, rows,
+        { labelTruth: false, drafts: false, source: driverId, view: "search", searchQuery: query, observedAt: observedAt });
       // Hits are hits, whatever else the tab said. Without any, only an answer free of an error is a real "0 found".
       if (rows.length) reason = "";
       else if (!resp) reason = "no_answer";
