@@ -610,12 +610,13 @@
   }
 
   // One more page, read from the last offset and appended — not the whole prefix re-read from the top, which would
-  // make paging quadratic. The top re-read (for matches found meanwhile, a2988) is refreshSearch's job; here the
-  // results on screen are stable, and the seq guard drops this append if a refresh has replaced them underneath.
+  // make paging quadratic. The top re-read (for matches found meanwhile, a2988) is the platform poll's / refreshSearch's
+  // job, and it can land between this read and its commit, re-sorting the list (an older platform hit going on top).
+  // So we key off loadSeq only (the search's identity, not the from-top read's seq) and append by thread id, skipping
+  // any row already shown — a shifted window can neither duplicate nor drop a row, and searchLoadingMore always clears.
   async function loadMoreResults() {
     if (searchLoadingMore) return;
     const seq = loadSeq;
-    const mine = ++searchReadSeq;
     const requestedAt = Date.now();
     searchLoadingMore = true;
     searchWanted += SEARCH_PAGE;
@@ -628,16 +629,17 @@
         // The server gives at most 1000 rows at a time.
         const payload = await getJSON("/api/threads?limit=" + Math.min(SEARCH_PAGE - added.length, 1000)
           + "&offset=" + (from + added.length) + "&q=" + encodeURIComponent(searchQuery));
-        if (seq !== loadSeq || mine < searchShownSeq) return; // a newer search, view, or read took over
+        if (seq !== loadSeq) return; // a newer search or clearSearch took over (which resets searchLoadingMore)
         const rows = (payload && payload.threads) || [];
         total = payload.total;
         if (!rows.length) break;
         added = added.concat(rows);
         if (from + added.length >= total) break;
       }
-      if (seq !== loadSeq || mine < searchShownSeq) return;
-      searchShownSeq = mine;
-      searchResults = searchResults.concat(withUnsettledActions(added, requestedAt));
+      if (seq !== loadSeq) return;
+      const shown = new Set(searchResults.map(function (t) { return t.thread_id; }));
+      const fresh = withUnsettledActions(added, requestedAt).filter(function (t) { return !shown.has(t.thread_id); });
+      searchResults = searchResults.concat(fresh);
       searchUnloaded = Math.max(0, total - searchResults.length);
     } catch (err) {
       if (seq !== loadSeq) return;

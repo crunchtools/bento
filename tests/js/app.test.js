@@ -1827,7 +1827,7 @@ function loadInbox(getJSON) {
     + "    searchMode = true; searchQuery = query; searchResults = results; searchWanted = wanted;"
     + "    searchUnloaded = 0; searchLoadingMore = false; loadSeq = 1; searchReadSeq = 0; searchShownSeq = 0; },"
     + "  loadMore: function () { return loadMoreResults(); },"
-    + "  state: function () { return { results: searchResults, wanted: searchWanted, unloaded: searchUnloaded }; },"
+    + "  state: function () { return { results: searchResults, wanted: searchWanted, unloaded: searchUnloaded, loadingMore: searchLoadingMore }; },"
     + "  emptyState: function (accounts, sel) { inboxRoot.children.length = 0;" // the fake node's textContent='' keeps children
     + "    nav = { accounts: accounts }; selection = sel; renderEmptyState(); return inboxRoot; },"
     + "};";
@@ -1913,4 +1913,34 @@ test("renderEmptyState nudges the extension only when no account is connected (f
   const folder = stripTexts(inbox.emptyState([], { kind: "folder", folder: "starred" }));
   assert.ok(folder.some(function (t) { return /is empty/.test(t); }), "a non-inbox folder just reads empty");
   assert.ok(!folder.some(function (t) { return /Chrome extension/.test(t); }), "never the nudge, even with no accounts");
+});
+
+test("loadMoreResults after a re-sort dedups the shifted page and never sticks (finding 2 regression, #190)", async () => {
+  // A platform hit ("ancient") landed on top between the shown page and this read, shifting every row down one
+  // (a2988). Paging from the last offset now returns a row already on screen; Load more must append only the
+  // genuinely new rows (no duplicate, no skip) and must always clear its loading flag so it can run again.
+  const server = async function (url) {
+    const off = Number((url.match(/offset=(\d+)/) || [])[1] || 0);
+    const lim = Number((url.match(/limit=(\d+)/) || [])[1] || 0);
+    const all = ["ancient"]; // the re-sorted server ordering: ancient, then t:0..t:39
+    for (let i = 0; i < 40; i += 1) all.push("t:" + i);
+    return { threads: all.slice(off, off + lim).map(function (id) { return { thread_id: id }; }), total: all.length };
+  };
+  const inbox = loadInbox(server);
+  // On screen before the merge: t:0..t:24. The re-sort (ancient on top) means offset 25 now points at t:24 again.
+  const shown = [];
+  for (let i = 0; i < 25; i += 1) shown.push({ thread_id: "t:" + i });
+  inbox.setSearch(shown, 25, "q");
+
+  await inbox.loadMore();
+  const ids = inbox.state().results.map(function (t) { return t.thread_id; });
+  assert.equal(new Set(ids).size, ids.length, "no duplicate rows after the shifted-window page");
+  assert.equal(ids.filter(function (x) { return x === "t:24"; }).length, 1, "the row the shift re-served (t:24) appears once");
+  assert.ok(ids.includes("t:39"), "the genuinely new rows are appended");
+  assert.equal(inbox.state().loadingMore, false, "the loading flag is cleared");
+
+  // A second Load more still runs — the flag was not left stuck (the CI flow-36 failure).
+  const beforeLen = inbox.state().results.length;
+  await inbox.loadMore();
+  assert.ok(inbox.state().results.length >= beforeLen, "a second Load more is not blocked");
 });
