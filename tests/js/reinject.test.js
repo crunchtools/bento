@@ -40,6 +40,8 @@ function startWorker({ flagged, tabs, lost = 0, live = [], alarms }) {
     tabs: {
       query: (filter, cb) => cb([].concat(filter.url).includes(MESSAGES) ? tabs : [{ id: 99, url: "https://mail.google.com/" }]),
       reload: (id) => seen.reloaded.push(id),
+      update: (id, _props, cb) => { if (cb) cb(); }, // a2976: the startup keep-awake sweep; not what these tests observe
+      onUpdated: { addListener: noop, removeListener: noop },
       sendMessage: (id, _message, cb) => cb(revived.has(id) ? { ok: true } : undefined),
     },
   };

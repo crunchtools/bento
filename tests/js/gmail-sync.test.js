@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts, isInboxHash, inboxFolderCapture, freshInboxFolder } = require("../../extension/chrome/gmail-sync.js");
+const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts, isInboxHash, inboxFolderBucket, inboxFolderCapture, freshInboxFolder, freshInboxFolderUnion, noteInboxLabels } = require("../../extension/chrome/gmail-sync.js");
 
 test("scanLabelCatalog: reads every catalog row, nested paths and empty labels included", () => {
   const row = (id, name, count) => [id, name, null, null, null, null, count, null];
@@ -124,12 +124,63 @@ test("inboxFolderCapture: keeps an inbox fd load, ignores other folders and endp
   assert.equal(inboxFolderCapture("bv", "#inbox", root, 1000), null);
 });
 
+test("inboxFolderCapture: another folder's answer under an inbox address gives no inbox mail (a2904)", () => {
+  // The address turns to #inbox before Sent's answer is in: only what Gmail labels as inbox counts.
+  const root = [thread("thread-f:77", "4d", [message("msg-f:77", "4d", ["^f"])]),
+    thread("thread-f:88", "58", [message("msg-f:88", "58", ["^f"]), message("msg-f:89", "59", ["^i"])])];
+  assert.deepEqual(inboxFolderCapture("fd", "#inbox", root, 1000).threads.map((t) => t.thread), ["88"]);
+});
+
+test("noteInboxLabels: keeps Gmail's latest word on each message, and an answer without one changes nothing (a2904)", () => {
+  const known = {};
+  const hear = (...messages) => {
+    noteInboxLabels(known, parseThreads([thread("thread-f:77", "4d", messages)]));
+    return { ...known["77"] };
+  };
+  assert.deepEqual(hear(message("msg-f:77", "4d", ["^f"]), message("msg-f:78", "4e", ["^i"])), { 77: false, 78: true });
+  assert.deepEqual(hear(message("msg-f:79", "4f", ["^f"])), { 77: false, 78: true, 79: false }); // only his new reply
+  assert.deepEqual(hear(message("msg-f:78", "4e", [])), { 77: false, 78: true, 79: false });
+  assert.deepEqual(hear(message("msg-f:78", "4e", ["^all"])), { 77: false, 78: false, 79: false }); // archived
+});
+
 test("freshInboxFolder: a snapshot is used while fresh and dropped once stale", () => {
   const snap = { threads: [], whole: true, at: 1000 };
   assert.equal(freshInboxFolder(snap, 1000 + 5000, 10000), snap); // within the ttl
   assert.equal(freshInboxFolder(snap, 1000 + 10000, 10000), snap); // exactly at the ttl (inclusive)
   assert.equal(freshInboxFolder(snap, 1000 + 10001, 10000), null); // past the ttl -> stale, not used
   assert.equal(freshInboxFolder(null, 5000, 10000), null); // nothing captured yet
+});
+
+test("inboxFolderBucket: Primary for the inbox, the token for a category tab, null for other folders (a2876)", () => {
+  assert.equal(inboxFolderBucket("#inbox"), "primary");
+  assert.equal(inboxFolderBucket("inbox"), "primary");
+  assert.equal(inboxFolderBucket("#inbox/p2"), "primary");
+  assert.equal(inboxFolderBucket(""), "primary");
+  assert.equal(inboxFolderBucket("#category/promotions"), "promotions");
+  assert.equal(inboxFolderBucket("category/Social"), "social");
+  assert.equal(inboxFolderBucket("#CATEGORY/Updates"), "updates");
+  for (const h of ["#sent", "#label/Orders", "#search/x", "#all", "#spam"]) {
+    assert.equal(inboxFolderBucket(h), null);
+  }
+});
+
+test("inboxFolderCapture: captures a category tab's fd load too, keyed by its token (a2876)", () => {
+  const root = [thread("thread-f:88", "58", [message("msg-f:88", "58", ["^i"])])];
+  const snap = inboxFolderCapture("fd", "#category/promotions", root, 1000);
+  assert.ok(snap);
+  assert.equal(snap.key, "promotions");
+  assert.deepEqual(snap.threads.map((t) => t.thread), ["88"]);
+  assert.equal(inboxFolderCapture("fd", "#inbox", root, 1000).key, "primary");
+});
+
+test("freshInboxFolderUnion: unions every fresh category bucket, deduped, and drops stale ones (a2876)", () => {
+  const primary = { threads: [{ thread: "1" }, { thread: "2" }], at: 95000 };
+  const promos = { threads: [{ thread: "2" }, { thread: "3" }], at: 95000 }; // shares thread 2
+  const stale = { threads: [{ thread: "9" }], at: 1000 }; // older than the ttl at now=100000
+  const union = freshInboxFolderUnion({ primary, promotions: promos, forums: stale }, 100000, 10000);
+  assert.deepEqual(union.threads.map((t) => t.thread).sort(), ["1", "2", "3"]);
+  assert.equal(freshInboxFolderUnion({}, 100000, 10000), null); // nothing captured
+  assert.equal(freshInboxFolderUnion({ stale }, 100000, 10000), null); // only a stale bucket
 });
 
 const DRAFT = { draft: "msg-a:r42", thread: "thread-f:77", parent: "msg-f:78", from: "me@example.com", name: "Me", to: ["a@example.com"],

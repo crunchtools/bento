@@ -1912,3 +1912,46 @@ path = "web/static/app-thread.js"
 pattern = "measureFrame"
 justification = "Guards measuring the email iframe's height: a cross-origin or detached read can throw, so it is logged and the frame keeps its default height."
 classification = "by_design"
+
+# ---- a3078 PR3a core+Gmail residue (from a3073, Prime-approved) ----
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/background.js"
+pattern = "fetchOpenedBodies"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/common.js"
+pattern = "photoSrc"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/common.js"
+pattern = "blobBase64"
+justification = "Not single-use: this function is called from more than one site across the shared classic-script scope, and Gourmand's per-file caller count misses the cross-file calls. Prime-approved residue (a3073)."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/common.js"
+pattern = "loopbackResponse"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "inboxFolderBucket"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/common.js"
+pattern = "bentoCollect"
+justification = "PROVISIONAL (3a/3b split): 0.10 consolidates Collect into common.bentoCollect; the per-platform copies (bentoMsgCollect/bentoMsgrCollect) are removed when the chat content scripts land in PR3b. Transient cross-file duplicate while 3a carries new common.js over old chat scripts. Remove in PR3b."
+classification = "by_design"

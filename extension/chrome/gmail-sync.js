@@ -12,7 +12,7 @@
 //
 // The content script asks over window.postMessage ({bento: "gm-req", id, kind, ...}) and gets
 // {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "labels", "mutate", "snooze",
-// "draft", "list", "refresh".
+// "draft", "list", "inInbox", "refresh". Unasked, it posts only {bento: "gm-mail", ids}: new inbox mail Gmail's page was told of.
 // Matches a Gmail user-label id: a caret, x, underscore, then digits. System folders and categories
 // are not user labels and carry no learnable id, so they are excluded. Top-level and exported so the
 // parse runs under node:test; the browser wiring below is skipped when there is no window.
@@ -55,6 +55,34 @@ function listIsWhole(root) {
 function isInboxHash(hash) {
   var h = String(hash || "").replace(/^#/, "");
   return h === "" || h === "inbox" || h.indexOf("inbox/") === 0;
+}
+
+// A hash's Inbox-folder capture bucket, or null when the hash is not part of the Inbox: 'primary' for the
+// Inbox view (isInboxHash), or the category token ('promotions', ...) for one of Gmail's category TABS, which
+// are inbox mail too. The fd folder capture spans all of them, so the inbox-truth it feeds covers the whole
+// Inbox and not just Primary -- a thread under a non-Primary tab was otherwise never in the folder listing and
+// so never restored (a2876). One snapshot is kept per bucket so each tab's fd load accumulates into the union
+// instead of the last tab clobbering the others. Pure and exported for tests.
+function inboxFolderBucket(hash) {
+  var m = /^#?category\/([a-z]+)/i.exec(String(hash || ""));
+  if (m) return m[1].toLowerCase();
+  return isInboxHash(hash) ? "primary" : null;
+}
+
+// Keep what Gmail says of each message in ``threads``: whether it carries the inbox label. ``known`` is {thread id:
+// {message id: true|false}}, by message because an answer may hold only some of a conversation's. A message that came
+// with no labels at all says nothing. It is the only proof Bento takes that a drawn row is inbox mail: the address
+// changes before the list does, and the lists of folders looked at earlier stay in the page, so rows of Sent can be
+// read under "#inbox" (a2904). Pure and exported for tests.
+function noteInboxLabels(known, threads) {
+  threads.forEach(function (t) {
+    if (!t.thread) return;
+    t.messages.forEach(function (m) {
+      if (!m.labels.length) return;
+      if (!known[t.thread]) known[t.thread] = Object.create(null);
+      known[t.thread][m.id] = m.labels.indexOf("^i") >= 0;
+    });
+  });
 }
 
 // The labels Gmail's own client puts on a draft it saves. The request below names no others.
@@ -107,7 +135,9 @@ function draftRequest(req, now) {
   if (typeof module !== "undefined" && module.exports) {
     module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, draftRequest: draftRequest,
       parseThreads: parseThreads, parseDrafts: parseDrafts, isInboxHash: isInboxHash,
-      inboxFolderCapture: inboxFolderCapture, freshInboxFolder: freshInboxFolder };
+      inboxFolderBucket: inboxFolderBucket, noteInboxLabels: noteInboxLabels,
+      inboxFolderCapture: inboxFolderCapture, freshInboxFolder: freshInboxFolder,
+      freshInboxFolderUnion: freshInboxFolderUnion };
   }
   if (typeof window === "undefined") return;
   if (window.__bentoGmailSync) return;
@@ -123,11 +153,18 @@ function draftRequest(req, now) {
   // interval so an active tab's capture is always fresh, short enough that a stale one expires quickly.
   var INBOX_FOLDER_TTL_MS = 10 * 60 * 1000;
   var staleView = false; // Bento changed mail since this page loaded; reload before Scott reads it
-  // Conversations from Gmail's own last Inbox-folder (fd) load: {threads, whole, at}. The fd request is
-  // the one the Inbox page itself makes, read off the LABEL index -- unlike the in:inbox SEARCH, which
-  // Gmail's search index can lag, hiding a thread the Inbox still shows (a2862). The worker reads this
-  // (gm "inboxFolder") to ADD such a thread back to the inbox truth. null until an inbox fd is seen.
-  var inboxFolder = null;
+  // Conversations from Gmail's own Inbox-folder (fd) loads, one snapshot per inbox bucket (Primary and each
+  // category tab): {key: {threads, whole, at}}. The fd request is the one the Inbox page itself makes, read
+  // off the LABEL index -- unlike the in:inbox SEARCH, which Gmail's search index can lag, hiding a thread the
+  // Inbox still shows (a2862). The worker reads the UNION of the fresh buckets (gm "inboxFolder") to ADD back
+  // any thread the search omits, covering the whole Inbox and not only the tab last viewed (a2876). Empty
+  // until an inbox or category fd is seen.
+  var inboxFolders = {};
+  var inboxLabels = Object.create(null); // see noteInboxLabels: from every answer this page has had from Gmail
+  // The inbox mail Bento has been told of from here, by id. Gmail's page hears of new mail within a second, whatever it
+  // is showing, while the list Bento scrapes may not be on screen at all (a2938).
+  var toldOf = Object.create(null);
+  var NEW_MAIL_MS = 5 * 60 * 1000; // filed longer ago than this, it isn't news
 
   function reloadIfStale() {
     if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
@@ -200,10 +237,22 @@ function draftRequest(req, now) {
         // is COUNTED (observable in the diag, not silently indistinguishable from "no inbox fd this cycle")
         // and leaves the last good capture in place. rememberNativeIds here, not in the pure capture helper.
         try {
+          var threads = parseThreads(root);
+          noteInboxLabels(inboxLabels, threads);
+          var fresh = [];
+          threads.forEach(function (t) {
+            t.messages.forEach(function (m) {
+              // A message id's high bits are the millisecond Gmail filed it.
+              if (toldOf[m.id] || m.labels.indexOf("^i") < 0 || Date.now() - Number(BigInt(m.id) >> 20n) > NEW_MAIL_MS) return;
+              toldOf[m.id] = true;
+              fresh.push(m.id);
+            });
+          });
+          if (fresh.length) window.postMessage({ bento: "gm-mail", ids: fresh }, location.origin);
           var snap = inboxFolderCapture(kind, location.hash, root, Date.now());
           if (snap) {
             snap.threads = rememberNativeIds(snap.threads);
-            inboxFolder = snap;
+            inboxFolders[snap.key] = snap;
           }
         } catch (err) {
           observerStats.inboxFolderErrors = (observerStats.inboxFolderErrors || 0) + 1;
@@ -218,21 +267,25 @@ function draftRequest(req, now) {
 
   // POST one body to /sync/u/N/i/<kind> with Gmail's own session headers. Resolves {status, text}.
   // A tab that has sent no sync request since this script loaded (a fresh load or a reload) has no
-  // session yet. Gmail's own Refresh makes it send one, so press it and wait up to READY_WAIT_MS.
+  // session yet. Gmail's own Refresh makes it send one, so press it, once it is drawn (a page still loading has none
+  // yet, a2986), and wait up to READY_WAIT_MS.
   function waitForSession() {
     if (session) return Promise.resolve();
-    var button = Array.prototype.find.call(document.querySelectorAll('[act="20"]'), function (el) {
-      return el.getClientRects().length > 0;
-    });
-    if (button) {
-      ["mousedown", "mouseup", "click"].forEach(function (type) {
-        button.dispatchEvent(new MouseEvent(type, { bubbles: true, view: window }));
-      });
-    }
     return new Promise(function (resolve) {
       var started = Date.now();
+      var button = null;
       (function check() {
         if (session || Date.now() - started >= READY_WAIT_MS) { resolve(); return; }
+        if (!button) {
+          button = Array.prototype.find.call(document.querySelectorAll('[act="20"]'), function (el) {
+            return el.getClientRects().length > 0;
+          });
+          if (button) {
+            ["mousedown", "mouseup", "click"].forEach(function (type) {
+              button.dispatchEvent(new MouseEvent(type, { bubbles: true, view: window }));
+            });
+          }
+        }
         setTimeout(check, 250);
       })();
     });
@@ -240,7 +293,7 @@ function draftRequest(req, now) {
 
   function post(kind, payload) {
     return waitForSession().then(function () { return new Promise(function (resolve) {
-      if (!session) { resolve({ status: 0, text: "", error: "no Gmail session seen yet" }); return; }
+      if (!session) { resolve({ status: 0, text: "", error: "no Gmail session seen yet", unsent: true }); return; }
       var url = new URL(session.url, location.href);
       url.pathname = url.pathname.replace(/\/i\/(s|bv|fd)$/, "/i/" + kind);
       var base = Number(url.searchParams.get("c") || 0);
@@ -338,11 +391,17 @@ function draftRequest(req, now) {
   // folder load (not the fd endpoint, or the page is not on the inbox) and the caller should keep its last
   // good capture. ``now`` stamps the snapshot so freshInboxFolder can expire it. The fd request is the one
   // Gmail's Inbox page itself makes, off the LABEL index -- unlike the in:inbox SEARCH, which Gmail's search
-  // index can lag, hiding a thread the Inbox still shows (a2862). Pure (no rememberNativeIds side effect, so
-  // the caller does that) and exported for tests.
+  // index can lag, hiding a thread the Inbox still shows (a2862). The address may already say inbox while this
+  // is another folder's answer, so only conversations Gmail labels as inbox are kept (a2904). Pure (no
+  // rememberNativeIds side effect, so the caller does that) and exported for tests.
   function inboxFolderCapture(kind, hash, root, now) {
-    if (kind !== "fd" || !isInboxHash(hash)) return null;
-    return { threads: parseThreads(root), whole: listIsWhole(root), at: now };
+    if (kind !== "fd") return null;
+    var bucket = inboxFolderBucket(hash);
+    if (!bucket) return null;
+    var threads = parseThreads(root).filter(function (t) {
+      return t.messages.some(function (m) { return m.labels.indexOf("^i") >= 0; });
+    });
+    return { key: bucket, threads: threads, whole: listIsWhole(root), at: now };
   }
 
   // The captured Inbox folder if it is still fresh enough to act on, else null. A snapshot older than
@@ -351,6 +410,29 @@ function draftRequest(req, now) {
   // Pure and exported for tests.
   function freshInboxFolder(snapshot, now, ttlMs) {
     return snapshot && now - snapshot.at <= ttlMs ? snapshot : null;
+  }
+
+  // The union of every still-fresh per-category Inbox-folder snapshot (a2876): the whole Inbox, not just the
+  // tab Scott last had open. ``folders`` maps bucket key -> snapshot; threads are deduped by thread id so a
+  // conversation listed under one tab is counted once, and a stale bucket (older than ``ttlMs``) is dropped
+  // for the same gatehouse reason freshInboxFolder enforces. ``whole`` is false -- a union is never a single
+  // complete page, and the folder read only ever ADDS (removals stay on the search path), so removal never
+  // reads it. ``at`` is the OLDEST fresh bucket's, as the union is only as fresh as that: a thread archived since
+  // must not come back by it (a2985). null when nothing fresh was captured. Pure and exported for tests.
+  function freshInboxFolderUnion(folders, now, ttlMs) {
+    var fresh = Object.keys(folders || {})
+      .map(function (k) { return folders[k]; })
+      .filter(function (s) { return s && now - s.at <= ttlMs; });
+    if (!fresh.length) return null;
+    var byThread = {};
+    var at = 0;
+    fresh.forEach(function (s) {
+      if (!at || s.at < at) at = s.at;
+      (s.threads || []).forEach(function (t) {
+        if (t && t.thread && !byThread[t.thread]) byThread[t.thread] = t;
+      });
+    });
+    return { threads: Object.keys(byThread).map(function (id) { return byThread[id]; }), whole: false, at: at };
   }
 
   // The affected conversations out of a mutate ("s") response, as a content-free
@@ -365,6 +447,7 @@ function draftRequest(req, now) {
     var threads;
     try {
       threads = rememberNativeIds(parseThreads(JSON.parse(text)));
+      noteInboxLabels(inboxLabels, threads);
     } catch (err) {
       // A body that is not the itemlist JSON we expect: surface WHY (so a changed response shape is
       // visible in the console), then leave confirmation to the HTTP status rather than guess.
@@ -442,9 +525,18 @@ function draftRequest(req, now) {
     // the search omits. {status:0} until an inbox fd load has been seen. This replays nothing: it hands
     // back what Gmail's own page already fetched, so it never makes a request of its own.
     inboxFolder: function () {
-      var fresh = freshInboxFolder(inboxFolder, Date.now(), INBOX_FOLDER_TTL_MS);
-      if (!fresh) return Promise.resolve({ status: 0, error: "no fresh inbox folder load seen yet" });
-      return Promise.resolve({ status: 200, whole: fresh.whole, threads: fresh.threads, at: fresh.at });
+      var union = freshInboxFolderUnion(inboxFolders, Date.now(), INBOX_FOLDER_TTL_MS);
+      if (!union) return Promise.resolve({ status: 0, error: "no fresh inbox folder load seen yet" });
+      return Promise.resolve({ status: 200, whole: union.whole, threads: union.threads, at: union.at });
+    },
+
+    // Which of ``threads`` (decimal ids) Gmail has labelled as inbox, by what this page has heard: those with any
+    // message there. Asks Gmail nothing.
+    inInbox: function (req) {
+      return Promise.resolve({ threads: req.threads.filter(function (thread) {
+        var messages = inboxLabels[thread] || {};
+        return Object.keys(messages).some(function (id) { return messages[id]; });
+      }) });
     },
 
     // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the
@@ -545,7 +637,7 @@ function draftRequest(req, now) {
         null, null, 1, null, client, null, null, 1, null, null, 0, 1, 0, [[[2, count]]], 0, 0, null, null,
         null, null, null, [now, null, null, 738]], null, [0, 5, null, null, 1, 1, 1]];
       return post("bv", payload).then(function (resp) {
-        if (resp.status !== 200) return { status: resp.status, error: resp.error || "list failed" };
+        if (resp.status !== 200) return { status: resp.status, error: resp.error || "list failed", unsent: !!resp.unsent };
         // Draft mode (req.parse === "drafts") uses the draft-tolerant parse and also returns a
         // content-free id-shape tally; every other caller keeps the normal threads parse unchanged.
         var root = JSON.parse(resp.text);
@@ -554,42 +646,79 @@ function draftRequest(req, now) {
           var drafts = parseDrafts(root);
           return { status: 200, whole: whole, threads: rememberNativeIds(drafts.threads), shapes: drafts.shapes };
         }
-        return { status: 200, whole: whole, threads: rememberNativeIds(parseThreads(root)) };
+        var threads = rememberNativeIds(parseThreads(root));
+        noteInboxLabels(inboxLabels, threads);
+        return { status: 200, whole: whole, threads: threads };
       });
     },
 
-    // Add an emoji reaction to one message. Gmail has no reaction API of its own: it sends a reaction as a
-    // reply-style message carrying the emoji, captured live (spec 003 §4, S21). Op 2 is that message -- the
-    // length-78 shape a reply uses, with [70] the emoji and [74]=4, Gmail's reaction marker; op 3 marks the
-    // thread (^io_re, ^io_fwd) over the parent. One POST, like a reply. There is NO remove op: Gmail offers
-    // none (clicking your own chip only re-syncs the view), so the server refuses a Gmail un-react; a remove
-    // inside Bento's undo window is a cancel before this ever runs. req: {thread, parent, emoji, from, name},
-    // ids decimal.
-
-    // GUESS (a2850): op 3's exact label nesting and the reaction message id were read from an elided capture;
-    // op 2's [70]/[74]/emoji are from the capture verbatim. The manual-QA B7 run confirms the whole shape.
+    // Add an emoji reaction to one message. Gmail sends a reaction as a small reply carrying the emoji, and this is the
+    // request its own page sends (recorded from it, a2942): one change adds that reply, addressed to the other person on
+    // the mail, and one marks the message as answered. Gmail turns it down (400) without the recipient, the subject
+    // and, in slot 15, the Message-ID of the mail it answers, so those are read from the conversation first. Sending the
+    // same id again leaves one reaction (tried live), so a try nobody heard of can be repeated. There is NO remove.
+    // req: {thread, parent, emoji, from, gmail_id}, thread and parent decimal. ``unsent``: nothing went out.
     react: function (req) {
       var thread = nativeId("thread", req.thread);
       var parent = nativeId("msg", req.parent);
-      var now = Date.now();
-      var number = BigInt(now).toString(36);
-      var nullArray = function (n) { return new Array(n).fill(null); };
-      var message = nullArray(78);
-      message[0] = "msg-a:r" + now;
-      message[1] = [1, req.from, req.name || ""].concat(nullArray(6), [req.from]);
-      message[6] = now;
-      message[8] = [null, [[0, req.emoji]], null, null, null, null, 1];
-      message[10] = ["^all", "^pfg", "^f_bt", "^f_btns", "^f_cl", "^i", "^u"];
-      message[15] = "<CA" + number + "-" + number + "@mail.gmail.com>";
-      message[17] = now;
-      message[70] = [req.emoji];
-      message[74] = 4;
-      message[77] = [];
-      var op2 = [2, [thread, [null, [[message], parent, 1, null, [now]]]]];
-      var op3 = [3, [thread, [null, null, null, null, null, null, [["^io_re", "^io_fwd"], [], [parent]]]]];
-      var payload = [null, [[op2, op3]], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
-      return post("s", payload).then(function (resp) {
-        return { status: resp.status, error: resp.error || "" };
+      var nulls = function (n) { return new Array(n).fill(null); };
+      // Why Gmail turned a request down: the HTTP status, then what its answer says without the markup, cut short.
+      // Without this a refusal reached Bento blank.
+      var refusal = function (resp) {
+        if (resp.error || resp.status === 200) return resp.error || "";
+        var said = resp.text.replace(/^\)\]\}'/, "").replace(/<(script|style|head)\b[\s\S]*?<\/\1>/gi, " ")
+          .replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+        return "Gmail answered " + resp.status + (said ? ": " + said : " and gave no reason");
+      };
+      return post("fd", [[[thread, 1]], 1]).then(function (read) {
+        if (read.status !== 200) return { status: read.status, error: refusal(read), unsent: true };
+        // The message is there twice: a row with its sender (1) and Message-ID (39), and [id, body], the body with the
+        // To (0) and Cc (1) lists and the subject (4).
+        var row = null;
+        var body = null;
+        (function walk(node) {
+          if (!Array.isArray(node)) return;
+          if (node[0] === parent && typeof node[39] === "string") row = node;
+          else if (node[0] === parent && node.length === 2 && Array.isArray(node[1])) body = node[1];
+          else node.forEach(walk);
+        })(JSON.parse(read.text));
+        // 404 and 422 are Bento's own words here, for a refusal no second try would change.
+        if (!row || !body) return { status: 404, error: "Gmail doesn't show the message to react to", unsent: true };
+        var me = String(req.from || "").toLowerCase();
+        var people = [row[1]].concat(body[0] || [], body[1] || [])
+          .filter(function (p) { return Array.isArray(p) && typeof p[1] === "string"; });
+        var others = people.filter(function (p, i) {
+          var address = p[1].toLowerCase();
+          return address !== me && people.findIndex(function (q) { return q[1].toLowerCase() === address; }) === i;
+        });
+        if (!me || others.length !== 1) {
+          return { status: 422, error: "Bento can only react to Gmail mail between you and one other person", unsent: true };
+        }
+        var self = people.find(function (p) { return p[1].toLowerCase() === me; });
+        var name = (self && self[2]) || req.from;
+        var now = Date.now();
+        var message = nulls(78);
+        message[0] = req.gmail_id;
+        message[1] = [1, req.from, name].concat(nulls(6), [req.from]);
+        message[2] = [[1, others[0][1], others[0][2] || ""]];
+        message[6] = now;
+        message[7] = /^re:/i.test(body[4] || "") ? body[4] : "Re: " + (body[4] || "");
+        message[8] = [null, [[0, '<div><p style="font-size:50px;margin-top:0;margin-bottom:0;">' + req.emoji
+          + '</p><p style="margin-top:10px;margin-bottom:0;">' + name.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+          + " reacted via Gmail</p></div>"]], null, null, null, null, 1];
+        message[10] = ["^all", "^pfg", "^f_bt", "^f_btns", "^f_cl"];
+        message[15] = row[39];
+        message[17] = now;
+        message[41] = 0;
+        message[70] = [req.emoji];
+        message[74] = 4; // a reaction
+        message[77] = [];
+        var ops = [
+          [2, [thread, [null, [message, parent, 1, null, [now]]]]],
+          [3, [thread, nulls(6).concat([[["^io_re"], ["^io_fwd"], [parent]]])]]
+        ];
+        return post("s", [null, [ops], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2])
+          .then(function (resp) { return { status: resp.status, error: refusal(resp), unsent: !!resp.unsent }; });
       });
     },
 
@@ -599,10 +728,10 @@ function draftRequest(req, now) {
     // the reply to Bento is out. Never while a compose or reply is open.
     refresh: function () {
       staleView = true;
-      // Bento just changed mail, so the last captured Inbox folder predates the change: drop it rather than
+      // Bento just changed mail, so the captured Inbox folders predate the change: drop them all rather than
       // re-post a pre-change list that could re-add a thread Bento just archived (a2862). The next inbox fd
-      // load recaptures a current one.
-      inboxFolder = null;
+      // loads recapture current ones.
+      inboxFolders = {};
       if (!document.hidden) setTimeout(function () { reloadIfStale(); }, RELOAD_DELAY_MS);
       return Promise.resolve({ refreshed: !document.hidden });
     }

@@ -14,6 +14,7 @@
   "host_permissions": [
     "https://mail.google.com/*",
     "https://app.slack.com/*",
+    "https://files.slack.com/*",
     "https://messages.google.com/*",
     "https://www.messenger.com/*",
     "https://www.linkedin.com/messaging/*",
@@ -97,6 +98,20 @@
         "linkedin-actions.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://mail.google.com/*",
+        "https://app.slack.com/*",
+        "https://messages.google.com/*",
+        "https://www.messenger.com/*",
+        "https://www.linkedin.com/messaging/*"
+      ],
+      "js": [
+        "search-mode.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ],
   "icons": {

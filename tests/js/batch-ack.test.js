@@ -51,6 +51,14 @@ test("a batch is answered only once Bento has, with what it stored, whatever the
   }
 });
 
+test("the lines Bento set aside are named to the tab, so that it sends them again (a2985)", async () => {
+  for (const source of ["messages", "messenger", "linkedin"]) {
+    const { replies } = submit(source, async () => ({ status: 200, json: async () => ({ stored: 1, new: 0, again: ["Lc_1"] }) }));
+    await settle();
+    assert.deepEqual(plain(replies), [{ ok: true, stored: 1, again: ["Lc_1"] }], source);
+  }
+});
+
 test("a batch Bento refused, or never received, is reported lost, whatever the source", async () => {
   for (const source of SOURCES) {
     for (const ingest of [async () => ({ status: 500 }), async () => { throw new Error("down"); }]) {

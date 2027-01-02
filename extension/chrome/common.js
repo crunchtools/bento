@@ -24,8 +24,9 @@
 // more than the DOM shows (Gmail's "view=om" raw source; Slack's web API for older DMs/threads), it
 // makes SAME-ORIGIN fetches from the logged-in tab, so the session cookie rides along as it does for
 // the page's own requests. Any token read for this (Slack's xoxc) stays in content-script memory --
-// never sent to Bento, stored, or logged -- and only read-only API methods are ever called; nothing
-// is ever posted or modified. Sending mail/messages stays on the explicit composer path.
+// never sent to Bento, stored, or logged -- and only the methods slack-api.js lists are ever called:
+// reads, closing or reopening a DM you archive in Bento, moving its read mark, and the reactions you pick there. Sending
+// mail/messages stays on the explicit composer path.
 
 // --- Pure helpers (also exercised under node:test, where there is no browser) ------------------
 
@@ -80,6 +81,30 @@ function bgTick(ms) {
   });
 }
 
+// The observed_at stamp for a read this content script is about to hand the worker to post (a2985): the
+// ISO-8601 UTC time the read STARTED, taken before the first DOM query or network request whose result goes
+// in the post -- never the time of posting, and for a scrolling list walk the start of the whole walk. The
+// worker forwards it untouched and adds sent_at itself, so the server can age the read by sent_at -
+// observed_at and only then let it overwrite a user action that came earlier. ``ms`` is the start, captured
+// by the caller with Date.now() (read through the caller so a test harness that fakes the clock controls it);
+// it defaults to now only for a read with no earlier start to point to. Module-scope so node:test can cover it.
+function bentoObservedAt(ms) {
+  return new Date(typeof ms === "number" ? ms : Date.now()).toISOString();
+}
+
+// A search drives the site's own page, which may wait to be drawn, and Chrome draws nothing in a tab nobody is looking
+// at. For ``ms``, or until searchMode(0), search-mode.js runs what the page asks to have drawn. It does nothing in a tab
+// that is being looked at (a2979).
+function searchMode(ms) {
+  window.postMessage({ bento: "bento-search-mode", ms: ms }, window.location.origin);
+}
+
+// In search mode, have the page take whatever matches ``selector`` as scrolled into view, once, whether or not anyone is
+// looking at the tab. Name only what the search needs: a page may load more by it, or mark things seen.
+function markSeen(selector) {
+  window.postMessage({ bento: "bento-search-mode", seen: selector }, window.location.origin);
+}
+
 // --- Inline media capture (shared by every chat source) --------------------------------------------------
 // One conversation mirror renders an attachment's image in the page (the app already decrypted/drew it); Bento
 // reads those bytes and files them in its own media table so the reader shows them inline offline. The capture
@@ -92,26 +117,34 @@ function photoSrc(img, cdn) {
   return /^(blob|data):/.test(src) || (cdn && cdn.test(src)) ? src : "";
 }
 
+// A blob's bytes as base64 (no data: prefix), or null when they can't be read; never rejects.
+function blobBase64(blob) {
+  return new Promise(function (resolve) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var out = String(reader.result || "");
+      var comma = out.indexOf(",");
+      resolve(comma >= 0 ? out.slice(comma + 1) : null);
+    };
+    reader.onerror = function () { resolve(null); };
+    reader.readAsDataURL(blob);
+  });
+}
+
 // Read one rendered image's bytes as base64 (no data: prefix) with its mime, capped at ``maxBytes``. Best-effort:
 // resolves null on anything not safely capturable (not an image, over-cap, fetch failed); never rejects, and
-// never logs a byte or a URL. No cookie, login or referrer is ever sent with it.
-function capturePhoto(img, maxBytes, cdn) {
+// never logs a byte or a URL. No cookie, login or referrer is sent with it, unless ``credentials`` is "same-origin":
+// then the page's own site, and no other, sees the sign-in the page itself has there (a2935).
+function capturePhoto(img, maxBytes, cdn, credentials) {
   return new Promise(function (resolve) {
-    fetch(photoSrc(img, cdn), { credentials: "omit", referrerPolicy: "no-referrer" })
+    fetch(photoSrc(img, cdn), { credentials: credentials || "omit", referrerPolicy: "no-referrer" })
       .then(function (r) { return r.ok ? r.blob() : null; })
       .then(function (blob) {
         if (!blob || !blob.type || blob.type.indexOf("image/") !== 0 || blob.size > maxBytes) {
           resolve(null);
           return;
         }
-        var reader = new FileReader();
-        reader.onload = function () {
-          var out = String(reader.result || "");
-          var comma = out.indexOf(",");
-          resolve(comma >= 0 ? { mime: blob.type, data: out.slice(comma + 1) } : null);
-        };
-        reader.onerror = function () { resolve(null); };
-        reader.readAsDataURL(blob);
+        blobBase64(blob).then(function (data) { resolve(data === null ? null : { mime: blob.type, data: data }); });
       })
       .catch(function (err) { void err; resolve(null); });
   });
@@ -139,7 +172,7 @@ function sendPhotoDiag(type, attempted, captured, skipped) {
 
 // enrich hook body shared by every source's scrape: attach captured image bytes to the rows about to be sent.
 // ``opts`` = {refs (map of source_message_id -> [img]), mediaId(id,index), maxPerMsg, maxPerBatch, maxBytes,
-// diagType, skipped, and optionally cdn (see photoSrc) and maxTotal, the most base64 characters in one batch}. Flattens to a task list capped per-message AND per-batch, captures SERIALLY so an
+// diagType, skipped, and optionally cdn (see photoSrc), credentials (see capturePhoto) and maxTotal, the most base64 characters in one batch}. Flattens to a task list capped per-message AND per-batch, captures SERIALLY so an
 // image-heavy sweep can't burst many simultaneous fetches, mutates rows in place, and always resolves so a
 // capture failure never drops the batch. A re-walk re-runs it, so stored messages pick up media (idempotent,
 // content-addressed). Counts-only: never a byte or a URL.
@@ -163,7 +196,7 @@ function enrichPhotos(rows, opts) {
       return chain.then(function () {
         if (opts.maxTotal && total >= opts.maxTotal) return undefined;
         attempted++;
-        return capturePhoto(t.img, opts.maxBytes, opts.cdn).then(function (p) {
+        return capturePhoto(t.img, opts.maxBytes, opts.cdn, opts.credentials).then(function (p) {
           if (p) {
             captured++;
             total += p.data.length;
@@ -197,10 +230,13 @@ function rowSignature(source, msg) {
     parts.push(JSON.stringify(msg.reactions || []));
   }
   // A text's place in its minute is known only once the minute is whole; it goes again then (a2819).
-  if (source === "messages" && (msg.source_message_id || "").charAt(0) === "M") parts.push(msg.ts || "");
+  // So does a reply whose quote drew after it was first read (a2945).
+  if (source === "messages" && (msg.source_message_id || "").charAt(0) === "M") parts.push(msg.ts || "", msg.reply_to || "");
   // A share's card, a quoted message or a picture can draw after its row was first read; the row goes again then
   // (a2795).
   if (source === "messenger") parts.push(JSON.stringify(msg.media || []), msg.reply_to || "", msg.pictures || "");
+  // Its picture can draw later too (a2913), and it may be heard first without its files (a2924).
+  if (source === "linkedin") parts.push(msg.pictures || "", (msg.files || []).length || "");
   // Read or unread is part of a chat list row's state; Gmail's and Slack's reach Bento by their own reads.
   if (source === "messages" || source === "messenger" || source === "linkedin") parts.push(msg.unread ? "unread" : "");
   return parts.join("|");
@@ -285,6 +321,51 @@ function syncFetch(url, opts) {
   });
 }
 
+// Run extract(i) for each index and hand each truthy result to onRow; a row whose extract THROWS is
+// counted, not fatal (one malformed DOM row must never sink the whole scrape). Returns the failure
+// count, which the counts-only diagnostic reports so a selector drift is observable. Pure and
+// DOM-free, so the recovery/counting contract is unit-testable without a browser. Shared by every
+// chat source that scrapes a list (a3073).
+function bentoCollect(count, extract, onRow) {
+  var fails = 0;
+  for (var i = 0; i < count; i++) {
+    try {
+      var row = extract(i);
+      if (row) onRow(row);
+    } catch (e) {
+      fails++;
+    }
+  }
+  return fails;
+}
+
+// The inbox-truth removal floor for a drawn conversation list, as epoch SECONDS, or null when no removal
+// is safe. The list is recency-ordered from the top, so once the top is drawn every conversation NOT drawn
+// is older than the oldest drawn row: a floor there keeps virtualised rows safe while a deleted (newer, now
+// absent) one drops out. Each time rounds UP to its label's coarseness (a clock -> the whole minute, else
+// the whole day) so no off-screen row sharing it is swept. A PINNED row is EXCLUDED, not aborting. Returns
+// null when still untrustworthy: empty, all-pinned, or no parseable time. The source supplies how a label
+// line is normalized (normWhen) and parsed (parseWhen); the floor algorithm is shared (a3073). DST-safe
+// (Date arithmetic, not a fixed +86400). Pure and DOM-free.
+function bentoRemovalFloor(rows, nowDate, normWhen, parseWhen) {
+  var list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return null;
+  var floor = null;
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i] || {};
+    if (r.pinned) continue;
+    var t = normWhen(r.whenText);
+    var base = parseWhen(t, nowDate);
+    if (base === null) continue;
+    var minuteCoarse = /^\d{1,2}:\d{2}\s*(AM|PM)?$/i.test(t);
+    var c;
+    if (minuteCoarse) { c = base + 60; }
+    else { var d = new Date(base * 1000); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + 1); c = Math.floor(d.getTime() / 1000); }
+    if (floor === null || c < floor) floor = c;
+  }
+  return floor;
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     isContextInvalidated: isContextInvalidated,
@@ -294,9 +375,15 @@ if (typeof module !== "undefined" && module.exports) {
     isMessagesHost: isMessagesHost,
     RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS,
     bgTick: bgTick,
+    observedAt: bentoObservedAt,
+    searchMode: searchMode,
+    markSeen: markSeen,
     photoSrc: photoSrc,
     capturePhoto: capturePhoto,
+    blobBase64: blobBase64,
     enrichPhotos: enrichPhotos,
+    collect: bentoCollect,
+    removalFloor: bentoRemovalFloor,
     syncFetch: syncFetch,
     workerFetch: workerFetch,
     loopbackResponse: loopbackResponse,
@@ -335,6 +422,7 @@ if (typeof module !== "undefined" && module.exports) {
   var FETCHED_MAX_CHARS = 32 * 1024 * 1024;
   var FETCHED_MAX_ROWS = 5 * MAX_ROWS;
   var OBSERVER_DEBOUNCE_MS = 600;
+  var LINE_AGAIN_MS = 10 * 60 * 1000;
 
   // Phone-refresh long-poll held by the content script (see file header). The extension's
   // version rides along as ?v=, so the container knows which build is installed and when it
@@ -347,10 +435,57 @@ if (typeof module !== "undefined" && module.exports) {
     "http://127.0.0.1:8765/api/sync/handled?v=" + encodeURIComponent(EXT_VERSION);
   var SYNC_ERROR_BACKOFF_MS = 3000;
 
+  // Fetch a sync URL from this page, or through the worker once the page's own fetch was refused: Chrome's Local
+  // Network Access blocks some sites (LinkedIn) from reaching 127.0.0.1, and the worker is not blocked.
+  var viaWorker = false;
+  function workerFetch(url, method) {
+    return new Promise(function (resolve, reject) {
+      chrome.runtime.sendMessage({ type: "BENTO_LOOPBACK", path: url.replace(/^https?:\/\/[^/]+/, ""), method: method || "GET" }, function (r) {
+        if (chrome.runtime.lastError || !r || r.error) { reject(new Error((r && r.error) || "worker fetch failed")); return; }
+        resolve({ status: r.status, ok: r.status >= 200 && r.status < 300, json: function () { return Promise.resolve(JSON.parse(r.body || "null")); } });
+      });
+    });
+  }
+  function syncFetch(url, opts) {
+    if (viaWorker) return workerFetch(url, opts && opts.method);
+    return fetch(url, opts).catch(function (err) {
+      if (isContextInvalidated(err)) throw err;
+      viaWorker = true;
+      return workerFetch(url, opts && opts.method);
+    });
+  }
+
   function text(el) {
     if (!el) return "";
     var t = el.textContent;
     return t ? t.trim() : "";
+  }
+
+  function linesOf(body) { return String(body || "").trim().split(/\r\n?|\n/); }
+
+  // Whether the box draws the message's ``wanted`` lines (linesOf) with every break where he put it. ``plain`` gives a
+  // line's words in the form the platform compares them in. A message of one line has no break to lose.
+  // A drawn line ends at a <br> or at the end of a block. A newline character inside the text is not a break: an editor
+  // can hold it there and still drop it from the message it sends (a2933).
+  function keepsLines(box, wanted, plain) {
+    if (wanted.length < 2) return true;
+    var lines = [];
+    var line = null; // the one being read, null between lines
+    function end() { lines.push(plain(line || "")); line = null; }
+    (function walk(node) {
+      if (node.tagName === "BR") { end(); return; }
+      var block = /^(DIV|P|LI)$/.test(node.tagName || "");
+      if (block && line !== null) end();
+      var kids = node.childNodes || [];
+      if (kids.length) Array.prototype.forEach.call(kids, walk);
+      else {
+        var words = node.tagName === "IMG" ? attr(node, "alt") : node.textContent; // an emoji can be a picture
+        if (words) line = (line || "") + words;
+      }
+      if (block && line !== null) end();
+    })(box);
+    if (line !== null) end();
+    return lines.join("\n").trim() === wanted.map(plain).join("\n");
   }
 
   function attr(el, name) {
@@ -389,6 +524,7 @@ if (typeof module !== "undefined" && module.exports) {
   // new/changed messages only. It mutates the rows in place and must resolve.
   function start(source, scrapeAll, enrich) {
     var seen = Object.create(null);
+    var lineSentAt = Object.create(null); // chat -> when its list line last went
     // The full source already asked of Gmail for rows Bento then didn't store, by signature ("" when it gave none), so
     // that sending them again doesn't ask again: Gmail locks an account that asks too much. Dropped at the next batch
     // Bento stores. While Bento stays down, sources past FETCHED_MAX_CHARS are let go: those rows go without, and
@@ -459,6 +595,10 @@ if (typeof module !== "undefined" && module.exports) {
       // scrapeAll guards each row itself and never returns a silent default, so
       // a catastrophic failure here propagates rather than masquerading as an
       // empty inbox.
+      // observed_at: when this read STARTED, taken right before the DOM scrape whose rows go in the batch
+      // (a2985) -- a single snapshot read, so its start is just before scrapeAll(). Carried on the batch and
+      // forwarded by the worker; the worker adds sent_at at the POST.
+      var observedAt = bentoObservedAt(Date.now());
       var scraped = scrapeAll();
       var fresh = [];
       var bare = []; // the fresh rows nothing has been fetched for yet
@@ -467,7 +607,12 @@ if (typeof module !== "undefined" && module.exports) {
         var sig = rowSignature(source, scraped.messages[i]);
         var key = seenKey(source, scraped.messages[i]);
         var states = drawn[key] || (drawn[key] = Object.create(null));
-        if (forceAll || !(states[sig] || (seen[key] && seen[key][sig]))) {
+        // A chat's list line also goes again after a while, changed or not. Where a click of Bento's was lost there, the
+        // line never changes, and Bento would go on showing what was clicked (a2985).
+        var line = /^L./.test(key) && key === "L" + scraped.messages[i].source_thread_id;
+        var due = line && !(Date.now() - lineSentAt[key] < LINE_AGAIN_MS);
+        if (forceAll || due || !(states[sig] || (seen[key] && seen[key][sig]))) {
+          if (line) lineSentAt[key] = Date.now();
           fresh.push(scraped.messages[i]);
           if (fetched.has(sig)) scraped.messages[i].eml = fetched.get(sig);
           else bare.push(scraped.messages[i]);
@@ -494,6 +639,7 @@ if (typeof module !== "undefined" && module.exports) {
             labels: scraped.labels || [],
             undownloaded: scraped.undownloaded || null,
             view: scraped.view || "",
+            observed_at: observedAt,
             // reconcile:false on a paged inbox page -- the sweep reconciles once at the end
             // over the complete set, so no single page archives the rest.
             reconcile: reconcile,
@@ -507,6 +653,12 @@ if (typeof module !== "undefined" && module.exports) {
             if (reply && reply.ok === true) {
               fetched.clear();
               fetchedChars = 0;
+              // Bento stored these but set their read mark aside, as Scott's own isn't confirmed yet: the next pass
+              // sends them again, changed or not (a2985).
+              var again = Array.isArray(reply.again) ? reply.again : [];
+              fresh.forEach(function (row) {
+                if (again.indexOf(row.source_message_id) !== -1) delete seen[seenKey(source, row)];
+              });
             } else {
               fresh.forEach(function (row) {
                 delete seen[seenKey(source, row)];
@@ -541,7 +693,9 @@ if (typeof module !== "undefined" && module.exports) {
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(function () {
         debounceTimer = null;
-        syncNow(false);
+        // A background scrape must never crash the tab: the DOM can be momentarily unreadable (mid-render, a
+        // recycled node), and this fires unattended on every mutation, so a transient read throw is swallowed.
+        try { syncNow(false); } catch (e) { void e; }
       }, OBSERVER_DEBOUNCE_MS);
     }
 
@@ -571,6 +725,13 @@ if (typeof module !== "undefined" && module.exports) {
       if (!message || message.type !== "BENTO_SCRAPE_NOW") return;
       syncNow(!!message.manual);
       sendResponse({ ok: true });
+    });
+
+    // Bento hands this tab something to do in a chat: its list line may come to say what it said when last sent, as
+    // when he marked the chat unread and then read, and Bento waits to hear it. So each line goes again on the next
+    // pass, and after that for as long as Bento asks for it (a3009).
+    chrome.runtime.onMessage.addListener(function (message) {
+      if (message && /^BENTO_(APPLY_ACTIONS|LI_RUN)$/.test(message.type)) lineSentAt = Object.create(null);
     });
 
     // The server asked the extension to reload. The worker will call chrome.runtime.reload(), but
@@ -716,13 +877,21 @@ if (typeof module !== "undefined" && module.exports) {
   window.Bento = {
     MAX_ROWS: MAX_ROWS,
     text: text,
+    linesOf: linesOf,
+    keepsLines: keepsLines,
     attr: attr,
     q: q,
     controlMatching: controlMatching,
     bgTick: bgTick,
+    observedAt: bentoObservedAt,
+    searchMode: searchMode,
+    markSeen: markSeen,
     photoSrc: photoSrc,
     capturePhoto: capturePhoto,
+    blobBase64: blobBase64,
     enrichPhotos: enrichPhotos,
+    collect: bentoCollect,
+    removalFloor: bentoRemovalFloor,
     alive: function () { return !orphaned && !isContextGone(); },
     start: start
   };
