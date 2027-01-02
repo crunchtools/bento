@@ -209,7 +209,7 @@ test("a Move-to undo of eight conversations is one request, not eight (a3051)", 
   addLabel(p, 1, "Orig");
   addLabel(p, 5, "Added");
   const snap = [];
-  for (let i = 0; i < 8; i++) snap.push({ thread_id: "gmail:T" + i, account: "a@x", labels: [1] });
+  for (let i = 0; i < 8; i++) snap.push({ thread_id: "gmail:T" + i, account: "a@example.com", labels: [1] });
   p.sandbox.allThreads = snap.map((s) => ({ thread_id: s.thread_id, labels: [] }));
   // Move-to passes an `undoing` promise of the threads whose archive was undone -- here, all eight.
   const undoing = Promise.resolve(snap.map((s) => s.thread_id));
@@ -252,4 +252,34 @@ test("undo puts a removed customer label back, along with the labels beside it (
   assert.equal(p.posts[0].url, "/api/threads/labels");
   assert.deepEqual(plain(p.posts[0].body), { threads: [{ thread_id: "gmail:A", add: [1, 7], remove: [] }], restore: true });
   assert.deepEqual(plain(p.sandbox.allThreads[0].labels.map((l) => l.id)), [1, 7]);
+});
+
+test("Move-to undo: a conversation that stayed moved but whose label re-add fails is flagged (a3051)", async () => {
+  // Undoing a Move-to first restores every conversation's pre-move labels (one batch, restore=true). A
+  // conversation whose archive undo did NOT bring it back stayed moved, so its Move-to label must go back ON
+  // -- a second batch (restore=false). When THAT batch fails for such a conversation, the user is told its
+  // label could not be put back (app-picker.js undoLabelChange).
+  const toasts = [];
+  // The restore batch succeeds; the follow-up re-add batch (restore=false) fails every thread it carries.
+  const p = pickerPage((url, body) => body.restore
+    ? { results: body.threads.map((t) => ({ thread_id: t.thread_id, message_labels: {}, label_ids: t.add })) }
+    : { results: body.threads.map((t) => ({ thread_id: t.thread_id, error: "server refused" })) });
+  p.sandbox.showToast = (msg, kind) => toasts.push([msg, kind]);
+  addLabel(p, 1, "Orig");
+  addLabel(p, 5, "Added");
+  p.sandbox.allThreads = [{ thread_id: "gmail:A", labels: [] }];
+  const snap = [{ thread_id: "gmail:A", account: "a@example.com", labels: [1] }];
+  // The archive undo brought nothing back: gmail:A stayed moved, so its Move-to label (id 5) must be re-added.
+  const undoing = Promise.resolve([]);
+
+  await p.undo(snap, [5], undoing);
+
+  // Two batches: the restore, then the re-add for what stayed moved.
+  assert.equal(p.posts.length, 2);
+  assert.equal(p.posts[0].body.restore, true);
+  assert.equal(p.posts[1].body.restore, false);
+  assert.deepEqual(plain(p.posts[1].body.threads), [{ thread_id: "gmail:A", add: [5], remove: [] }]);
+  // The re-add failed, so exactly the danger toast for what stayed moved fires (no generic undo-failed toast,
+  // since the restore itself landed).
+  assert.deepEqual(toasts, [["Couldn't put the label back on what stayed moved.", "danger"]]);
 });

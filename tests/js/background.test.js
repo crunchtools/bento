@@ -3632,12 +3632,12 @@ test("postRows builds the ingest payload: defaults, truth/drafts/search flags, o
 
   // Defaults: a plain inbox read passes only account + rows + labelTruth; the rest take their defaults.
   calls.length = 0;
-  await ctx.postRows("a@x", rows(1), { labelTruth: false });
+  await ctx.postRows("a@example.com", rows(1), { labelTruth: false });
   assert.equal(calls.length, 1);
   assert.ok(calls[0].path.endsWith("/api/ingest"));
   assert.equal(calls[0].method, "POST");
   let b = lastBody();
-  assert.equal(b.account, "a@x");
+  assert.equal(b.account, "a@example.com");
   assert.equal(b.source, "gmail");
   assert.equal(b.view, "");
   assert.equal(b.drafts, false);
@@ -3649,19 +3649,19 @@ test("postRows builds the ingest payload: defaults, truth/drafts/search flags, o
 
   // A full inbox read marks the labels as truth, and a read's observed_at (an ISO stamp) rides through.
   calls.length = 0;
-  await ctx.postRows("a@x", rows(1), { labelTruth: true, observedAt: "2027-01-02T03:04:05.000Z" });
+  await ctx.postRows("a@example.com", rows(1), { labelTruth: true, observedAt: "2027-01-02T03:04:05.000Z" });
   b = lastBody();
   assert.equal(b.gmail_label_truth, true);
   assert.equal(b.observed_at, "2027-01-02T03:04:05.000Z");
 
   // A drafts read files in Drafts, not Sent.
   calls.length = 0;
-  await ctx.postRows("a@x", rows(1), { labelTruth: false, drafts: true });
+  await ctx.postRows("a@example.com", rows(1), { labelTruth: false, drafts: true });
   assert.equal(lastBody().drafts, true);
 
   // A search read carries its own source, view "search", and the phrase.
   calls.length = 0;
-  await ctx.postRows("a@x", rows(1), { source: "slack", view: "search", searchQuery: "phrase" });
+  await ctx.postRows("a@example.com", rows(1), { source: "slack", view: "search", searchQuery: "phrase" });
   b = lastBody();
   assert.equal(b.source, "slack");
   assert.equal(b.view, "search");
@@ -3669,7 +3669,7 @@ test("postRows builds the ingest payload: defaults, truth/drafts/search flags, o
 
   // More rows than INGEST_CHUNK (200) split into several posts, each a slice of the read.
   calls.length = 0;
-  await ctx.postRows("a@x", rows(450), {});
+  await ctx.postRows("a@example.com", rows(450), {});
   assert.equal(calls.length, 3);
   assert.deepEqual(calls.map((c) => c.body.messages.length), [200, 200, 50]);
   assert.equal(calls[0].body.messages[0].source_message_id, "m0");
