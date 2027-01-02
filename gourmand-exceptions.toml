@@ -1074,6 +1074,13 @@ path = "src/bento/webserver/_actions.py"
 justification = "After _report_results factored out the shared results-list/id-validation opening (a3071), the remaining matches are structural noise: _enumerate_report's 12-statement skeleton matches 22 unrelated functions across 22 files, and _brief_generate coincidentally matches store.inbox._participants_for. The other handlers (_actions_submit/_sends_failures/_actions_failures and the pending readers) share only the parse/validate -> store call -> Response idiom, not logic."
 classification = "by_design"
 
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_people.py"
+pattern = "_people_submit"
+justification = "Parallel people-search handlers; after the shared _search_request they share only the keyed lock access and JSON reply. submit queues and evicts a search, report stores a bounded, sanitised result, and their bodies differ. Gourmand anchors the pair on _people_submit. Prime-approved (a3076)."
+classification = "by_design"
+
 
 # Gourmand exceptions. Each entry is a finding reviewed by hand and kept on
 # purpose; the justification says why. Genuine code smells are fixed in the code,

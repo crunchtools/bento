@@ -44,8 +44,9 @@ _PERSON_ID = re.compile(r"[\w-]{1,100}", re.ASCII)
 class PeopleMixin(_Base):
     """Ask a service who has a name: submit, hand out to the extension, take its answer, show it."""
 
-    def _people_submit(self, origin: str | None, body: bytes) -> Response:
-        """POST /api/people: ``{account, name}`` -> have the extension look this name up at the service."""
+    def _search_request(self, body: bytes, origin: str | None) -> tuple[str, str, dict[str, object]] | Response:
+        """Parse and validate a people-search POST body ``{account, name}`` -- the shared opening of
+        _people_submit and _people_report. Returns ``(account, stripped name, parsed)`` or a 400 Response."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -54,11 +55,19 @@ class PeopleMixin(_Base):
             return _json(400, {"error": "account and name are required"}, origin)
         if len(name) > _MAX_NAME_LEN:
             return _json(400, {"error": "name is too long"}, origin)
+        return account, name.strip(), parsed
+
+    def _people_submit(self, origin: str | None, body: bytes) -> Response:
+        """POST /api/people: ``{account, name}`` -> have the extension look this name up at the service."""
+        req = self._search_request(body, origin)
+        if isinstance(req, Response):
+            return req
+        account, name, _parsed = req
         known = self._store.get_account(account)
         source = SOURCES.get(known.kind) if known is not None else None
         if source is None or not source.picker_people_search:
             return _json(400, {"error": "this account can't look people up"}, origin)
-        key = (account, name.strip())
+        key = (account, name)
         now = time.monotonic()
         with self._people_searches_lock:
             held = self._people_searches.get(key)
@@ -88,16 +97,29 @@ class PeopleMixin(_Base):
 
     def _people_report(self, origin: str | None, body: bytes) -> Response:
         """POST /api/people/report: ``{account, name, people: [{id, name, headline, connected}], error}``."""
-        parsed = _json_object_body(body, origin)
-        if isinstance(parsed, Response):
-            return parsed
+        req = self._search_request(body, origin)
+        if isinstance(req, Response):
+            return req
+        account, name, parsed = req
+        key = (account, name)
+        # Look up the search's source under the lock, then drop it: converting every reported person with
+        # _person() is bounded work that must not hold the lock against the other handlers (gatehouse).
         with self._people_searches_lock:
-            search = self._people_searches.get((str(parsed.get("account")), str(parsed.get("name"))))
+            search = self._people_searches.get(key)
+            source = str(search["source"]) if search is not None else None
+        if source is None:
+            return _json(200, {"ok": True}, origin)  # no live search: a late report resurrects nothing
+        # Bound the list before processing, then sanitise outside the lock.
+        raw = parsed.get("people")
+        capped = raw[:_MAX_PEOPLE] if isinstance(raw, list) else []
+        people = [person for item in capped if (person := self._person(item, source)) is not None]
+        error = str(parsed.get("error") or "")[:_MAX_FIELD_LEN]
+        # Re-take the lock only to store, and only if the search is still there.
+        with self._people_searches_lock:
+            search = self._people_searches.get(key)
             if search is not None:
-                raw = parsed.get("people")
-                found = [self._person(p, str(search["source"])) for p in (raw if isinstance(raw, list) else [])]
-                search["people"] = [p for p in found if p is not None][:_MAX_PEOPLE]
-                search["error"] = str(parsed.get("error") or "")[:_MAX_FIELD_LEN]
+                search["people"] = people
+                search["error"] = error
                 search["state"] = "done"
         return _json(200, {"ok": True}, origin)
 
