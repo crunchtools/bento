@@ -3067,6 +3067,47 @@ def test_undo_of_a_removed_customer_label_restores_it_and_keeps_the_triage_label
     assert store._conn.execute("SELECT COUNT(*) FROM actions WHERE action = 'delabel'").fetchone()[0] == 0
 
 
+def test_set_thread_labels_batch_applies_every_thread_and_reports_unknown(store: Store) -> None:
+    # The Move-to Undo restores several conversations in ONE request, the server applying them in one
+    # transaction. The batch labels every listed thread and returns each thread's per-message result in
+    # item order; an unknown thread is reported as None without failing the rest.
+    ids = _relabel_setup(store)
+    rhel = ids["Projects/RHEL"]
+    # A second Gmail thread, distinct from the m1/m3 thread (its own Message-ID, so nothing merges).
+    store.upsert_messages(
+        _RH, [IngestMessage(source="gmail", source_message_id="n1", source_thread_id=_OTHER_THREAD_HEX, eml=_EML_MSG2)]
+    )
+    thread_a = f"gmail:{_THREAD_HEX}"
+    thread_b = f"gmail:{_OTHER_THREAD_HEX}"
+    results = store.set_thread_labels_batch(
+        [(thread_a, [rhel], []), ("gmail:nosuchthread", [rhel], []), (thread_b, [rhel], [])]
+    )
+    assert [tid for tid, _ in results] == [thread_a, "gmail:nosuchthread", thread_b]  # item order kept
+    assert results[0][1] == {"gmail:m1": [rhel], "gmail:m3": [rhel]}
+    assert results[1][1] is None  # unknown thread reported, not fatal
+    assert results[2][1] == {"gmail:n1": [rhel]}
+    # Both real threads actually carry the label afterwards -- the unknown one in the middle did not abort.
+    assert "Projects/RHEL" in _paths_on(store, "gmail:m1")
+    assert "Projects/RHEL" in _paths_on(store, "gmail:n1")
+
+
+def test_set_thread_labels_batch_restore_keeps_triage_labels(store: Store) -> None:
+    # restore flows through the batch: putting a customer label back across conversations is no new filing,
+    # so the @-labels beside it stay (the single-thread a2905 rule, applied batched for the Undo).
+    _relabel_setup(store)
+    path = "organizations/Customers/Acme"
+    acme = store.find_or_create_source_label(SourceLabel("gmail", path, "Acme", path), _RH).id
+    action = store.find_or_create_source_label(SourceLabel("gmail", "@Action", "@Action", "@Action"), _RH).id
+    thread_id = f"gmail:{_THREAD_HEX}"
+    store.set_thread_labels(thread_id, [acme], [])
+    store.set_thread_labels(thread_id, [action], [])
+    store.set_thread_labels(thread_id, [], [acme])
+    store.set_thread_labels_batch([(thread_id, [acme, action], [])], restore=True)
+    for message_id in ("gmail:m1", "gmail:m3"):
+        assert {path, "@Action"} <= set(_paths_on(store, message_id))
+    assert store._conn.execute("SELECT COUNT(*) FROM actions WHERE action = 'delabel'").fetchone()[0] == 0
+
+
 def test_relabel_queued_on_remove(store: Store) -> None:
     ids = _relabel_setup(store)
     store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])

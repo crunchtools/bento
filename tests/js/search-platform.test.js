@@ -125,7 +125,7 @@ function harness(statuses, opts) {
         if (opts.onStatus) opts.onStatus(seqRef, clock, calls);
         return Promise.resolve(statuses[i]);
       },
-      refreshThreads: () => { calls.refresh += 1; return Promise.resolve(); },
+      refreshThreads: () => { calls.refresh += 1; return Promise.resolve(true); },
       renderStrip: (rows, meta) => { calls.strip.push({ rows: rows, meta: meta }); },
       sleep: () => Promise.resolve(),
       now: () => clock.t,
@@ -195,7 +195,7 @@ function submitHarness() {
     submit: () => { calls.submits += 1; return submitGate.promise; },
     submitWaitMs: 5000,
     getStatus: () => { calls.status += 1; return Promise.resolve({ accounts: [{ account: "slack", state: "done", found: 0 }], done: true }); },
-    refreshThreads: () => Promise.resolve(),
+    refreshThreads: () => Promise.resolve(true),
     renderStrip: () => undefined,
     sleep: (ms) => (ms >= 5000 ? timeoutGate.promise : Promise.resolve()),
     now: () => 0,
@@ -217,13 +217,33 @@ test("runPlatformSearch does not poll status until every submit has settled (a28
   assert.equal(h.calls.status, 1); // now it polls
 });
 
-test("runPlatformSearch does not hang when a submit never settles -- the wait is bounded (a2871 gatehouse)", async () => {
-  const h = submitHarness(); // submitGate is never resolved: the submit request hangs
-  await flush();
-  assert.equal(h.calls.status, 0); // waiting on the submit...
-  h.timeoutGate.resolve(); // ...until the bounded submit-wait fires
-  await h.run;
-  assert.equal(h.calls.status, 1); // the loop still started and reached a poll
+test("runPlatformSearch ends at the deadline when a submit never settles, never on the empty-bucket done (a2871)", async () => {
+  // A submit that never lands: the server reports done:true for a phrase it has no account for yet, but the
+  // loop must NOT trust that while the submit is still pending -- it would settle every row to unreachable and
+  // exit before the source ever reported. It keeps polling to the deadline instead. The bounded submit-wait
+  // still lets the loop start (a submit that hangs can't hang the loop).
+  const clock = { t: 0 };
+  let polls = 0;
+  const metas = [];
+  await runPlatformSearch({
+    query: "phrase",
+    submitted: [{ address: "slack", kind: "slack" }],
+    sources: SOURCES,
+    seq: 1,
+    currentSeq: () => 1,
+    submit: () => new Promise(() => undefined), // never settles
+    submitWaitMs: 5000,
+    getStatus: () => { polls += 1; return Promise.resolve({ accounts: [], done: true }); }, // empty bucket -> done:true
+    refreshThreads: () => Promise.resolve(true),
+    renderStrip: (_rows, meta) => metas.push(meta),
+    sleep: (ms) => { clock.t += ms; return Promise.resolve(); },
+    now: () => clock.t,
+    intervalMs: 1500,
+    deadlineMs: 9000,
+  });
+  assert.ok(polls >= 2, "it kept polling past the false done rather than exiting at once");
+  assert.ok(metas.some((m) => m.atDeadline), "it ended at the deadline");
+  assert.ok(!metas.some((m) => m.done), "it never reported done while the submit was unsettled");
 });
 
 test("runPlatformSearch abandons a stale search if the seq changes before the submits settle (a2871 gatehouse)", async () => {
@@ -319,7 +339,7 @@ test("runPlatformSearch waits past the deadline for a search the extension is ru
       const state = states(at.t);
       return { accounts: [{ account: "slack", state, found: 0 }], done: state === "unasked" };
     },
-    refreshThreads: async () => undefined, renderStrip: (rows) => { strip.push(rows[0].state); },
+    refreshThreads: async () => true, renderStrip: (rows) => { strip.push(rows[0].state); },
     sleep: async (ms) => { at.t += ms; }, now: () => at.t, intervalMs: 1500, deadlineMs: 90000, runningMs: 240000, ...opts,
   });
   // Busy for over two minutes, then reported: the last word is that it couldn't be asked.
@@ -349,7 +369,7 @@ function pollOnce(getStatus, opts) {
       seq: 1,
       currentSeq: () => 1,
       getStatus: () => { calls.status += 1; return getStatus(calls.status, clock); },
-      refreshThreads: () => Promise.resolve(),
+      refreshThreads: () => Promise.resolve(true),
       renderStrip: (rows, meta) => { calls.strip.push({ rows: rows, meta: meta }); },
       sleep: () => Promise.resolve(),
       now: () => clock.t,
@@ -407,7 +427,7 @@ test("runPlatformSearch waits for EVERY submit, not just the first, before polli
     submit: (a) => (a.address === "slackA" ? gateA.promise : gateB.promise),
     submitWaitMs: 5000,
     getStatus: () => { calls.status += 1; return Promise.resolve({ accounts: [{ account: "slackA", state: "done", found: 0 }, { account: "me@example.com", state: "done", found: 0 }], done: true }); },
-    refreshThreads: () => Promise.resolve(),
+    refreshThreads: () => Promise.resolve(true),
     renderStrip: () => undefined,
     sleep: (ms) => (ms >= 5000 ? new Promise(() => undefined) : Promise.resolve()), // the bounded wait never fires here
     now: () => 0,
@@ -422,4 +442,126 @@ test("runPlatformSearch waits for EVERY submit, not just the first, before polli
   gateB.resolve();
   await run;
   assert.equal(calls.status, 1); // both settled -> now it polls
+});
+
+test("runPlatformSearch paints the searching strip BEFORE the submit settles, so a slow submit can't delay it (flow 25)", async () => {
+  // The intermittent flow-25 failure: under load the submit POST is slow, and the strip was painted only
+  // after the submit race, so "Searching <source>" never showed in time. It must paint up front.
+  const submitGate = deferred();
+  const strip = [];
+  const run = runPlatformSearch({
+    query: "phrase",
+    submitted: [{ address: "slack", kind: "slack" }],
+    sources: SOURCES,
+    seq: 1,
+    currentSeq: () => 1,
+    submit: () => submitGate.promise, // the slow submit: still in flight at the assertion
+    submitWaitMs: 5000,
+    getStatus: () => Promise.resolve({ accounts: [{ account: "slack", state: "done", found: 0 }], done: true }),
+    refreshThreads: () => Promise.resolve(true),
+    renderStrip: (rows) => strip.push(rows),
+    sleep: (ms) => (ms >= 5000 ? new Promise(() => undefined) : Promise.resolve()), // the submit-wait never fires here
+    now: () => 0,
+    intervalMs: 1500,
+    deadlineMs: 90000,
+  });
+  await flush();
+  assert.ok(strip.length >= 1, "the strip is painted before the submit settles");
+  assert.equal(strip[0][0].state, "running", "and it shows the source searching");
+  submitGate.resolve(); // let the run finish
+  await run;
+});
+
+test("runPlatformSearch retries a failed list read, even once the phrase is done, so an older hit is never lost", async () => {
+  // The phrase reports done WITH a hit on the first poll, but the first list read does not land (refreshThreads
+  // resolves false -- a transient /api/threads failure, which the caller catches and reports as false). The hit
+  // must not be lost: the loop keeps going past done and retries the read, advancing mergedFound only once it lands.
+  let reads = 0;
+  await runPlatformSearch({
+    query: "phrase",
+    submitted: [{ address: "slack", kind: "slack" }],
+    sources: SOURCES,
+    seq: 1,
+    currentSeq: () => 1,
+    getStatus: () => Promise.resolve({ accounts: [{ account: "slack", state: "done", found: 1 }], done: true }),
+    refreshThreads: () => { reads += 1; return Promise.resolve(reads !== 1); }, // read 1 "fails" (false); it retries
+    renderStrip: () => undefined,
+    sleep: () => Promise.resolve(),
+    now: () => 0,
+    intervalMs: 1500,
+    deadlineMs: 90000,
+  });
+  assert.equal(reads, 2, "the read that threw is retried on the next tick, not abandoned at done");
+});
+
+test("runPlatformSearch ignores an empty-bucket done while a slow submit is still in flight, and still merges its hit", async () => {
+  // The real slow-submit case: the submit lands only after submitWaitMs, so the first poll sees the server's
+  // empty-bucket done:true. The loop must not exit on it; once the submit lands and the source reports its hit,
+  // the hit is folded in. (A submit slower than 5s reproduces a flow-25 failure without this guard.)
+  const submitGate = deferred();
+  let polls = 0;
+  let refreshed = 0;
+  const statuses = [
+    { accounts: [], done: true }, // empty bucket before the submit lands: server says done
+    { accounts: [{ account: "slack", state: "done", found: 1 }], done: true }, // after it lands and reports
+  ];
+  await runPlatformSearch({
+    query: "phrase",
+    submitted: [{ address: "slack", kind: "slack" }],
+    sources: SOURCES,
+    seq: 1,
+    currentSeq: () => 1,
+    submit: () => submitGate.promise, // slower than submitWaitMs: still pending when the first poll runs
+    submitWaitMs: 5000,
+    getStatus: () => {
+      const s = statuses[Math.min(polls, statuses.length - 1)];
+      polls += 1;
+      if (polls === 1) submitGate.resolve(); // the submit lands right after the first (empty) poll
+      return Promise.resolve(s);
+    },
+    refreshThreads: () => { refreshed += 1; return Promise.resolve(true); },
+    renderStrip: () => undefined,
+    sleep: () => Promise.resolve(), // instant: the bounded wait fires, the loop starts while the submit is pending
+    now: () => 0,
+    intervalMs: 1500,
+    deadlineMs: 90000,
+  });
+  assert.ok(polls >= 2, "it did not exit on the empty-bucket done during the slow submit");
+  assert.equal(refreshed, 1, "it merged the hit once the submit landed and the source reported");
+});
+
+test("runPlatformSearch does not exit when the submits settle DURING the status request that saw the empty bucket", async () => {
+  // Narrow race: the submit lands WHILE the first status request is in flight, so that reply is still the
+  // empty-bucket done:true. The flag is read BEFORE the request, so the loop doesn't trust that reply; the next
+  // tick, with the source now reporting, merges the hit. (Reading the flag after the await would exit early.)
+  const submitGate = deferred();
+  let polls = 0;
+  let refreshed = 0;
+  const statuses = [
+    { accounts: [], done: true }, // the empty bucket returned by the request during which the submit settles
+    { accounts: [{ account: "slack", state: "done", found: 1 }], done: true },
+  ];
+  await runPlatformSearch({
+    query: "phrase",
+    submitted: [{ address: "slack", kind: "slack" }],
+    sources: SOURCES,
+    seq: 1,
+    currentSeq: () => 1,
+    submit: () => submitGate.promise,
+    submitWaitMs: 5000,
+    getStatus: async () => {
+      const s = statuses[Math.min(polls, statuses.length - 1)];
+      polls += 1;
+      if (polls === 1) { submitGate.resolve(); await flush(); } // the submit settles mid-request
+      return s;
+    },
+    refreshThreads: () => { refreshed += 1; return Promise.resolve(true); },
+    renderStrip: () => undefined,
+    sleep: () => Promise.resolve(),
+    now: () => 0,
+    intervalMs: 1500,
+    deadlineMs: 90000,
+  });
+  assert.ok(polls >= 2, "it did not exit on the empty-bucket done whose request overlapped the submit settling");
+  assert.equal(refreshed, 1, "it merged the hit on the next tick");
 });

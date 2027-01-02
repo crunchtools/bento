@@ -151,46 +151,61 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
 // running one, since a busy tab is asked again for minutes and only then reported (a2923). Returns once the loop settles.
 async function bentoRunPlatformSearch(opts) {
   const start = opts.now();
-  // Park a platform search per account and WAIT for the submits to land before the first status poll, so a
-  // status read can't beat them, see an empty bucket, and stop on done:true before any source reports. Never
-  // HANG on a stalled submit, though: race the submits against submitWaitMs, so one request that never settles
-  // still lets the loop start and reach its own deadline (gatehouse r5111536126). A seq change while submitting
-  // abandons the search -- a stale loop must not poll a fresh view.
+  if (opts.currentSeq() !== opts.seq) return;
+  // Paint the all-"searching" strip at once, BEFORE submitting and the first status poll, so the feedback is
+  // there the moment he searches -- it must not wait on the submit POST. A submit slower than submitWaitMs
+  // reproduces a flow-25 failure (strip missing, then the hit lost, see below); whether CI's own flow-25
+  // failure was this is unconfirmed. The first status poll repaints the strip with per-source state.
+  opts.renderStrip(bentoSearchStripRows(opts.submitted, null, opts.sources, false), { done: false, atDeadline: false });
+  // Park a platform search per account. We race the submits against submitWaitMs so a stalled submit can't
+  // hang the loop (gatehouse r5111536126), but we must NOT trust status.done until the submits have actually
+  // landed: the server returns done:true for a phrase it has no accounts for yet, so a loop that polled
+  // during a slow submit would see that empty-bucket "done", settle every row to unreachable and exit before
+  // a single source reported -- the hit never merging. ``submitsSettled`` flips true when Promise.all settles
+  // (however long that takes), and gates ``done`` below. A seq change while submitting abandons the search.
+  let submitsSettled = !opts.submit;
   if (opts.submit) {
-    await Promise.race([
-      Promise.all((opts.submitted || []).map(opts.submit)),
-      opts.sleep(opts.submitWaitMs),
-    ]);
+    const submits = Promise.all((opts.submitted || []).map(opts.submit));
+    const markSettled = function () { submitsSettled = true; };
+    submits.then(markSettled, markSettled); // settles the flag whenever the submits do, even after the race
+    await Promise.race([submits, opts.sleep(opts.submitWaitMs)]);
     if (opts.currentSeq() !== opts.seq) return;
   }
   // Hits already folded into the list. We re-fetch /api/threads ONLY when this grows -- i.e. a source
   // reported new older hits -- not every tick. That keeps the merge to when there is something to merge,
   // so a phrase that turns up no platform hits fires no extra list fetch at all.
   let mergedFound = 0;
-  // Paint the all-"searching" strip at once, before the first status round-trip, so the feedback is
-  // immediate the moment the searches are submitted.
-  opts.renderStrip(bentoSearchStripRows(opts.submitted, null, opts.sources, false), { done: false, atDeadline: false });
   while (true) {
     if (opts.currentSeq() !== opts.seq) return; // a newer search / clearSearch won -> abandon this loop
     let status = null;
+    // Read "have the submits settled?" BEFORE the request, not after: a submit that settles WHILE this status
+    // request is in flight can't vouch for a reply that reflects the server from before it landed -- that reply
+    // is still the empty bucket with done:true, and trusting it would exit early in a narrow window.
+    const settledBefore = submitsSettled;
     // A failed status REQUEST is not the same as a source that hasn't reported: warn so the strip settling to
     // "couldn't reach" can be told from the status endpoint being down, then poll on (gatehouse r5111441312).
     try { status = await opts.getStatus(opts.query); } catch (e) { console.warn("Bento: search status poll failed", e && e.name); status = null; }
     if (opts.currentSeq() !== opts.seq) return;
     const handedOut = ((status && status.accounts) || []).some(function (s) { return s.state === "running"; });
     const atDeadline = (opts.now() - start) >= ((handedOut && opts.runningMs) || opts.deadlineMs);
-    const done = !!(status && status.done);
-    // ``done`` settles any source that never reported to "unreachable", so the whole-phrase-done exit below
-    // can't leave a strip row spinning forever when the server stops tracking the query (gatehouse r5111687205).
+    // Don't trust status.done while a submit was still in flight when this status was asked: an empty bucket
+    // reports done:true (above). Once the submits have settled, a still-missing account settles to unreachable
+    // as before (r5111687205), and a submit that never settles still ends the loop at the deadline.
+    const done = settledBefore && !!(status && status.done);
     const rows = bentoSearchStripRows(opts.submitted, status, opts.sources, atDeadline, done);
     const totalFound = rows.reduce(function (n, r) { return n + (r.found || 0); }, 0);
     if (totalFound > mergedFound) {
-      mergedFound = totalFound;
-      await opts.refreshThreads(); // a source reported new older hits -> fold them in
+      // A source reported new older hits -> fold them in. refreshThreads resolves true only when the read
+      // actually landed; advance mergedFound ONLY then, so a failed (or superseded) /api/threads read leaves
+      // it pending and a later tick retries rather than marking it merged and losing the hit forever. The
+      // retry runs even once the phrase is done -- the exit below waits for the merge -- bounded by the deadline.
+      const merged = await opts.refreshThreads();
       if (opts.currentSeq() !== opts.seq) return;
+      if (merged) mergedFound = totalFound;
     }
     opts.renderStrip(rows, { done: done, atDeadline: atDeadline });
-    if (done || atDeadline) return;
+    if (atDeadline) return;
+    if (done && totalFound <= mergedFound) return; // done AND every reported hit is merged
     await opts.sleep(opts.intervalMs);
   }
 }

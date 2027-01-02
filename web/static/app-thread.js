@@ -1310,10 +1310,22 @@
   function renderHeld() {
     const box = document.getElementById("detail-held");
     if (!box) return;
+    // The box is a sibling above the scrolling message list, so its height is part of what pushes the
+    // messages down. A background poll that adds or clears a held line (the site took the action) changes
+    // that height, and the whole conversation would jump by it under a reader parked partway up (a3085).
+    // Soak up that change in the list's own scroll so the message he is reading stays exactly where it is.
+    const wasHeight = box.getBoundingClientRect().height;
     const lines = currentThread ? heldOn(currentThread).lines : [];
     box.textContent = "";
     lines.forEach(function (line) { box.appendChild(el("p", "bento-held__line", line)); });
     box.hidden = !lines.length;
+    // Only once the conversation is drawn: a fresh open renders the banner before the old messages are
+    // swapped out, and setViewMode sets a new thread's scroll itself (renderedThreadId is updated only
+    // after renderDetailBody), so leave that path to it.
+    if (detailContent && currentThread && renderedThreadId === currentThread.thread_id) {
+      const nowHeight = box.getBoundingClientRect().height;
+      if (nowHeight !== wasHeight) detailContent.scrollTop += nowHeight - wasHeight;
+    }
   }
 
   function renderDetailBody() {

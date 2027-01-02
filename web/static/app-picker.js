@@ -154,38 +154,53 @@
 
   // Restore every target thread to its pre-picker labels: re-add the originals (incl. the @-labels
   // the server stripped on a customer-label apply) and remove the labels added this session. ``restore`` tells
-  // the server so: putting a customer label back must not strip the @-labels put back with it. One request per
-  // thread, like the apply, and every one of them is sent before this returns to the click: sent in turn, a
-  // reload right after Undo lost all but the first (a2927). One that fails doesn't hold back the others.
-  // ``undoing`` (Move to) promises the threads whose archive was undone: the rest stay moved, so they get the
-  // added labels back.
+  // the server so: putting a customer label back must not strip the @-labels put back with it. ONE keepalive
+  // request carries every thread, and the server applies them all in one transaction (a3051). The old path sent
+  // one POST per thread, and a reload right after Undo severed all but the first few before they reached the
+  // server (a2927/a3051): one request can't be torn partway. One thread that fails doesn't fail the rest -- the
+  // server reports each. ``undoing`` (Move to) promises the threads whose archive was undone: the rest stay
+  // moved, so they get the added labels back.
   async function undoLabelChange(snap, addedIds, undoing) {
-    const write = async function (threadId, add, remove, restore) {
+    // Apply a batch of {thread_id, add, remove} in one keepalive request; returns {thread_id: landed?}.
+    const writeBatch = async function (threads, restore) {
+      const landed = {};
+      threads.forEach(function (t) { landed[t.thread_id] = false; });
       try {
         // postKept (keepalive) so a reload right after pressing Undo can't cancel the restore (a2923).
-        const res = await postKept("/api/threads/" + encodeURIComponent(threadId) + "/labels",
-          { add: add, remove: remove, restore: restore });
-        reflectServerLabels(threadId, res);
-        drawThreadLabels([threadId]);
-        return true;
+        const res = await postKept("/api/threads/labels", { threads: threads, restore: restore });
+        ((res && res.results) || []).forEach(function (r) {
+          if (r && !r.error) {
+            reflectServerLabels(r.thread_id, r);
+            landed[r.thread_id] = true;
+          }
+        });
+        drawThreadLabels(threads.map(function (t) { return t.thread_id; }));
+        return landed;
       } catch (err) {
         console.warn("Bento: undoing a thread's label change failed", err);
-        return false;
+        return landed; // every thread stays marked not-landed, so the caller reports the failure
       }
     };
-    const landed = await Promise.all(snap.map(function (s) {
+    const restores = snap.map(function (s) {
       const snapSet = new Set(s.labels);
       const remove = addedIds.filter(function (id) { return !snapSet.has(id); });
-      return write(s.thread_id, s.labels, remove, true);
-    }));
-    let failed = landed.filter(function (ok) { return !ok; }).length;
+      return { thread_id: s.thread_id, add: s.labels, remove: remove };
+    });
+    const landed = await writeBatch(restores, true);
+    let failed = snap.filter(function (s) { return !landed[s.thread_id]; }).length;
     if (undoing) {
       const undone = await undoing;
-      const moved = snap.filter(function (s, i) { return landed[i] && !undone.includes(s.thread_id); });
-      const putBack = await Promise.all(moved.map(function (s) { return write(s.thread_id, addedIds, [], false); }));
-      if (putBack.includes(false)) showToast("Couldn't put the label back on what stayed moved.", "danger");
+      const moved = snap.filter(function (s) { return landed[s.thread_id] && !undone.includes(s.thread_id); });
+      if (moved.length) {
+        const putBack = await writeBatch(moved.map(function (s) {
+          return { thread_id: s.thread_id, add: addedIds, remove: [] };
+        }), false);
+        if (moved.some(function (s) { return !putBack[s.thread_id]; })) {
+          showToast("Couldn't put the label back on what stayed moved.", "danger");
+        }
+      }
       // One that stayed moved and kept its label is as it should be: undoAction has said why.
-      failed = snap.filter(function (s, i) { return !landed[i] && undone.includes(s.thread_id); }).length;
+      failed = snap.filter(function (s) { return !landed[s.thread_id] && undone.includes(s.thread_id); }).length;
     }
     if (failed) {
       showToast("Couldn't undo the label change"

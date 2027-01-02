@@ -1192,3 +1192,45 @@ class ThreadsMixin(_Base):
         # to drain it. Cheap no-op when nothing was queued.
         self._sync.poke()
         return _json(200, {"message_labels": per_message, "label_ids": union}, origin)
+
+    def _thread_labels_batch(self, origin: str | None, body: bytes) -> Response:
+        """POST /api/threads/labels {threads: [{thread_id, add?, remove?}], restore?}: apply a label
+        change to SEVERAL whole threads in ONE request, the server applying them in one transaction. The
+        Move-to Undo uses this to put back every moved conversation's labels at once, so a reload firing
+        right after the Undo cannot sever some of the restores partway -- the old path sent one keepalive
+        POST per thread, and under load only the first few reached the server before unload. Returns
+        ``results``: one entry per requested thread, in order, each carrying ``message_labels`` and
+        ``label_ids`` as the single-thread route does, or ``error`` for an unknown thread, so a partial
+        failure is reported rather than fatal."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_threads = parsed.get("threads")
+        if not isinstance(raw_threads, list):
+            return _json(400, {"error": "threads must be a list"}, origin)
+        items: list[tuple[str, list[int], list[int]]] = []
+        for entry in raw_threads:
+            if not isinstance(entry, dict) or not isinstance(entry.get("thread_id"), str):
+                return _json(400, {"error": "each thread needs a thread_id"}, origin)
+            items.append((entry["thread_id"], _int_list(entry.get("add")), _int_list(entry.get("remove"))))
+        applied = self._store.set_thread_labels_batch(items, restore=parsed.get("restore") is True)
+        # One union query for every thread that changed, not one per thread (the single route's per-request
+        # labels_for_thread would be an N+1 across the batch); path order matches the single route's.
+        unions = self._store.labels_for_threads([tid for tid, per_message in applied if per_message is not None])
+        results: list[dict[str, object]] = []
+        for thread_id, per_message in applied:
+            if per_message is None:
+                results.append({"thread_id": thread_id, "error": "no such thread"})
+                continue
+            # Same per-thread shape as the single route: the detail chips read message_labels, the list
+            # row reads the thread's label union.
+            results.append(
+                {
+                    "thread_id": thread_id,
+                    "message_labels": per_message,
+                    "label_ids": [label.id for label in unions.get(thread_id, [])],
+                }
+            )
+        # Filing under a customer label may have queued Gmail delabels (item 6); one poke drains them all.
+        self._sync.poke()
+        return _json(200, {"results": results}, origin)

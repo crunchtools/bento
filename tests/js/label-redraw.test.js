@@ -86,6 +86,8 @@ function page({ has = [], search = false, open = true } = {}) {
   return seen;
 }
 const answer = (...ids) => ({ label_ids: ids, message_labels: { m1: ids, m2: ids } });
+// The Undo now posts to the batched /api/threads/labels, whose answer wraps each thread's result in ``results``.
+const batchAnswer = (...ids) => ({ results: [{ thread_id: TID, ...answer(...ids) }] });
 
 for (const search of [false, true]) {
   const where = search ? "its search-results row" : "its list row";
@@ -198,7 +200,7 @@ test("Undo takes the label off the open conversation and its row, and stays in t
   p.posts[0].land(answer(7));
   await settle();
   p.toasts[0].action.onClick();
-  p.posts[1].land(answer());
+  p.posts[1].land(batchAnswer());
   await settle();
   assert.deepEqual(p.drawn.bar, []);
   assert.deepEqual(p.drawn.row, []);
@@ -419,9 +421,10 @@ test("a2923: undo after a refresh restores what was really there before his chan
   const undoPosts = p.calls.posts.length;
   p.calls.toasts.at(-1).action.onClick(); // press Undo
   await settle();
-  const undo = bodyOf(p.calls.posts[undoPosts]); // the undo's own write
-  assert.ok(undo.add.includes(ACTION.id), "undo re-adds the label that was really there: " + JSON.stringify(undo));
-  assert.ok(undo.remove.includes(TRAVEL.id), "undo removes the one he added");
+  const undo = bodyOf(p.calls.posts[undoPosts]); // the undo's own (batched) write: one thread here
+  const write = undo.threads[0];
+  assert.ok(write.add.includes(ACTION.id), "undo re-adds the label that was really there: " + JSON.stringify(undo));
+  assert.ok(write.remove.includes(TRAVEL.id), "undo removes the one he added");
 });
 
 test("a2923: a hidden picker does nothing", () => {

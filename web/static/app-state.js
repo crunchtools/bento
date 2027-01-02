@@ -121,6 +121,21 @@
   // "searching…" strip model + its end-state meta, kept here so re-rendering the search view (threads
   // re-fetched as older hits merge) repaints the strip in place instead of losing it.
   let enabledAccounts = [];
+  // A phrase search fired in the gap after the inbox shows but before startup has read the enabled accounts
+  // (/api/accounts, loadAccountPrefs) and the source declarations (/api/sources) would compute an empty submit
+  // set and quietly search nothing (a2871 follow-up). startPlatformSearch awaits these two settle-gates -- each
+  // resolved once its first read lands, success or failure -- so the search waits for the values it needs WITHOUT
+  // either read gating first render. accountsReadOk records whether any accounts read has succeeded, so a first
+  // read that failed (loadAccountPrefs swallows its error) is retried once at search time rather than left empty.
+  function bentoSettleGate() {
+    let resolve;
+    let settled = false;
+    const promise = new Promise(function (r) { resolve = r; });
+    return { promise: promise, settle: function () { if (!settled) { settled = true; resolve(); } } };
+  }
+  const accountsReadGate = bentoSettleGate();
+  const sourcesReadGate = bentoSettleGate();
+  let accountsReadOk = false;
   let searchStripRows = [];
   let searchStripMeta = { done: false, atDeadline: false };
   // Sync/refresh UI state: the last freshness line (now carried on the toolbar ⟳), whether a sync is

@@ -129,23 +129,42 @@ _REPORTER_SEP = "\u203a"
 
 
 def _failed_flows(stdout: str) -> list[tuple[str, str]]:
-    """``(title, first-error-line)`` for each failed test in Playwright's list-reporter output. Each failure
-    is an ``N) <file>.spec.cjs:<line>:<col> `` + separator + `` <title>`` entry, usually with an error line
-    below it. The title (the part after the separator, e.g. ``flow 20: starring...``) is what a reader needs;
-    pytest truncates the failure message to its first line and drops the captured body in CI, so the caller
-    leads with this title and also prints it to stdout."""
+    """``(title, detail)`` for each failed test in Playwright's list-reporter output. Each failure is an
+    ``N) <file>.spec.cjs:<line>:<col> `` + separator + `` <title>`` entry, followed by the error block. The
+    title (the part after the separator, e.g. ``flow 20: starring...``) is what a reader needs first; pytest
+    truncates the failure message to its first line and drops the captured body in CI, so the caller leads
+    with this title and also prints it to stdout. The detail names the assertion -- the error, the locator,
+    the expected/received counts and the failing spec line -- so a future failure is diagnosable from the
+    short summary alone, without digging the runner-only playwright log out of CI."""
+    header_re = re.compile(r"\s*\d+\)\s+(.+\.spec\.cjs:.+\S)\s*$")
     lines = stdout.splitlines()
+    headers = [(i, m) for i, ln in enumerate(lines) if (m := header_re.match(ln))]
     out: list[tuple[str, str]] = []
-    for i, line in enumerate(lines):
-        match = re.match(r"\s*\d+\)\s+(.+\.spec\.cjs:.+\S)\s*$", line)
-        if match is None:
-            continue
+    for idx, (i, match) in enumerate(headers):
         entry = match.group(1).strip()
         title = entry.split(_REPORTER_SEP)[-1].strip() or entry
-        detail = next(
-            (s for nxt in lines[i + 1 : i + 6] if (s := nxt.strip()) and not s.startswith(("at ", "─"))),
-            "",
-        )
+        spec_file = entry.split(_REPORTER_SEP)[0].strip().split(":")[0]  # e.g. "flows.spec.cjs"
+        end = headers[idx + 1][0] if idx + 1 < len(headers) else len(lines)
+        window = [ln.strip() for ln in lines[i + 1 : end]]
+        # The first of each labelled line, in a stable order, so a repeated call-log entry can't duplicate them.
+        seen: dict[str, str] = {}
+        for s in window:
+            if s.startswith(("Error:", "Locator:", "Expected:", "Received:")):
+                seen.setdefault(s.split(":", 1)[0], s)
+        spec_line = ""
+        for ln in window:
+            loc = re.match(r">\s*(\d+)\s*\|", ln)
+            if loc is not None:
+                spec_line = loc.group(1)
+                break
+        # Short, useful parts FIRST -- CI truncates the one-line summary to ~240 chars, which otherwise drops the
+        # received value and spec line. Lead with the spec line and the counts, then the error, then the (often
+        # long) locator.
+        ordered: list[str] = []
+        if spec_line:
+            ordered.append(f"at {spec_file}:{spec_line}")
+        ordered += [seen[k] for k in ("Received", "Expected", "Error", "Locator") if k in seen]
+        detail = " | ".join(ordered) or next((s for s in window[:5] if s and not s.startswith(("at ", "─"))), "")
         out.append((title, detail))
     return out
 
@@ -204,3 +223,63 @@ def test_everyday_flows(bento_server: tuple[str, Path, Path], tmp_path: Path) ->
             f"---- full reporter output ----\n{result.stdout}\n{result.stderr}\n"
             f"---- bento server log (tail) ----\n{_tail(log_path)}"
         )
+
+
+def test_failed_flows_names_the_assertion() -> None:
+    """The parsed detail must name the assertion -- error, locator, expected/received and the failing spec
+    line -- so CI's one-line summary is diagnosable without the runner-only playwright log (gatehouse)."""
+    stdout = "\n".join(
+        [
+            f"  x  1 flows.spec.cjs:1896:1 {_REPORTER_SEP} flow 25: an exact-phrase search merges an older hit (20.9s)",
+            "",
+            f"  1) flows.spec.cjs:1896:1 {_REPORTER_SEP} flow 25: an exact-phrase search merges an older hit ",
+            "",
+            "    Error: expect(locator).toHaveCount(expected) failed",
+            "",
+            "    Locator:  locator('.bento-search-strip__row--running').filter({ hasText: 'Searching Slack' })",
+            "    Expected: 1",
+            "    Received: 0",
+            "    Timeout:  20000ms",
+            "",
+            "      1910 |   // the strip shows the source searching",
+            "    > 1912 |   await expect(page.locator('.bento-search-strip__row--running')).toHaveCount(1);",
+            "           |                                                                    ^",
+            "        at /tmp/x/browser/flows.spec.cjs:1912:99",
+            "",
+        ]
+    )
+    flows = _failed_flows(stdout)
+    assert len(flows) == 1
+    title, detail = flows[0]
+    assert title == "flow 25: an exact-phrase search merges an older hit"
+    assert "Error: expect(locator).toHaveCount(expected) failed" in detail
+    assert "Searching Slack" in detail  # the locator
+    assert "Expected: 1" in detail and "Received: 0" in detail
+    assert "at flows.spec.cjs:1912" in detail  # the failing assertion's line, not the test's declaration line
+    # Short, useful parts first, so CI's ~240-char truncation keeps the spec line and the counts: spec line,
+    # then Received, then Expected, then Error, then the (long) locator.
+    assert detail.startswith("at flows.spec.cjs:1912")
+    assert detail.index("Received: 0") < detail.index("Expected: 1") < detail.index("Error:") < detail.index("Locator:")
+
+
+def test_failed_flows_reads_two_failures_independently() -> None:
+    """Two failures in one run each get their own title and detail, with no bleed between their windows."""
+    stdout = "\n".join(
+        [
+            f"  1) flows.spec.cjs:10:1 {_REPORTER_SEP} flow A: first ",
+            "    Error: first broke",
+            "    Expected: 2",
+            "    Received: 3",
+            "    > 12 |   await expect(x).toHaveCount(2);",
+            "",
+            f"  2) gmail.spec.cjs:40:1 {_REPORTER_SEP} flow B: second ",
+            "    Error: second broke",
+            "    > 44 |   await expect(y).toBeVisible();",
+            "",
+        ]
+    )
+    flows = _failed_flows(stdout)
+    assert [t for t, _ in flows] == ["flow A: first", "flow B: second"]
+    assert "Expected: 2" in flows[0][1] and "Received: 3" in flows[0][1] and "at flows.spec.cjs:12" in flows[0][1]
+    assert "second broke" in flows[1][1] and "at gmail.spec.cjs:44" in flows[1][1]
+    assert "Expected" not in flows[1][1]  # flow B has no count line; flow A's must not bleed in

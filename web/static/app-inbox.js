@@ -699,12 +699,46 @@
     // In parallel with the stored hits: ask every account whose SOURCE can search its own web history to
     // run the same phrase, and fold older hits in as each reports. Guarded by `seq`, so a newer search or
     // clearSearch (both bump loadSeq) stops it. No searchable account -> nothing submitted, stored hits stand.
-    startPlatformSearch(q, seq);
+    startPlatformSearch(q, seq).catch(function (e) { console.warn("Bento: platform search failed to start", e); });
+  }
+
+  // Load the source declarations (GET /api/sources) that the platform-search submit set and the capability-gated
+  // controls read. Seeds from the per-device UI-state cache at once (correct on reload), then refreshes; a failed
+  // read keeps that cached seed as the fallback. Either way it opens sourcesReadGate, so a search waiting on the
+  // declarations proceeds (a2871), and repaints on success so capability-gated controls fill in. Fire-and-forget
+  // from app-shell init -- it never gates first render.
+  async function loadSourceDeclarations() {
+    BENTO_SOURCES = uiState.sources || {};
+    try {
+      const doc = await getJSON("/api/sources");
+      const byId = {};
+      ((doc && doc.sources) || []).forEach(function (s) { if (s && s.id) byId[s.id] = s; });
+      BENTO_SOURCES = byId;
+      uiState.sources = byId;
+      persistUiState();
+      sourcesReadGate.settle(); // declarations are in: a platform search waiting on them can proceed
+      applyCurrentView(); // capability-gated controls fill in now the declarations are in
+    } catch (e) {
+      console.warn("Bento: loading source declarations failed", e); // the cached seed stands as the fallback
+      sourcesReadGate.settle(); // still open the gate so a waiting search proceeds on the cached declarations
+    }
   }
 
   // Submit the phrase to each searchable account and drive the poll/merge loop (a2871). Descriptor-driven:
   // the submit set is bentoSearchableAccounts off the loaded declarations, never a source name.
-  function startPlatformSearch(q, seq) {
+  async function startPlatformSearch(q, seq) {
+    // Startup reads the enabled accounts and the source declarations AFTER the inbox is shown (app-shell init), so a
+    // search fired in that gap would compute an empty submit set and quietly search nothing (a2871 follow-up). Wait
+    // for the first read of each to settle -- this gates only the platform search, never first render -- then decide.
+    await accountsReadGate.promise;
+    await sourcesReadGate.promise;
+    // A first accounts read that failed left the set empty and swallowed its error; read once more now rather than
+    // silently searching nothing. A failed sources read keeps the cached declarations (BENTO_SOURCES) as its fallback.
+    if (!accountsReadOk) await loadAccountPrefs();
+    if (seq !== loadSeq) return; // a newer search or clearSearch took over while we waited
+    // Repaint now the two values are in: the "can't be searched on the web" notice reads the same accounts and
+    // sources, so it shows from here even when nothing can be web-searched and no strip follows (a2871 follow-up).
+    applyCurrentView();
     const submitted = bentoSearchableAccounts(enabledAccounts, BENTO_SOURCES);
     if (!submitted.length) return; // no source can search its own history here -> stored hits only
     // bentoRunPlatformSearch submits the searches (waiting, but bounded, so a status read can't beat them and
@@ -720,9 +754,11 @@
       submitWaitMs: 5000,
       getStatus: function (query) { return getJSON("/api/search/status?q=" + encodeURIComponent(query)); },
       refreshThreads: async function () {
-        // Re-read the stored search so platform hits ingested server-side this tick merge in; the server
-        // owns the row merge, so this is a plain re-fetch, not a client-side splice.
-        try { await readSearchResults(q, seq); } catch (e) { void e; }
+        // Re-read the stored search so platform hits ingested server-side this tick merge in; the server owns
+        // the row merge, so this is a plain re-fetch, not a client-side splice. Resolve true only when the read
+        // actually applied: a failed read (throws) or one superseded by a newer from-top read (false) leaves
+        // the merge pending so the loop retries it, instead of swallowing the error and losing the hit.
+        try { return await readSearchResults(q, seq); } catch (e) { void e; return false; }
       },
       renderStrip: function (rows, meta) { searchStripRows = rows; searchStripMeta = meta; applyCurrentView(); },
       sleep: function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); },

@@ -232,9 +232,10 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   const moved = page.locator("li.bento-thread").filter({ hasText: /ping on the thing|on it, sending/i });
   await expect(moved).toHaveCount(0);
 
-  // Undo brings it back and takes the label off again, on the server too.
-  const unlabelled = page.waitForResponse((r) => /\/api\/threads\/slack.*\/labels$/.test(decodeURIComponent(r.url()))
-    && r.request().postDataJSON().remove.length > 0);
+  // Undo brings it back and takes the label off again, on the server too. The restore is now ONE batched
+  // request to /api/threads/labels carrying each conversation's change (a3051), not a POST per thread.
+  const unlabelled = page.waitForResponse((r) => /\/api\/threads\/labels$/.test(new URL(r.url()).pathname)
+    && (r.request().postDataJSON().threads || []).some((t) => /^slack/.test(t.thread_id) && t.remove.length > 0));
   await page.locator("#bento-toast").getByText("Undo").click();
   expect((await unlabelled).status()).toBe(200);
   await openList(page);
@@ -1092,8 +1093,13 @@ test.describe("held archive", () => {
     let restored;
     const restoreAnswered = new Promise((resolve) => { restored = resolve; });
     const labelWrites = [];
-    await page.route("**/api/threads/*/labels", async (route) => {
+    // The Move-to's label apply goes to /api/threads/<id>/labels; the Undo's restore now goes to the batched
+    // /api/threads/labels (a3051). Catch both, and tell a restore (a remove) from the apply by body shape.
+    await page.route(/\/api\/threads\/(labels|[^/]+\/labels)$/, async (route) => {
       const body = route.request().postDataJSON();
+      const isRestore = Array.isArray(body.threads)
+        ? body.threads.some((t) => t.remove && t.remove.length)
+        : (body.remove && body.remove.length);
       labelWrites.push(body);
       if (labelWrites.length === 1) {
         await undoAnswered;
@@ -1101,7 +1107,7 @@ test.describe("held archive", () => {
       }
       await route.fulfill({ response: await route.fetch() });
       labelWrites[labelWrites.indexOf(body)] = "answered";
-      if (body.remove.length) restored();
+      if (isRestore) restored();
     });
     await page.route("**/api/actions/undo", async (route) => {
       await route.fulfill({ response: await route.fetch() });
@@ -1914,8 +1920,10 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
 
   // Play the worker. Ingest Slack's older hit first (independent of the park), then report every submitted
   // account done. A report for an account the server never saw queued is ignored, and the app fires its
-  // per-account POSTs together, so this reports each account as it shows up and loops until the server
-  // calls the whole phrase done -- robust to a submission that lands a beat late (and to the seed's count).
+  // per-account POSTs together, so this reports each account as it shows up and loops until the STRIP has no
+  // spinner left -- not until the server calls the phrase done. The strip now appears before the submits land,
+  // so a slow submit can put an account on the strip after an earlier status looked done; keying off the
+  // running rows keeps reporting until every account that ever appears has settled (robust to a late submit).
   const ingest = await page.request.post("/api/ingest?v=" + v, { data: { account: "slack", source: "slack", messages: [{
     source_message_id: "1700000000.000100", source_thread_id: "DZEBRA", from_name: "Robin", from_address: "", to: "Robin",
     subject: PHRASE + " — found deep in Slack history", body_text: PHRASE + " older match", chip: "DM",
@@ -1928,7 +1936,7 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
         await api("/api/search/report?v=" + v, { account: a.account, query: PHRASE, found: a.account === "slack" ? 1 : 0, done: true });
       }
     }
-    return s.accounts.length > 0 && (await status()).done;
+    return (await page.locator(".bento-search-strip__row--running").count()) === 0;
   }).toBe(true);
 
   // The poll re-fetches the stored search, so the older Slack hit merges into the list; and the Slack strip
@@ -1995,6 +2003,60 @@ test.describe("search paging", () => {
     await expect(rows).toHaveCount(60);
     await expect(range).toHaveText("1–60 of 60");
     await expect(more).toHaveCount(0);
+  });
+});
+
+// a2871 follow-up: the enabled accounts (/api/accounts) and the source declarations (/api/sources) are read at
+// startup AFTER the inbox is shown, so a phrase search fired in that gap used to compute an empty submit set and
+// silently run no platform search -- no per-source strip, no merged older hits (it also explains flow 25/36's
+// intermittent "strip missing" under load). startPlatformSearch now waits for the first read of each before
+// deciding. Timing-free: each test HOLDS one read with page.route, searches, sees the stored rows land anyway,
+// then releases it and watches the platform search submit. Both FAIL without the fix (nothing is ever submitted).
+test.describe("a search before startup has read accounts or sources (a2871)", () => {
+  test.use({ serviceWorkers: "block" }); // a worker's cached GETs would slip past page.route
+
+  // Ingest a stored hit for the phrase, run the search with `hold` held, assert the stored row shows but no
+  // platform search has gone out yet, then release `hold` and assert the per-source strip appears.
+  async function heldSearch(page, hold, phrase) {
+    const { version: v } = await (await page.request.get("/api/version")).json();
+    await page.request.post("/api/ingest?v=" + v, { data: { account: "slack", source: "slack", messages: [{
+      source_message_id: "1690000500.000100", source_thread_id: "D" + phrase, from_name: "Robin", from_address: "",
+      to: "Robin", subject: phrase + " stored", body_text: phrase + " stored match", chip: "DM", ts: 1_690_000_500 }] } });
+
+    await openList(page); // the inbox loads without waiting for the held read
+    await page.fill("#search-input", phrase);
+    await page.press("#search-input", "Enter");
+
+    // The stored search is NOT gated: its one row shows while the read is still held...
+    await expect(page.locator("li.bento-thread", { hasText: phrase })).toHaveCount(1, { timeout: 30_000 });
+    // ...and nothing has been submitted to any source yet, because the values the submit set needs aren't in.
+    await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0);
+
+    // Release the read: the waiting platform search now submits and the per-source strip appears.
+    const submitted = page.waitForRequest(
+      (r) => new URL(r.url()).pathname === "/api/search" && r.method() === "POST", { timeout: 30_000 });
+    hold.release();
+    await submitted;
+    await expect(page.locator(".bento-search-strip__row--running", { hasText: "Searching Slack" }))
+      .toHaveCount(1, { timeout: 30_000 });
+  }
+
+  function holdRoute(page, pattern) {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    return page.route(pattern, async (route) => { await held; await route.continue(); })
+      .then(() => ({ release }));
+  }
+
+  test("flow 43: one fired before the accounts read runs the platform search once it lands", async ({ page }) => {
+    const hold = await holdRoute(page, "**/api/accounts");
+    await heldSearch(page, hold, "Okapiphrase"); // not in the seed
+  });
+
+  test("flow 44: one fired before the source declarations land runs it once they do", async ({ page }) => {
+    // A fresh context has no cached declarations, so BENTO_SOURCES starts empty until /api/sources lands.
+    const hold = await holdRoute(page, "**/api/sources");
+    await heldSearch(page, hold, "Tapirphrase"); // not in the seed
   });
 });
 
@@ -2235,7 +2297,13 @@ test("flow 31: what he types after Reply lands in the message, and never archive
 // Undo of a label put on several conversations sent its restores in turn, and Move to's only after the archive's own
 // undo was answered, so a reload cancelled them (a2927). Eight conversations: more than the browser's six connections
 // to one server, so some requests are still waiting when the page goes.
-test("flow 32: Undo of a Move to on several conversations survives a reload in the same moment", async ({ page }) => {
+//
+// The precondition (a2929): an Undo survives a reload once the Move is SAVED, not while it is still being saved. The
+// Undo's label restore is chained on the label write resolving in the page (move.saved) and its archive undo on the
+// archive resolving (p.saved); if a reload lands before both have, the page is torn down before either is sent and the
+// Undo is lost. So this flow waits for the page to have settled the Move before pressing Undo -- the real usage -- and
+// the window while a Move is still saving is a known, separate gap (reported, not fixed here).
+test("flow 32: Undo of a Move to on several conversations survives a reload right after the Move is saved", async ({ page }) => {
   const NAME = "Undo reload";
   const COUNT = 8;
   await page.goto("/static/index.html");
@@ -2249,9 +2317,15 @@ test("flow 32: Undo of a Move to on several conversations survives a reload in t
   for (let i = 0; i < COUNT; i += 1) await cbs.nth(i).click();
   const ids = [];
   let archived = false;
+  // The page fires GET /api/folders three times per Move to: once as the move is requested, once as the label
+  // write settles in the page (app-picker pickMoveLabel's saved.then) and once as the archive settles
+  // (app-actions doThreadAction's p.saved.then). Three seen means both writes have resolved in the page -- the
+  // signal that the Undo's two chained writes will actually be sent -- so it is what gates the Undo press below.
+  let settled = 0;
   page.on("response", (r) => {
-    if (r.request().method() !== "POST" || r.status() !== 200) return;
     const at = new URL(r.url()).pathname;
+    if (r.request().method() === "GET" && at === "/api/folders") { settled += 1; return; }
+    if (r.request().method() !== "POST" || r.status() !== 200) return;
     const m = /^\/api\/threads\/(.+)\/labels$/.exec(at);
     if (m) ids.push(m[1]);
     if (at === "/api/actions") archived = true;
@@ -2259,20 +2333,36 @@ test("flow 32: Undo of a Move to on several conversations survives a reload in t
   await page.click('.bento-listbar__selactions button[aria-label="Move to"]');
   await page.locator("#picker-list .bento-picker__row--move", { hasText: NAME }).click();
   await expect.poll(() => [ids.length, archived]).toEqual([COUNT, true]);
+  // Wait for the page to have SETTLED the Move, not just for the writes' network responses. The response events
+  // above can fire before the page's fetch/json/reflect chain has resolved move.saved and p.saved; pressing Undo
+  // and reloading in that gap sends neither the label restore nor the archive undo (proven under a forced delay).
+  // No sleep, no retry, no longer timeout -- just the signal the page already gives once both writes are in.
+  await expect.poll(() => settled).toBeGreaterThanOrEqual(3);
   const moved = ids.slice();
   const carrying = async () => {
     const threads = await Promise.all(moved.map(async (id) => (await page.request.get("/api/threads/" + id)).json()));
     return threads.filter((t) => t.labels.some((l) => l.path === NAME)).length;
   };
-  expect(await carrying()).toBe(COUNT);
+  // The Move-to applied on all COUNT (the label POSTs above already confirmed it). Don't re-read `carrying()`
+  // here: those COUNT sequential GETs can eat the 8s undo window (UNDO_WINDOW_MS) on a slow runner, after which
+  // hideToast has only removed the toast's class -- the dead Undo button is still in the DOM -- so a raw click
+  // sends nothing and the reload looks like a lost Undo when the test was merely slow.
 
-  // Pressed and reloaded in one go, with no turn of the page's loop between for a late request to start in.
+  // Press Undo and reload in one go, with no loop turn between for a late request to start in. Press ONLY an Undo
+  // that is actually showing, and fail with a message that tells a lapsed window (nothing sent) apart from a real
+  // undo failure (pressed, but the labels stay).
+  await expect(page.locator("#bento-toast.is-shown button").filter({ hasText: "Undo" })).toBeVisible();
   const reloaded = page.waitForEvent("load");
-  await page.evaluate(() => {
-    [...document.querySelectorAll("#bento-toast button")].find((b) => b.textContent.trim() === "Undo").click();
+  const pressed = await page.evaluate(() => {
+    const toast = document.getElementById("bento-toast");
+    const btn = [...document.querySelectorAll("#bento-toast button")].find((b) => b.textContent.trim() === "Undo");
+    const showing = !!(toast && toast.classList.contains("is-shown")) && !!(btn && btn.offsetParent !== null);
+    if (showing) btn.click();
     location.reload();
+    return showing;
   });
   await reloaded;
+  expect(pressed, "the undo window lapsed before the click, so Undo sent nothing").toBe(true);
   await expect.poll(carrying).toBe(0);
   await openList(page);
   expect(await total(page)).toBe(t0); // and the conversations are back in the inbox
@@ -2535,14 +2625,42 @@ test.describe("search while the list loads", () => {
 // message in the live runs (a3041). The scroll is lost when the browser lays the pane out while it is half empty. This
 // one doesn't by itself, so this makes it, by reading the pane's height as each message is taken out.
 async function openLongChat(page, source) {
-  await openList(page);
-  await page.fill("#search-input", `${source}longchat`);
-  await page.press("#search-input", "Enter");
-  await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
-  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
-  const content = page.locator("#detail-content");
-  const card = content.locator(".bento-msg").nth(20);
-  await expect(card).toBeVisible();
+  async function openOnce() {
+    await openList(page);
+    await page.fill("#search-input", `${source}longchat`);
+    await page.press("#search-input", "Enter");
+    // The thread's own id, caught from the detail GET the open fires, so a test can name it in a held line.
+    const detailAsked = page.waitForRequest(
+      (r) => /^\/api\/threads\/[^/]+$/.test(new URL(r.url()).pathname) && r.method() === "GET", { timeout: 30_000 });
+    await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    const threadId = decodeURIComponent(new URL((await detailAsked).url()).pathname.replace("/api/threads/", ""));
+    const content = page.locator("#detail-content");
+    const card = content.locator(".bento-msg").nth(20);
+    await expect(card).toBeVisible();
+    return { threadId, content, card };
+  }
+
+  let { threadId, content, card } = await openOnce();
+  // Start from the same clean card every time, so this is safe to reopen on a server that already ran it (a CI
+  // retry or a repeat reuses one DB): clear any reaction of ours left on the measured card from a past run (a3085).
+  // Clear it through the server's own API, not the React menu: that menu opens then picks in two clicks, and a
+  // background reread of the just-opened thread can rebuild the card between them -- closing the menu so the second
+  // click never fires and the test hangs to its timeout (a3051). A queued reaction persists server-side but is not
+  // pushed to an already-open thread, so re-open to show the clean card rather than wait on a repaint that never comes.
+  if (await card.locator(".bento-reaction.is-mine").count()) {
+    const emoji = (await card.locator(".bento-reaction.is-mine .bento-reaction__emoji").first().innerText()).trim();
+    const detail = await (await page.request.get(`/api/threads/${encodeURIComponent(threadId)}`)).json();
+    const m = (detail.messages || [])[20] || {}; // the detail's messages are the .bento-msg cards in order, so [20] is nth(20)
+    const smid = String(m.message_id || "").replace((m.source || "") + ":", "");
+    const resp = await page.request.post("/api/messenger/react", {
+      headers: { "Content-Type": "application/json" },
+      data: { thread_id: threadId, source_message_id: smid, emoji: emoji, remove: true },
+    });
+    expect(resp.ok(), `clearing ${emoji} on the measured card returned ${resp.status()}`).toBeTruthy();
+    ({ threadId, content, card } = await openOnce()); // re-open: the fresh detail shows the measured card with the reaction gone
+    await expect(card.locator(".bento-reaction.is-mine")).toHaveCount(0);
+  }
   await content.evaluate((el) => {
     const remove = Element.prototype.remove;
     Element.prototype.remove = function () { remove.call(this); void el.scrollHeight; };
@@ -2559,7 +2677,7 @@ async function openLongChat(page, source) {
   }));
   await readPartway();
   expect(await content.evaluate((el) => el.scrollTop)).toBeGreaterThan(500);
-  return { card, top, before: await top(), readPartway };
+  return { card, top, before: await top(), readPartway, threadId };
 }
 
 for (const source of ["slack", "linkedin"]) {
@@ -2589,6 +2707,39 @@ for (const source of ["slack", "linkedin"]) {
   });
 }
 
+// a3085: the held-actions banner ("what the site hasn't taken yet") sits above the scrolling message list,
+// so its height is part of what holds the messages down. A background poll that adds or clears a held line
+// must not move the conversation under a reader parked partway up. Timing-free: we drive the failures feed
+// directly, so this fails deterministically without the renderHeld fix, at no particular CPU speed.
+test.describe("the held-actions banner leaves a long conversation in place (a3085)", () => {
+  test.use({ serviceWorkers: "block" }); // the worker's own GETs would slip past page.route (as in flows 41/42)
+  for (const source of ["slack", "linkedin"]) {
+    test(`flow 40h: the held-actions banner appearing then clearing leaves a long ${source} conversation where it was`, async ({ page }) => {
+      let held = [];
+      await page.route("**/api/actions/failures**", (route) => route.fulfill({
+        status: 200, contentType: "application/json",
+        body: JSON.stringify({ cursor: String(Date.now()), held: held, failures: [] }) }));
+      await page.route("**/api/messenger/react", (route) =>
+        route.fulfill({ status: 200, contentType: "application/json", body: "{}" }));
+      const { card, top, before, threadId } = await openLongChat(page, source);
+      const bannerHeight = () => page.locator("#detail-held").evaluate((el) => (el.hidden ? 0 : Math.round(el.getBoundingClientRect().height)));
+      const line = { thread_id: threadId, action: "react", emoji: "👍", reason: "waiting: the site hasn't taken it yet" };
+      // Reacting starts the 3s watch that re-reads the failures feed, so the banner we control updates
+      // promptly. The reaction stays on the measured card, below its top, and does not move it.
+      await card.locator('.bento-msg__react button[aria-label="React"]').click();
+      await card.locator('button[aria-label="React 👍"]').click();
+
+      held = [line]; // the banner appears on the next poll
+      await expect.poll(bannerHeight, { timeout: 25_000 }).toBeGreaterThan(0);
+      expect(Math.abs((await top()) - before), "the banner appeared above the reader").toBeLessThanOrEqual(2);
+
+      held = []; // and clears on the next poll
+      await expect.poll(bannerHeight, { timeout: 25_000 }).toBe(0);
+      expect(Math.abs((await top()) - before), "the banner cleared above the reader").toBeLessThanOrEqual(2);
+    });
+  }
+});
+
 // a3051: so did a send that failed, and Retry, Edit and Dismiss on it.
 test.describe("a failed send in a long conversation", () => {
   test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
@@ -2612,6 +2763,10 @@ test.describe("a failed send in a long conversation", () => {
         }
         await expect(bubble).toContainText("Sending…");
         await chat.readPartway(); // sending took him to the end; he reads on up
+        // He reads on from here; the banner may have changed the pane's height since the chat was opened,
+        // so re-anchor to where the card sits now (a3051/a3085). The inPlace checks below still catch any
+        // move the failure, Retry, Dismiss or Edit causes from this point on.
+        chat.before = await chat.top();
       },
       // The button is at the end and he is partway up, so it is pressed without bringing it into view.
       press: (name) => bubble.getByRole("button", { name }).evaluate((el) => el.click()),

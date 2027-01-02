@@ -16,9 +16,12 @@ const GONE = "the page loaded again and ended the script";
 
 // A worker with one LinkedIn tab (or none, or ``tabs``), a queue on the server, and a clock that jumps over every wait.
 // A tab's own ``look`` answers BENTO_LI_LOOK, null when it is silent, and its ``walk`` answers BENTO_LI_WALK.
-function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? [tab] : [], busy = () => "", run = () => ({ ok: true }), sends = [], actions = [] }) {
+// ``platformTabs`` are open tabs for the fixed chat sources OTHER than LinkedIn (messenger, messages), each
+// ``{ match, id, url, searchReply }``: ``match`` is the driver's tab-query pattern, ``searchReply`` is what its
+// tab answers BENTO_SEARCH with -- an object, or null for a tab that never answers (its search times out).
+function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? [tab] : [], busy = () => "", run = () => ({ ok: true }), sends = [], actions = [], people = [], searches = {}, search = null, platformTabs = [] }) {
   const heard = (m, id) => typing.forEach((fn) => fn(m, { tab: { id } }, noop));
-  const log = { walks: [], looks: [], visited: [], jobs: [], reports: [], fetched: [], diags: [] };
+  const log = { walks: [], looks: [], visited: [], jobs: [], reports: [], searched: [], fetched: [], diags: [] };
   let now = 1e12;
   const noop = () => undefined;
   const listener = { addListener: noop };
@@ -31,6 +34,8 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
       return said && { open: (tab.url.match(/thread\/([^/]+)/) || [])[1] || "", busy: busy(now), walking: false, front: false, ...said };
     },
     BENTO_LI_WALK: (m, tab) => { log.walks.push({ tab: tab.id, late: now > m.before, cid: m.cid, at: tab.url }); return tab.walk ? tab.walk(now) : { started: true }; },
+    BENTO_WHOAMI: () => ({}),
+    BENTO_SEARCH: (m, tab) => { log.searched.push(tab.id); return tab && "searchReply" in tab ? tab.searchReply : (search ? search(tab) : null); },
     BENTO_LI_RUN: (m, tab) => { log.jobs.push({ tab: tab.id, at: tab.url, job: m.job }); return run(m.job, tab, () => typing.forEach((fn) => fn({ type: "BENTO_LI_TYPING", id: m.job.draft.id }, {}, noop))); }
   };
   const chrome = {
@@ -39,13 +44,14 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
     storage: { local: { get: noop, set: async () => undefined } },
     tabs: {
       query: (filter, callback) => {
-        const found = filter.url === "https://www.linkedin.com/messaging/*" ? tabs.map((t) => ({ ...t })) : [];
+        const source = filter.url === "https://www.linkedin.com/messaging/*" ? tabs : platformTabs.filter((t) => t.match === filter.url);
+        const found = source.map((t) => ({ ...t }));
         if (callback) callback(found);
         return Promise.resolve(found);
       },
-      get: (id, callback) => callback({ ...tabs.find((t) => t.id === id) }),
-      sendMessage: (id, m, callback) => { 
-        const reply = answers[m.type] && answers[m.type](m, tabs.find((t) => t.id === id));
+      get: (id, callback) => callback({ ...[...tabs, ...platformTabs].find((t) => t.id === id) }),
+      sendMessage: (id, m, callback) => {
+        const reply = answers[m.type] && answers[m.type](m, [...tabs, ...platformTabs].find((t) => t.id === id));
         if (reply === GONE) chrome.runtime.lastError = { message: "The message port closed before a response was received." };
         if (reply !== null) callback(reply === GONE ? undefined : reply);
         chrome.runtime.lastError = undefined;
@@ -64,15 +70,18 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
     log.fetched.push(at);
     if (init && init.method === "POST") log[at === "diag" ? "diags" : "reports"].push(JSON.parse(init.body));
     const body = /^sends\/pending-accounts/.test(at) ? { accounts: sends.length ? ["linkedin"] : [] } : /^sends\/pending/.test(at) ? { sends }
-      : /^actions\/pending-accounts/.test(at) ? { accounts: actions.length ? ["linkedin"] : [] } : /^actions\/pending/.test(at) ? { actions } : {};
+      : /^actions\/pending-accounts/.test(at) ? { accounts: actions.length ? ["linkedin"] : [] } : /^actions\/pending/.test(at) ? { actions }
+      : /^people\/pending/.test(at) ? { searches: people }
+      : /^search\/pending-accounts/.test(at) ? { accounts: Object.keys(searches) }
+      : /^search\/pending/.test(at) ? { searches: (searches[new URLSearchParams(at.split("?")[1]).get("account")] || []).map((query) => ({ query })) } : {};
     return { ok: true, status: 200, json: async () => body };
   };
   class FakeDate extends Date { static now() { return now; } }
-  const context = vm.createContext({ chrome, fetch, URL, Date: FakeDate, console: { ...console, warn: noop }, clearTimeout,
+  const context = vm.createContext({ chrome, fetch, URL, URLSearchParams, Date: FakeDate, console: { ...console, warn: noop }, clearTimeout,
     setTimeout: (fn, ms) => setTimeout(() => { now += ms; fn(); }, ms >= 30000 ? 400 : 1) });
   context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
-  return { log, visit: (id, cid) => heard({ type: "BENTO_LI_VISIT", cid }, id), drainSends: () => context.drainSends(), drainActions: () => context.drainActions(), poke: () => context.requestScrape(false) };
+  return { log, visit: (id, cid) => heard({ type: "BENTO_LI_VISIT", cid }, id), drainSends: () => context.drainSends(), drainActions: () => context.drainActions(), drainPeople: () => context.drainPeople(), drainSearches: () => context.drainSearches(), poke: () => context.requestScrape(false) };
 }
 
 const results = (log) => log.reports.flatMap((r) => r.results).map((r) => ({ ...r }));
@@ -91,6 +100,34 @@ test("the conversation already open isn't loaded again, and a message to nobody 
   await worker.drainSends();
   assert.deepEqual([worker.log.jobs.length, worker.log.visited.length], [1, 0]);
   assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true], [4, false]]);
+});
+
+test("a reaction in a conversation begun after the tab loaded is reloaded so it can be applied (a3040)", async () => {
+  // The tab IS at the conversation's thread URL, but the conversation began after the page loaded and the page
+  // never fetched its messages, so linkedin-content.js can't recognise it: its LOOK reports shown:false. Before the
+  // fix the worker saw open===cid and refused to reload (moved stayed false), so the reaction was held forever
+  // ("waiting for the conversation to open in LinkedIn"). The fix reloads the tab; the page refetches, the
+  // conversation is recognised (shown flips true), and the reaction goes on.
+  let reloaded = false; // the page can show the conversation only once a (re)load has made it fetch it
+  let url = THREADS + "2-new==/";
+  const tab = { id: 7, look: () => ({ shown: reloaded }) };
+  Object.defineProperty(tab, "url", { enumerable: true, get: () => url, set: (v) => { url = v; reloaded = true; } });
+  const worker = loadWorker({
+    tab,
+    run: () => (reloaded ? { ok: true } : { ok: false, retry: true, error: "waiting for the conversation to open in LinkedIn" }),
+    actions: [{ id: 9, action: "react", thread_id: "linkedin:2-new==", emoji: "👍" }],
+  });
+  await worker.drainActions();
+  assert.ok(worker.log.visited.includes(THREADS + "2-new==/"), "the tab is reloaded to make the page fetch the conversation");
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[9, true]]);
+});
+
+test("a conversation the tab already shows is not reloaded (a3040 guards against a needless reload)", async () => {
+  const tab = { id: 7, url: THREADS + "2-ann==/", look: () => ({ shown: true }) };
+  const worker = loadWorker({ tab, actions: [{ id: 9, action: "react", thread_id: "linkedin:2-ann==", emoji: "👍" }] });
+  await worker.drainActions();
+  assert.deepEqual(worker.log.visited, []);
+  assert.equal(results(worker.log)[0].ok, true);
 });
 
 test("with no LinkedIn tab a send is held and says why, and an action isn't even taken off the queue", async () => {
@@ -375,4 +412,102 @@ test("a silent tab doesn't keep a job from one that answers", async () => {
   const worker = loadWorker({ tabs: [li(1, { look: () => null }), li(2)], sends: [draft] });
   await worker.drainSends();
   assert.deepEqual(jobTabs(worker), [2]);
+});
+
+test("a new message opens LinkedIn's form on the person picked, by id, and the tab goes back", async () => {
+  const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:new:ACoAdee", to: "Dee Dunn" }] });
+  await worker.drainSends();
+  const form = "https://www.linkedin.com/messaging/compose/?recipient=ACoAdee";
+  assert.deepEqual(worker.log.jobs.map((j) => j.at), [form]);
+  assert.deepEqual(worker.log.visited, [form, THREADS + "2-home==/"]);
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true]]);
+});
+
+test("a message to several people opens LinkedIn's form on all of them at once, as one job (a2937)", async () => {
+  const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:new:ACoAdee,ACoAbob", to: "Dee Dunn, Bob Baker" }] });
+  await worker.drainSends();
+  const form = worker.log.visited[0];
+  assert.equal(form.split("?")[0], "https://www.linkedin.com/messaging/compose/");
+  assert.deepEqual([...new URL(form).searchParams], [["recipients", "List(urn:li:fsd_profile:ACoAdee,urn:li:fsd_profile:ACoAbob)"]]);
+  assert.deepEqual(worker.log.jobs.map((j) => j.at), [form]);
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true]]);
+});
+
+test("a person's id that could change the address is refused before anything opens", async () => {
+  for (const id of ["ACoA&recipient=x", "ACoAdee,ACoA)&x", "ACoAdee,", ",ACoAdee"]) {
+    const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:new:" + id, to: "Dee Dunn" }] });
+    await worker.drainSends();
+    assert.deepEqual([worker.log.jobs.length, worker.log.visited.length, results(worker.log)[0].ok], [0, 0, false], id);
+  }
+});
+
+test("a people search runs on the New message form and is answered either way, never held", async () => {
+  const person = { id: "ACoAdee", name: "Dee Dunn", headline: "Baker", connected: true };
+  const asked = [{ account: "linkedin", name: "Dee Dunn" }];
+  const worker = loadWorker({ people: asked, run: () => ({ ok: true, people: [person] }) });
+  await worker.drainPeople();
+  assert.deepEqual(worker.log.visited, [THREADS + "new/", THREADS + "2-home==/"]);
+  assert.deepEqual(worker.log.reports, [{ ...asked[0], people: [person], error: "" }]);
+  const none = loadWorker({ tab: null, people: asked });
+  await none.drainPeople();
+  assert.deepEqual(none.log.reports, [{ ...asked[0], people: [], error: "LinkedIn messaging isn't open in Chrome" }]);
+});
+
+// ---- A phrase search (a2968) -----------------------------------------------------------------------------------
+const settle = async (done) => { for (let i = 0; i < 500 && !done(); i++) await new Promise((r) => setTimeout(r, 2)); };
+const EVE = { name: "Eve East", url: THREADS + "2-eve==/", unread: true };
+
+test("a search reports the matches it couldn't check, and the tab goes back to where it was", async () => {
+  const tab = { id: 7, url: THREADS + "2-home==/" };
+  const worker = loadWorker({ tab, searches: { linkedin: ["harvest"] }, search: (t) => {
+    t.url = THREADS + "2-dot==/?searchTerm=";
+    return { rows: [], truncated: false, error: "", unchecked: [EVE], home: "2-home==", at: "2-dot==" };
+  } });
+  await worker.drainSearches();
+  await settle(() => worker.log.visited.length && worker.log.reports.length);
+  assert.deepEqual(JSON.parse(JSON.stringify(worker.log.reports)), [{ account: "linkedin", query: "harvest", found: 0, done: true, unchecked: [EVE] }]);
+  assert.deepEqual(worker.log.visited, [THREADS + "2-home==/"]);
+});
+
+test("the tab isn't taken back when it is in use, has moved on, or that would open an unread conversation", async () => {
+  for (const look of [{ busy: "in use" }, { open: "2-else==" }, { unread: true }]) {
+    const worker = loadWorker({ tab: { id: 7, url: THREADS + "2-dot==/", look: () => look }, searches: { linkedin: ["harvest"] },
+      search: () => ({ rows: [], error: "", home: "2-home==", at: "2-dot==" }) });
+    await worker.drainSearches();
+    await settle(() => worker.log.looks.length);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(worker.log.visited, [], JSON.stringify(look));
+  }
+});
+
+test("the other services' searches don't wait for LinkedIn's, and its own take turns (a2968, a2973)", async () => {
+  const worker = loadWorker({ searches: { linkedin: ["harvest", "moon"], messenger: ["harvest"] } }); // linkedin's tab never answers
+  await worker.drainSearches();
+  await settle(() => worker.log.reports.length === 3);
+  // messenger (no tab) settles without waiting out linkedin's two no-answer timeouts: one report, not stuck behind them.
+  assert.equal(worker.log.reports.filter((r) => r.account === "messenger").length, 1);
+  // LinkedIn's own two queries take turns -- serial within the one account -- so two separate BENTO_SEARCH round trips.
+  assert.equal(worker.log.searched.length, 2);
+  const linkedin = worker.log.reports.filter((r) => r.account === "linkedin");
+  assert.deepEqual(linkedin.map((r) => [r.query, r.reason]), [["harvest", "no_answer"], ["moon", "no_answer"]]);
+});
+
+test("two services search side by side: one answering doesn't wait out another's no-answer (a2973)", async () => {
+  // Two NON-LinkedIn services (neither on a slow turn before this fix): Slack's tab is open but never answers, so
+  // its search runs the full no-answer timeout; Messenger's answers at once. Slack is handed out first (sorted,
+  // "T0SLACK" < "messenger"), so on the old serial drain Messenger's report waited the whole minute behind Slack.
+  // Side by side, Messenger settles first -- each chip settles the moment ITS platform answers.
+  const worker = loadWorker({
+    tab: null, // no LinkedIn in play
+    searches: { T0SLACK: ["harvest"], messenger: ["harvest"] },
+    platformTabs: [
+      { match: "https://app.slack.com/*", id: 31, url: "https://app.slack.com/client/T0SLACK/C1", searchReply: null },
+      { match: "https://www.messenger.com/*", id: 32, url: "https://www.messenger.com/", searchReply: { rows: [], error: "" } },
+    ],
+  });
+  await worker.drainSearches();
+  await settle(() => worker.log.reports.length === 2);
+  assert.deepEqual(worker.log.reports.map((r) => r.account), ["messenger", "T0SLACK"]);
+  assert.equal(worker.log.reports.find((r) => r.account === "messenger").reason, undefined); // answered -> a clean "found"
+  assert.equal(worker.log.reports.find((r) => r.account === "T0SLACK").reason, "no_answer");
 });

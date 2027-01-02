@@ -390,52 +390,78 @@ class LabelsMixin(_Base):
         message's net change still mirrors to Gmail. ``restore`` (Undo) skips the clearing: the thread
         gets back exactly the labels it had."""
         with self._tx():
-            rows = self._conn.execute(
-                "SELECT message_id, thread_id, account, source FROM messages WHERE thread_id = ? ORDER BY message_id",
-                (thread_id,),
-            ).fetchall()
-            if not rows:
-                return None
-            mark = self._history_mark_locked()
-            message_ids = [str(msg["message_id"]) for msg in rows]
-            ids_json = json.dumps(message_ids)
-            # Apply the thread's removes, adds and (when a customer label lands) the triage strip with one
-            # set-based statement per label, each collecting which messages it actually changed so the Gmail
-            # mirror carries the same per-message attribution the old per-message loop recorded.
-            self._conn.because("label edit")
-            removed_by_message = self._apply_removes_locked(ids_json, remove_ids)
-            added_by_message, customer_applied = self._apply_adds_locked(ids_json, add_ids)
-            stripped_by_message = self._strip_triage_labels_locked(ids_json) if customer_applied and not restore else {}
-            # Queue ONE relabel and ONE delabel for the thread from the collected changes. Only Gmail
-            # messages mirror (Slack has no Gmail labels); the delabel strip mirror is Gmail-only too.
-            relabel: int | None = None
-            delabel: int | None = None
-            gmail_rows = [msg for msg in rows if str(msg["source"]) == "gmail"]
-            if gmail_rows:
-                gmail_ids = {str(msg["message_id"]) for msg in gmail_rows}
-                account = str(gmail_rows[0]["account"])
-                delabel = self._queue_delabel_locked(
-                    thread_id,
-                    account,
-                    [(mid, stripped_by_message.get(mid, [])) for mid in message_ids if mid in gmail_ids],
+            return self._set_thread_labels_locked(thread_id, add_ids, remove_ids, restore=restore)
+
+    def set_thread_labels_batch(
+        self, items: list[tuple[str, list[int], list[int]]], *, restore: bool = False
+    ) -> list[tuple[str, dict[str, list[int]] | None]]:
+        """Apply several threads' label changes in ONE transaction -- the batched form of
+        set_thread_labels. The Move-to Undo restores every moved conversation's labels at once; carrying
+        them in one request that the server applies in one transaction means a reload firing on the heels
+        of the Undo cannot sever some of the per-conversation restores partway (the bug this replaces:
+        eight separate keepalive POSTs, of which only the first few reached the server before unload).
+        Each item is ``(thread_id, add_ids, remove_ids)``; ``restore`` applies to all. The per-conversation
+        result -- the same ``{message_id: [label_ids]}`` or None as set_thread_labels -- is kept and
+        returned in item order, so a thread that turns out unknown is reported without failing the rest."""
+        results: list[tuple[str, dict[str, list[int]] | None]] = []
+        with self._tx():
+            for thread_id, add_ids, remove_ids in items:
+                results.append(
+                    (thread_id, self._set_thread_labels_locked(thread_id, add_ids, remove_ids, restore=restore))
                 )
-                relabel = self._queue_relabel_locked(
-                    gmail_rows[0],
-                    [
-                        (mid, added_by_message.get(mid, []), removed_by_message.get(mid, []))
-                        for mid in message_ids
-                        if mid in gmail_ids
-                    ],
-                )
-            self._settle_cause_locked(mark, "label strip", delabel)
-            self._settle_cause_locked(mark, "label edit", relabel)
-            # Read every message's labels in one batch (the shared placeholder-list helper binds each
-            # id as a parameter, so nothing is interpolated into the SQL).
-            label_rows = self._rows_by_thread_ids(
-                "SELECT message_id, label_id FROM message_labels WHERE message_id IN ({ids})"
-                " ORDER BY message_id, label_id",
-                message_ids,
+        return results
+
+    def _set_thread_labels_locked(
+        self, thread_id: str, add_ids: list[int], remove_ids: list[int], *, restore: bool
+    ) -> dict[str, list[int]] | None:
+        """The body of set_thread_labels with the caller already holding the write lock, so a batch of
+        threads (set_thread_labels_batch) can share one transaction. Per-message rules and return value
+        are exactly set_thread_labels'; see its docstring."""
+        rows = self._conn.execute(
+            "SELECT message_id, thread_id, account, source FROM messages WHERE thread_id = ? ORDER BY message_id",
+            (thread_id,),
+        ).fetchall()
+        if not rows:
+            return None
+        mark = self._history_mark_locked()
+        message_ids = [str(msg["message_id"]) for msg in rows]
+        ids_json = json.dumps(message_ids)
+        # Apply the thread's removes, adds and (when a customer label lands) the triage strip with one
+        # set-based statement per label, each collecting which messages it actually changed so the Gmail
+        # mirror carries the same per-message attribution the old per-message loop recorded.
+        self._conn.because("label edit")
+        removed_by_message = self._apply_removes_locked(ids_json, remove_ids)
+        added_by_message, customer_applied = self._apply_adds_locked(ids_json, add_ids)
+        stripped_by_message = self._strip_triage_labels_locked(ids_json) if customer_applied and not restore else {}
+        # Queue ONE relabel and ONE delabel for the thread from the collected changes. Only Gmail
+        # messages mirror (Slack has no Gmail labels); the delabel strip mirror is Gmail-only too.
+        relabel: int | None = None
+        delabel: int | None = None
+        gmail_rows = [msg for msg in rows if str(msg["source"]) == "gmail"]
+        if gmail_rows:
+            gmail_ids = {str(msg["message_id"]) for msg in gmail_rows}
+            account = str(gmail_rows[0]["account"])
+            delabel = self._queue_delabel_locked(
+                thread_id,
+                account,
+                [(mid, stripped_by_message.get(mid, [])) for mid in message_ids if mid in gmail_ids],
             )
+            relabel = self._queue_relabel_locked(
+                gmail_rows[0],
+                [
+                    (mid, added_by_message.get(mid, []), removed_by_message.get(mid, []))
+                    for mid in message_ids
+                    if mid in gmail_ids
+                ],
+            )
+        self._settle_cause_locked(mark, "label strip", delabel)
+        self._settle_cause_locked(mark, "label edit", relabel)
+        # Read every message's labels in one batch (the shared placeholder-list helper binds each
+        # id as a parameter, so nothing is interpolated into the SQL).
+        label_rows = self._rows_by_thread_ids(
+            "SELECT message_id, label_id FROM message_labels WHERE message_id IN ({ids}) ORDER BY message_id, label_id",
+            message_ids,
+        )
         out: dict[str, list[int]] = {mid: [] for mid in message_ids}
         for row in label_rows:
             out[str(row["message_id"])].append(int(row["label_id"]))
