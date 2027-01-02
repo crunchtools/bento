@@ -107,7 +107,15 @@
   // the list until cleared. Distinct from the live as-you-type filter of the current view.
   let searchMode = false;
   let searchResults = [];
+  let searchShownIds = new Set(); // thread ids in searchResults, kept in step so Load more dedups without rescanning
   let searchQuery = "";
+  let searchPending = false; // the first read of the results hasn't answered yet
+  const SEARCH_PAGE = 25; // results shown at first, and how many more each "Load more" brings (a2988)
+  let searchWanted = SEARCH_PAGE; // how many results to show: a page, and one more per "Load more"
+  let searchUnloaded = 0; // matches the server holds beyond the ones in searchResults
+  let searchLoadingMore = false;
+  let searchReadSeq = 0; // numbers each read of the results ...
+  let searchShownSeq = 0; // ... and the one on screen, so a slow read can't replace a later one
   // Platform phrase search (a2871): the enabled accounts (with their source kind) cached from
   // /api/accounts so runSearch can pick the searchable ones without re-fetching; and the per-source
   // "searching…" strip model + its end-state meta, kept here so re-rendering the search view (threads
@@ -121,8 +129,10 @@
   let syncing = false;
   // A nav click (including re-clicking the current view) re-fetches the list; the toolbar ⟳ spins
   // while that fetch is in flight, so a re-click is never silent (a2872). Separate from `syncing`
-  // (the heavier /api/sync pull) so the two never clobber each other's spin state.
+  // (the heavier /api/sync pull) so the two never clobber each other's spin state. Still set when a search
+  // took over before the list was read, and set when the list changes during one: clearSearch then reads it (a3000).
   let listReloading = false;
+  let listAskedAt = 0; // when allThreads was asked of the server; 0 for a cached copy, whose age isn't known
   let toolbarRefreshEl = null;
   let currentThread = null; // open thread detail
   let viewMode = "summary"; // "summary" (default) | "original"

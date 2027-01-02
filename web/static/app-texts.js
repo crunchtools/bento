@@ -7,11 +7,10 @@
   // draft on the server is the record, so a text that didn't go still says so, and why, after a reload.
   // thread id -> [{id, body, quoted, state, why, before}], oldest first. ``quoted`` is the text a reply answers.
   const textSends = {};
-  const textUnsent = {}; // thread id -> what is typed in the box, kept when the thread is redrawn
   const TEXT_POLL_MS = 2000;
   const TEXT_WAITING = "Waiting for you to press Send in Google Messages"; // the server's "sending"
   let textsLoaded = false; // whether the texts left from before this page have been asked for
-  let textArea = null; // the box on screen: {tid, list, input}
+  let textArea = null; // where the texts over the box on screen go: {tid, list}
 
   /**
    * The texts still to show under a conversation: all but those that have arrived in it. A line stands for
@@ -73,19 +72,14 @@
       textSends[tid] = textSends[tid].filter(function (s) { return s !== send; });
       drawTextSends(tid);
       if (!send.id) return;
-      deleteDraft(send.id).catch(function (err) { console.warn("Bento: discarding a text failed", err); });
+      deleteDraft(send.id).then(loadDrafts).catch(function (err) { console.warn("Bento: discarding a text failed", err); });
     }
     action(send.maybe_sent ? "Try again (may arrive twice)" : "Retry", function () { queueText(tid, send); });
     action("Edit", function () {
       discard();
-      if (!textArea || textArea.tid !== tid) return;
-      const typed = textArea.input.value.trim();
-      textArea.input.value = textUnsent[tid] = send.body + (typed ? "\n" + typed : "");
-      if (send.quoted) {
-        replyTarget = send.quoted;
-        renderDetailBody(); // shows what it replies to again
-      }
-      textArea.input.focus();
+      const typed = unsentIn(tid).text.trim();
+      changeUnsent(tid, { text: send.body + (typed ? "\n" + typed : ""), target: send.quoted || unsentIn(tid).target });
+      focusMessageBox();
     });
     action("Dismiss", discard);
     bubble.appendChild(actions);
@@ -98,16 +92,16 @@
     send.state = "queued";
     send.why = "";
     drawTextSends(tid);
-    const quotedId = send.quoted ? send.quoted.smid : "";
     try {
-      if (!send.id) {
-        // "compose", not "reply": each text is its own draft, and an unsent one must never be picked up again
-        // in its place, or his old words would go out instead of these.
-        const draft = await postJSON("/api/drafts", { kind: "compose", source: "messages", thread_id: tid, body: send.body,
-          reply_to_message_id: quotedId });
-        if (draft.body !== send.body || draft.reply_to_message_id !== quotedId) throw new Error("the draft holds something else");
-        send.id = draft.id;
-      }
+      if (!send.id) send.id = await storeForSending(send.unsent);
+    } catch (err) {
+      console.warn("Bento: queueing a text failed", err);
+      textSends[tid] = textSends[tid].filter(function (s) { return s !== send; });
+      drawTextSends(tid);
+      giveBackUnsent(send.unsent);
+      return;
+    }
+    try {
       // A maybe_sent text arms only behind confirm_resend; the "Try again" button he pressed is that confirm (a2828).
       const armed = await postJSON("/api/drafts/" + send.id + "/arm", send.maybe_sent ? { confirm_resend: true } : {});
       await postJSON("/api/drafts/" + send.id + "/send", { token: armed.token });
@@ -135,6 +129,7 @@
           if (!currentThread || currentThread.thread_id !== tid) return;
           currentThread = fresh;
           setViewMode(viewMode); // keeps the scroll position and the open cards
+          refreshPickerTicks(); // re-sync an open label picker's ticks to the refreshed conversation (a2923)
           return;
         }
       } catch (err) {
@@ -151,10 +146,12 @@
     textsLoaded = true;
     try {
       const drafts = (await getJSON("/api/drafts")).drafts;
-      drafts.reverse().forEach(function (d) {
-        if (d.source !== "messages" || !d.thread_id) return;
+      // Newest first: of the texts typed and never sent, the latest goes back in its box. One this page sent is there.
+      drafts.filter(function (d) {
+        return d.source === "messages" && d.thread_id && !takeBackUnsent(d) && !bubbledDrafts.has(d.id);
+      }).reverse().forEach(function (d) {
         const send = { id: d.id, body: d.body };
-        if (d.reply_to_message_id) send.quoted = { tid: d.thread_id, smid: d.reply_to_message_id };
+        if (d.reply_to_message_id) send.quoted = { smid: d.reply_to_message_id };
         noteDraftState(send, d);
         (textSends[d.thread_id] = textSends[d.thread_id] || []).push(send);
         if (send.state !== "failed") followTextSend(d.thread_id, send);
@@ -166,48 +163,19 @@
     }
   }
 
-  // The message box: Enter sends, Shift+Enter starts a new line.
-  function textComposer(tid, messages) {
-    const wrap = el("div", "bento-textbox");
-    addReplyBar(wrap, tid);
+  // The message box, with the texts on their way over it.
+  function textComposer(tid) {
     const list = el("div", "bento-textbox__sends");
-    const row = el("div", "bento-textbox__row");
-    const input = el("textarea", "bento-textbox__input");
-    input.rows = 1;
-    input.placeholder = "Text message";
-    input.setAttribute("aria-label", "Text message");
-    input.value = textUnsent[tid] || "";
-    input.addEventListener("input", function () { textUnsent[tid] = input.value; });
-    function submit() {
-      const body = input.value.trim();
-      if (!body) return;
-      input.value = textUnsent[tid] = "";
-      const send = { body: body, quoted: takeReplyTarget(tid) };
-      (textSends[tid] = textSends[tid] || []).push(send);
-      queueText(tid, send);
-      if (send.quoted) {
-        renderDetailBody(); // takes the "Replying to" bar away
-        textArea.input.focus();
-      }
-    }
-    input.addEventListener("keydown", function (e) {
-      if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
-      e.preventDefault();
-      submit();
-    });
-    const button = el("button", "pf-v6-c-button pf-m-primary", "Send");
-    button.type = "button";
-    button.title = "Puts it in Google Messages, where you press Send";
-    button.addEventListener("click", submit);
-    row.appendChild(input);
-    row.appendChild(button);
-    wrap.appendChild(list);
-    wrap.appendChild(row);
-    textArea = { tid: tid, list: list, input: input };
-    textSends[tid] = textSendsToShow(textSends[tid] || [], messages);
-    drawTextSends(tid);
+    textArea = { tid: tid, list: list };
     if (!textsLoaded) loadTextSends(tid);
-    return wrap;
+    return drawMessageBox(tid, { css: "bento-textbox", label: "Text message", placeholder: "Text message", above: list,
+      title: "Puts it in Google Messages, where you press Send", send: sendText });
+  }
+
+  function sendText(unsent) {
+    const send = { body: unsent.text, quoted: unsent.target, unsent: unsent };
+    (textSends[unsent.tid] = textSends[unsent.tid] || []).push(send);
+    queueText(unsent.tid, send);
   }
 
   // Bring the Google Messages tab already open on his computer forward, on this conversation.

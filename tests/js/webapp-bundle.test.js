@@ -41,7 +41,7 @@ test("a failed send is announced within seconds of being known, once, and the wa
   const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
   const code = source.slice(source.indexOf("let sendFailureCursor"), source.indexOf("const SEND_WATCH_MS"))
     + source.slice(source.indexOf("const SEND_WATCH_MS")).split("\n  }\n")[0] + "\n  }\nwatchSend();";
-  const seen = { toasts: [], asked: 0, stopped: 0 };
+  const seen = { toasts: [], asked: 0, stopped: 0, reloaded: false };
   let now = 0;
   let tick;
   let failures = [];
@@ -52,6 +52,7 @@ test("a failed send is announced within seconds of being known, once, and the wa
     getJSON: async () => { seen.asked += 1; return { cursor: "c", failures: failures.splice(0) }; },
     markPendingSendFailed: () => undefined,
     showToast: (text) => seen.toasts.push(text),
+    loadDrafts: () => { seen.reloaded = true; }, // pollSendFailures reloads the Drafts row so a failed send comes back
   }), { filename: "app-actions.js" });
   const settle = () => new Promise((r) => setImmediate(r));
   now = 100000; // the extension was busy with another send first
@@ -60,6 +61,7 @@ test("a failed send is announced within seconds of being known, once, and the wa
   tick(); // still waiting on the first answer: not asked again
   await settle();
   assert.deepEqual([seen.asked, seen.toasts], [1, ["Couldn't send: nothing was sent"]]);
+  assert.ok(seen.reloaded, "a failed send reloads the drafts so the failed one comes back in the page (a3047)");
   now = 121000;
   tick();
   assert.deepEqual([seen.asked, seen.stopped], [1, 1]);
@@ -80,6 +82,7 @@ test("a send that may already have gone is toasted 'Check first', with an Open b
     getJSON: async () => ({ cursor: "c", failures: failures.splice(0) }),
     markPendingSendFailed: () => undefined,
     openDraftById: () => undefined,
+    loadDrafts: () => undefined, // the Drafts-row reload; asserted in the announce test, a no-op here
     bentoSendTrouble: sendTrouble,
     showToast: (text, variant, action) => seen.toasts.push({ text: text, label: action && action.label }),
   }), { filename: "app-actions.js" });
@@ -101,8 +104,8 @@ function excerpt(file, from, to) {
 
 test("a chat reply that fails while its bubble is showing: the button says what pressing it means (a2828)", async () => {
   // The page's own bubble, failure poll and resend, from the reply being sent to the button being pressed.
-  const code = "const pendingByThread = {};\n"
-    + excerpt("app-thread.js", "  // The open thread's sends that aren't among", "  // The inline chat composer at the bottom")
+  const code = "const pendingByThread = {};\nconst bubbledDrafts = new Set();\n"
+    + excerpt("app-thread.js", "  // The open thread's sends that aren't among", "  // The Summary tab's body for ONE message")
     + excerpt("app-compose.js", "  async function retryChatDraft(", "  // Delete a failed chat draft")
     + excerpt("app-actions.js", "  let sendFailureCursor", "  // A send that fails is known to have failed");
   const node = (tag, className, textContent) => ({ tag, className, textContent, children: [],
@@ -115,6 +118,7 @@ test("a chat reply that fails while its bubble is showing: the button says what 
     [false, "Not sent: no answer from the tab", "Retry", {}],
   ]) {
     const posts = [];
+    let reloaded = false;
     const detailContent = node("div");
     const page = vm.createContext({
       console, encodeURIComponent, el: node, detailContent, messageAvatar: () => node("div"), showToast: () => undefined,
@@ -122,12 +126,15 @@ test("a chat reply that fails while its bubble is showing: the button says what 
       bentoSendTrouble: sendTrouble, bentoPendingToShow: pendingToShow,
       getJSON: async () => ({ cursor: "c", failures: [{ id: 5, source: "messenger", result: "no answer from the tab", maybe_sent: maybe }] }),
       postJSON: async (url, body) => { posts.push([url, { ...body }]); return { token: "t" }; },
+      loadDrafts: () => { reloaded = true; }, // pollSendFailures reloads drafts so the failed reply comes back
     });
     vm.runInContext(code + `
-      function renderDetailBody() { detailContent.children = []; drawPending("messenger", currentThread.messages); }
+      function renderDetailBody() { detailContent.children = []; drawPending("messenger", currentThread.messages, detailContent); }
+      function redrawInPlace() { renderDetailBody(); }
       showSendingReply({ id: 5, thread_id: "messenger:9", body: "on my way" });`, page, { filename: "app-thread.js" });
     assert.ok(words(detailContent).includes("Sending…"));
     await vm.runInContext("pollSendFailures()", page);
+    assert.ok(reloaded, "pollSendFailures reloads drafts so the failed reply comes back (a3047)");
     assert.ok(words(detailContent).includes(tag), tag);
     const [button] = all(detailContent).filter((n) => n.tag === "button");
     assert.deepEqual(words(button), [label]);
@@ -162,4 +169,18 @@ test("Delete on a LinkedIn chat from the list asks first and sends LinkedIn's De
   ctx.act("trash", ["gmail:1", "linkedin:2-a=="]);
   assert.deepEqual([seen.acted.at(-1), seen.asked.length], [["trash", ["gmail:1"], false], 1]);
   assert.match(seen.toasts.at(-1), /one at a time/);
+});
+
+test("Trash: Move to Inbox takes any row out of the list, Archive only a chat's", () => {
+  const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
+  const code = source.slice(source.indexOf("  function isInboxView"), source.indexOf("  // Mirror an applied action"));
+  const ctx = vm.createContext({
+    selection: { kind: "folder", folder: "trash" }, bentoIsChatSource: (name) => name !== "gmail",
+    rows: [{ thread_id: "gmail:1", source: "gmail" }, { thread_id: "slack:D1", source: "slack" }],
+  });
+  const left = (verb) => vm.runInContext(
+    code + `listAfterAction("${verb}", ["gmail:1", "slack:D1"], rows).map((t) => t.thread_id).join()`, ctx);
+  assert.equal(left("unarchive"), "");
+  assert.equal(left("archive"), "gmail:1"); // Gmail keeps its own Trash
+  assert.equal(left("trash"), "gmail:1,slack:D1");
 });

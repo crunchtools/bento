@@ -1147,90 +1147,6 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-helpers.js"
-pattern = "setThemeChoice"
-justification = "best-effort localStorage write of the theme; it fails only in private mode / on quota, where there is nothing to recover -- the in-memory theme still applies via applyTheme(). Logged at warning."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-helpers.js"
-pattern = "watchSystemTheme"
-justification = "best-effort matchMedia listener registration; a missing matchMedia just means no live OS-theme updates. Logged at warning."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-helpers.js"
-pattern = "saveUiState"
-justification = "best-effort localStorage write of per-device UI state; fails only in private mode / on quota, with nothing to recover. Logged at warning."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-actions.js"
-pattern = "commitPendingAction"
-justification = "a sendBeacon failure is logged at warning and the code falls through to a keepalive fetch -- the catch triggers the fallback, it does not swallow the action."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-actions.js"
-pattern = "seedActionFailures"
-justification = "best-effort seed of the action-failure cursor at startup; a transient fetch failure is logged and self-heals on the next poll tick."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-actions.js"
-pattern = "pollActionFailures"
-justification = "best-effort background poll of the action-failure feed; a transient failure is logged at warning and retried on the next tick."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-actions.js"
-pattern = "seedSendFailures"
-justification = "best-effort seed of the send-failure cursor at startup; a transient fetch failure is logged and self-heals on the next poll tick."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-actions.js"
-pattern = "pollSendFailures"
-justification = "best-effort background poll of the send-failure feed; a transient failure is logged at warning and retried on the next tick."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-thread.js"
-pattern = "measureFrame"
-justification = "iframe height measurement is best-effort; on a body it cannot read it leaves the default height and logs, rather than throwing over a resize. Logged at warning."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-compose.js"
-pattern = "populateEditorFrom"
-justification = "the account-list load is best-effort; on failure the editor falls back to just the selected address. Logged at warning."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-compose.js"
-pattern = "discardEditor"
-justification = "best-effort draft delete when the user discards; a failed cleanup is logged at warning and never surfaced -- the draft is being thrown away regardless."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "web/static/app-picker.js"
-pattern = "doMoveTo"
-justification = "a thread whose messages can't be loaded is skipped and logged at warning; the move proceeds for the remaining threads."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
 path = "extension/chrome/slack-content.js"
 pattern = "workspaceFromConfig"
 justification = "workspaceFromConfig reads Slack's localConfig best-effort; a parse/read failure is logged at warning and the caller falls back to no workspace metadata. Nothing to recover here."
@@ -1270,13 +1186,6 @@ check = "EV010-single_use_helpers"
 path = "extension/chrome/gmail-sync.js"
 pattern = "freshInboxFolder"
 justification = "freshInboxFolder is the pure, exported staleness gate for the captured Inbox folder (a snapshot past its TTL is not re-posted as truth); named so the expiry behaviour is unit-tested, since its sole caller is the browser-only gm(\"inboxFolder\") handler node cannot exercise (a2862)."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-compose.js"
-pattern = "scheduleEditorSave"
-justification = "The autosave debounce scheduler: used as the input-event callback for the To/Cc/Subject/Body fields (registered in app-shell.js, a different file the per-file EV010 scan can't see) as well as called from onEditorFromChange. Genuinely multi-use; the single direct call is a false positive."
 classification = "by_design"
 
 [[exceptions]]
@@ -1433,167 +1342,6 @@ pattern = "mark"
 justification = "Names one marking step of the visible sweep; inlining would obscure the sweep loop."
 classification = "by_design"
 
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-helpers.js"
-pattern = "prefersDark"
-justification = "Best-effort matchMedia(prefers-color-scheme) read wrapped in its own try/catch; it cannot inline into applyTheme's boolean expression without pulling the error handling inline too."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-helpers.js"
-pattern = "loadUiState"
-justification = "localStorage read wrapped in try/catch for private mode; the try/catch does not inline cleanly into its caller and the name documents the persistence boundary."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-helpers.js"
-pattern = "saveUiState"
-justification = "localStorage write wrapped in try/catch for private mode; same boundary as loadUiState, not inlinable as an expression."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-actions.js"
-pattern = "setCursor"
-justification = "Moves the keyboard row cursor and updates the DOM highlight (8 lines); a named step, clearer than inlining into the one-line moveCursor."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-actions.js"
-pattern = "seedActionFailures"
-justification = "Named startup seed of the action-failure cursor; paired with pollActionFailures, clearer kept as a named step."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-actions.js"
-pattern = "seedSendFailures"
-justification = "Named startup seed of the send-failure cursor; paired with pollSendFailures."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-labels.js"
-pattern = "labelChip"
-justification = "Builds one label chip element (16 lines of DOM); a named component, inlining into labelChipRow would bloat it."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-labels.js"
-pattern = "senderPalette"
-justification = "One step of the sender-colour pipeline (the palette); kept named alongside isOwnMessage/senderColor."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-labels.js"
-pattern = "isOwnMessage"
-justification = "One step of the sender-colour pipeline (own-message test); a named predicate."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-labels.js"
-pattern = "senderColor"
-justification = "Picks a sender's avatar colour from palette + own-message test; a named step of the avatar pipeline."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-leftpane.js"
-pattern = "unifiedLabelsSection"
-justification = "Builds the unified-labels sidebar section (18 lines of DOM); a named UI section, inlining into renderSidebar would bloat it."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-thread.js"
-pattern = "relativeTime"
-justification = "Formats a timestamp as relative text across many branches (19 lines); a named formatter, inlining into cardTimeText would breach the complexity gate."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-thread.js"
-pattern = "threadHasMultipleRecipients"
-justification = "A named predicate over a thread's recipients; clearer than an inline scan inside bottomReplyPills."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
-pattern = "encodeView"
-justification = "The hash-view encoder built for crunchtools/bento#28 and accepted in that review; a deliberate symmetric pair with parseView -- inlining would scatter the hash format."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
-pattern = "parseView"
-justification = "The hash-view parser built for crunchtools/bento#28; the symmetric counterpart of encodeView, kept as the single parse point."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
-pattern = "syncListHash"
-justification = "The single write point for the list hash (crunchtools/bento#28); keeping one named writer avoids scattering history.replaceState calls."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-compose.js"
-pattern = "populateEditorFrom"
-justification = "One named step of opening the draft editor (populate the From accounts); inlining it and fillEditorFields into showEditorFor would make a ~35-line function."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-compose.js"
-pattern = "fillEditorFields"
-justification = "One named step of opening the draft editor (fill the fields); paired with populateEditorFrom."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-compose.js"
-pattern = "openDraftById"
-justification = "Opens a draft by id; also passed as the Retry-toast click handler, so it is a reused callback reference, not inlinable."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-picker.js"
-pattern = "pickerTouched"
-justification = "Named predicate (has the label picker changed?) read by renderPickerFooter to switch the footer between links and Apply; from crunchtools/bento#29."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-picker.js"
-pattern = "showPickerCreate"
-justification = "Passed as the 'Create new' footer click handler and called from openManageLabels; a callback reference, not inlinable."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-settings.js"
-pattern = "modelPrice"
-justification = "Formats a model's per-million price for the option label; a named formatter."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
-pattern = "refreshSyncStatus"
-justification = "Refreshes the sync-status line in place (14 lines); a named UI update step."
-classification = "by_design"
-
 # ---- #19 lint wave: CH012 deliberate-parallel / coincidental-shape (Prime-approved; none extracted cleanly) ----
 
 [[exceptions]]
@@ -1657,13 +1405,6 @@ check = "CH012-copy_paste_detection"
 path = "extension/chrome/slack-api.js"
 pattern = "reportDiag"
 justification = "reportDiag and postSlackInboxTruth are parallel POST-to-Bento helpers carrying different payloads; they share the post-and-swallow shape, not logic."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "web/static/app-helpers.js"
-pattern = "settingCheckbox"
-justification = "settingCheckbox and switchField are parallel form-control builders (a checkbox vs a switch); they share the build-a-labelled-control shape but render different PatternFly widgets. Parallel builders, not duplication."
 classification = "by_design"
 
 # ---- a2733 enumeration: fire-and-forget worker catches + deliberate mirror twins ----
@@ -1761,59 +1502,6 @@ path = "extension/chrome/messages-content.js"
 pattern = "bentoMsgScrapeDiag"
 justification = "Deliberate test seam and exported helper (a2785): builds the privacy-safe messages-scrape diag payload from an options object, including the removal pass's PRIVACY-SENSITIVE encoding -- removalFired + a coarse age in days (never the floor's exact epoch) when it fires, a camelCase skip-reason key when it stands down. A Gatehouse HIGH finding required that encoding be exact, so tests/js/messages.test.js requires this pure builder and asserts both branches directly; it is unreachable from node:test when inlined into sendDiag, which the browser IIFE skips when it sees no window. sendDiag is the thin DOM-reading wrapper (openConvId/location.host) that only looks like a sole caller."
 classification = "by_design"
-
-# -- a2773 web split: helpers whose callers now span files; the per-file single-use
-#    check can no longer see the cross-file callers --
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-helpers.js"
-pattern = "postJSON2"
-justification = "shared HTTP helper called from postJSON (same file) and from the draft-save path in app-compose.js; it only looks single-use because the a2773 split moved the second caller to another file. Gourmand's single-use check is per-file and cannot see it."
-classification = "gourmand_bug"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-labels.js"
-pattern = "providerForAddress"
-justification = "per-account provider lookup also called from the left-pane/account code in app-shell.js; only looks single-use because the a2773 split moved that caller to another file. Gourmand's single-use check is per-file."
-classification = "gourmand_bug"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-labels.js"
-pattern = "accountProvider"
-justification = "per-account provider helper also called from the sidebar and settings code in app-shell.js; only looks single-use because the a2773 split moved those callers to other files. Gourmand's single-use check is per-file."
-classification = "gourmand_bug"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-inbox.js"
-pattern = "addAvatarPhoto"
-justification = "shared avatar-image helper called from avatarFor (same file) and from the thread-detail messageAvatar in another split file; only looks single-use because the a2773 split moved that caller out. Gourmand's single-use check is per-file."
-classification = "gourmand_bug"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-thread.js"
-pattern = "threadLabelObjects"
-justification = "builds a thread's label objects; called from the detail labels bar (same file) and from the label-apply path in another split file. Only looks single-use because the a2773 split moved that caller out; the single-use check is per-file."
-classification = "gourmand_bug"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app-thread.js"
-pattern = "renderDetailLabelsBar"
-justification = "redraws the open thread's labels bar; called from the detail render path (same file) and from the routing/label code in another split file. Only looks single-use because the a2773 split moved that caller out; the single-use check is per-file."
-classification = "gourmand_bug"
-
-# -- a2849 S10: the capability lookup every control reads. Multi-use across files; the per-file scan
-#    sees only its one in-file caller --
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app.js"
-pattern = "bentoCapability"
-justification = "the one declaration lookup (GET /api/sources capability table) every control reads instead of testing a source name (spec 003 §3.7, S10/D1): called from bentoReportSpamControl (same file) and from the label grey-out, Move-to-Inbox and React gating in app-thread.js plus the label-note in app-inbox.js. Only looks single-use because the per-file EV010 scan cannot see the cross-file callers."
-classification = "gourmand_bug"
 
 # ---- a2786: Facebook Messenger source, a per-source scraper modeled on Google Messages (issue #57) ----
 # messenger-content.js is the Messenger parallel of messages-content.js, exactly as slack-content.js /
@@ -2081,4 +1769,146 @@ check = "EV010-single_use_helpers"
 path = "extension/chrome/linkedin-content.js"
 pattern = "bentoLiResolveSelfId"
 justification = "Exported, unit-tested order of preference for guessing which sender is Scott (an explicit viewer field, then the participant common to every conversation, else nobody). A wrong answer flips every message's direction, so tests/js/linkedin.test.js drives the order directly (a2820)."
+classification = "by_design"
+
+# ---- a3077 PR2 web residue (from a3073, Prime-approved) ----
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-composer.js"
+pattern = "takeBackUnsent"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-composer.js"
+pattern = "messageBoxToKeep"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-helpers.js"
+pattern = "postJSON2"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-inbox.js"
+pattern = "addAvatarPhoto"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-labels.js"
+pattern = "isOwnMessage"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-labels.js"
+pattern = "providerForAddress"
+justification = "Not single-use: this function is called from more than one site across the shared classic-script scope, and Gourmand's per-file caller count misses the cross-file calls. Prime-approved residue (a3073)."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-labels.js"
+pattern = "accountProvider"
+justification = "Not single-use: this function is called from more than one site across the shared classic-script scope, and Gourmand's per-file caller count misses the cross-file calls. Prime-approved residue (a3073)."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-picker.js"
+pattern = "showPickerCreate"
+justification = "Not single-use: this function is called from more than one site across the shared classic-script scope, and Gourmand's per-file caller count misses the cross-file calls. Prime-approved residue (a3073)."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-thread.js"
+pattern = "heldOn"
+justification = "Not single-use: this function is called from more than one site across the shared classic-script scope, and Gourmand's per-file caller count misses the cross-file calls. Prime-approved residue (a3073)."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "bentoCapability"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "bentoIsChatSource"
+justification = "Exported, unit-tested pure helper: Gourmand's single-use check does not count the node:test caller, so it false-flags a deliberate test seam. Prime-approved residue (a3073); the Gourmand fix is tracked as a3074."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-actions.js"
+pattern = "seedActionFailures"
+justification = "Guards seeding the held-actions view from the server: a fetch failure is logged and the view stays empty until the next poll."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-actions.js"
+pattern = "pollActionFailures"
+justification = "Guards the periodic action-failure poll: a fetch failure is logged and retried on the next interval."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-actions.js"
+pattern = "seedSendFailures"
+justification = "Guards seeding send-failures from the server: a fetch failure is logged and retried by the poll."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-actions.js"
+pattern = "pollSendFailures"
+justification = "Guards the periodic send-failure poll: a fetch failure is logged and retried on the next interval."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-compose.js"
+pattern = "populateEditorFrom"
+justification = "Guards the account-name lookup for the composer: on failure it logs and falls back to the selected address."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-helpers.js"
+pattern = "setThemeChoice"
+justification = "Guards persisting the theme choice: a private-mode localStorage write throws, so it is logged and the theme still applies for the session."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-helpers.js"
+pattern = "watchSystemTheme"
+justification = "Guards subscribing to OS dark-mode changes: if matchMedia is unavailable it logs and the app keeps the current theme."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-helpers.js"
+pattern = "persistUiState"
+justification = "Guards persisting per-device UI state: a private-mode localStorage write throws, so it is logged and the UI still works for the session."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app-thread.js"
+pattern = "measureFrame"
+justification = "Guards measuring the email iframe's height: a cross-origin or detached read can throw, so it is logged and the frame keeps its default height."
 classification = "by_design"

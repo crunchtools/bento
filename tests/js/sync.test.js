@@ -140,11 +140,14 @@ test("syncNow: GETs /api/sync?since=<cursor>, applies the delta, advances + pers
   await cache.putDetail("3", { thread_id: "3" });
 
   let handed = null;
-  const delta = await cache.syncNow(function (d) { handed = d; });
+  let askedAt = 0;
+  const before = Date.now();
+  const delta = await cache.syncNow(function (d, at) { handed = d; askedAt = at; });
 
   assert.equal(fetchFn.calls[0], "/api/sync?since=");
   assert.equal(delta.cursor, "cur-1");
   assert.equal(handed.cursor, "cur-1", "onDelta receives the raw delta");
+  assert.ok(askedAt >= before && askedAt <= Date.now(), "and when it was asked for");
 
   // List: 3 dropped, 2 replaced with the server row (order kept), 1 untouched.
   const list = await cache.getList({ kind: "allinboxes" });

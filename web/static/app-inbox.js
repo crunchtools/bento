@@ -52,14 +52,16 @@
 
     // An empty inbox view (All inboxes, or an account's Inbox) most likely means "no mail
     // pulled yet": nudge the extension. Labels and the other folders are just empty.
-    const needsExtension =
+    // Only when no account has ever been connected: an emptied inbox with accounts is inbox zero.
+    const inboxView =
       selection.kind === "allinboxes" ||
       (selection.kind === "folder" && selection.folder === "inbox");
+    const needsExtension = inboxView && !((nav && nav.accounts) || []).length;
 
     const titleWrap = el("div", "pf-v6-c-empty-state__title");
     titleWrap.appendChild(
       el("h2", "pf-v6-c-empty-state__title-text",
-        needsExtension ? "Your inbox is empty" : (currentTitle() + " is empty"))
+        needsExtension ? "Your inbox is empty" : inboxView ? "Inbox zero. Nothing left to file." : (currentTitle() + " is empty"))
     );
     content.appendChild(titleWrap);
 
@@ -165,6 +167,19 @@
     return addAvatarPhoto(av, thread.avatar_url);
   }
 
+  // Say on a conversation's row what its site hasn't taken yet, as well as in the conversation: opening one that waits
+  // to be marked unread reads it (a2908). Only this changes, so the row stays put under his pointer.
+  function drawHeldOnRow(item, thread) {
+    const body = item.querySelector(".bento-thread__body");
+    const old = body.querySelector(".bento-thread__held");
+    if (old) old.remove();
+    const held = heldOn(thread);
+    if (!held.lines.length) return;
+    const waiting = el("span", "bento-thread__chip bento-thread__held", "Waiting for " + held.label);
+    waiting.title = held.lines.join("\n");
+    body.insertBefore(waiting, body.querySelector(".bento-thread__sep"));
+  }
+
   // Build one Gmail-style list row for a thread. Desktop is a single dense line (checkbox,
   // star, account dot, From column, label chips, subject – snippet, right-aligned date that
   // becomes hover actions); the narrow layout switches to the two-line app style via CSS.
@@ -236,6 +251,7 @@
       body.appendChild(el("span", "bento-thread__snippet", snip));
     }
     item.appendChild(body);
+    drawHeldOnRow(item, thread);
 
     // Trailing: date (default) and hover actions (archive/delete/read/snooze + labels).
     const end = el("div", "bento-thread__end");
@@ -554,31 +570,128 @@
     }
   }
 
+  // Replace the shown results and rebuild the shown-id set in step, so Load more can dedup against a Set instead of
+  // rescanning the whole list each page.
+  function showSearchResults(list) {
+    searchResults = list;
+    searchShownIds = new Set(list.map(function (t) { return t.thread_id; }));
+  }
+
+  // Read the first ``searchWanted`` results again, from the top: matches the platforms found meanwhile go first, so
+  // asking only for the rows after the ones on screen would miss some and repeat others (a2988). False when the
+  // answer wasn't used, because the search was left or a later read is already on screen.
+  async function readSearchResults(q, seq) {
+    const mine = ++searchReadSeq;
+    const requestedAt = Date.now();
+    let threads = [];
+    let total = 0;
+    while (threads.length < searchWanted) {
+      // The server gives at most 1000 rows at a time.
+      const payload = await getJSON("/api/threads?limit=" + Math.min(searchWanted - threads.length, 1000)
+        + "&offset=" + threads.length + "&q=" + encodeURIComponent(q));
+      if (seq !== loadSeq || mine < searchShownSeq) return false;
+      const rows = (payload && payload.threads) || [];
+      if (!rows.length) break;
+      rows.forEach(function (r) { threads.push(r); }); // in place: a fresh concat would copy the prefix each round
+      total = payload.total;
+      if (threads.length >= total) break;
+    }
+    searchShownSeq = mine;
+    searchUnloaded = Math.max(0, total - threads.length);
+    showSearchResults(withUnsettledActions(threads, requestedAt));
+    return true;
+  }
+
+  // What Refresh does to a search on screen: it stays, its results are read again for what the refresh brought in,
+  // and the list is read when he leaves it (a3006).
+  async function refreshSearch() {
+    listReloading = true;
+    const seq = loadSeq;
+    try {
+      if (await readSearchResults(searchQuery, seq)) applyCurrentView();
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      console.warn("Bento: rereading the search failed", err && err.name);
+      showToast("Couldn't refresh the search results.", "danger"); // the ones already there stand
+    }
+  }
+
+  // One more page, read from the last offset and appended — not the whole prefix re-read from the top, which would
+  // make paging quadratic. The top re-read (for matches found meanwhile, a2988) is the platform poll's / refreshSearch's
+  // job, and it can land between this read and its commit, re-sorting the list (an older platform hit going on top).
+  // So we key off loadSeq only (the search's identity, not the from-top read's seq) and append by thread id, skipping
+  // any row already shown — a shifted window can neither duplicate nor drop a row, and searchLoadingMore always clears.
+  async function loadMoreResults() {
+    if (searchLoadingMore) return;
+    const seq = loadSeq;
+    const requestedAt = Date.now();
+    searchLoadingMore = true;
+    searchWanted += SEARCH_PAGE;
+    applyCurrentView();
+    try {
+      const from = searchResults.length;
+      let added = [];
+      let total = from;
+      while (added.length < SEARCH_PAGE) {
+        // The server gives at most 1000 rows at a time.
+        const payload = await getJSON("/api/threads?limit=" + Math.min(SEARCH_PAGE - added.length, 1000)
+          + "&offset=" + (from + added.length) + "&q=" + encodeURIComponent(searchQuery));
+        if (seq !== loadSeq) return; // a newer search or clearSearch took over (which resets searchLoadingMore)
+        const rows = (payload && payload.threads) || [];
+        total = payload.total;
+        if (!rows.length) break;
+        rows.forEach(function (r) { added.push(r); }); // in place, as below: no whole-list copy per page
+        if (from + added.length >= total) break;
+      }
+      if (seq !== loadSeq) return;
+      // Append in place and grow the shown-id set in the same pass: searchResults.concat(fresh) would copy the whole
+      // (growing) list on every Load more, making paging quadratic (gatehouse r5120736724).
+      withUnsettledActions(added, requestedAt).forEach(function (t) {
+        if (searchShownIds.has(t.thread_id)) return; // a re-sort can re-serve a shown row; skip it, never a duplicate
+        searchResults.push(t);
+        searchShownIds.add(t.thread_id);
+      });
+      searchUnloaded = Math.max(0, total - searchResults.length);
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      console.warn("Bento: loading more search results failed", err && err.name);
+      searchWanted -= SEARCH_PAGE;
+      showToast("Couldn't load more results.", "danger");
+    }
+    if (seq !== loadSeq) return; // a newer search or view has its own state
+    searchLoadingMore = false;
+    applyCurrentView();
+  }
+
   // Run a server-side search of ALL stored mail (Enter in the box). Replaces the list until cleared.
-  async function runSearch() {
+  // ``again`` re-reads the search on screen after an action, keeping as many results as were loaded.
+  async function runSearch(again) {
     const q = searchInput.value.trim();
     if (!q) { clearSearch(); return; }
+    if (!again || q !== searchQuery) searchWanted = SEARCH_PAGE;
+    searchLoadingMore = false;
     searchMode = true;
     searchQuery = q;
     pageIndex = 0;
     cursorIndex = -1;
     selectedIds.clear();
+    searchPending = true;
     renderSidebar(); // drop the nav highlight while searching
-    inboxRoot.textContent = "";
-    inboxRoot.appendChild(el("div", "bento-status", "Searching…"));
+    renderSearchView();
     const seq = ++loadSeq;
-    const requestedAt = Date.now();
     // A fresh search drops any prior strip; the platform search below fills it once it has a submit set.
     searchStripRows = [];
     searchStripMeta = { done: false, atDeadline: false };
     try {
-      const payload = await getJSON("/api/threads?limit=200&q=" + encodeURIComponent(q));
+      await readSearchResults(q, seq);
       if (seq !== loadSeq) return;
-      searchResults = withUnsettledActions((payload && payload.threads) || [], requestedAt);
+      searchPending = false;
       applyCurrentView();
     } catch (err) {
       if (seq !== loadSeq) return;
-      searchResults = [];
+      searchPending = false;
+      showSearchResults([]);
+      searchUnloaded = 0;
       inboxRoot.textContent = "";
       showError("Couldn't run the search.");
       return; // stored-hit search failed (offline): don't start a platform search on top of the error
@@ -586,12 +699,12 @@
     // In parallel with the stored hits: ask every account whose SOURCE can search its own web history to
     // run the same phrase, and fold older hits in as each reports. Guarded by `seq`, so a newer search or
     // clearSearch (both bump loadSeq) stops it. No searchable account -> nothing submitted, stored hits stand.
-    startPlatformSearch(q, seq, requestedAt);
+    startPlatformSearch(q, seq);
   }
 
   // Submit the phrase to each searchable account and drive the poll/merge loop (a2871). Descriptor-driven:
   // the submit set is bentoSearchableAccounts off the loaded declarations, never a source name.
-  function startPlatformSearch(q, seq, requestedAt) {
+  function startPlatformSearch(q, seq) {
     const submitted = bentoSearchableAccounts(enabledAccounts, BENTO_SOURCES);
     if (!submitted.length) return; // no source can search its own history here -> stored hits only
     // bentoRunPlatformSearch submits the searches (waiting, but bounded, so a status read can't beat them and
@@ -609,23 +722,21 @@
       refreshThreads: async function () {
         // Re-read the stored search so platform hits ingested server-side this tick merge in; the server
         // owns the row merge, so this is a plain re-fetch, not a client-side splice.
-        let payload = null;
-        try { payload = await getJSON("/api/threads?limit=200&q=" + encodeURIComponent(q)); } catch (e) { void e; return; }
-        if (loadSeq !== seq) return;
-        searchResults = withUnsettledActions((payload && payload.threads) || [], requestedAt);
+        try { await readSearchResults(q, seq); } catch (e) { void e; }
       },
       renderStrip: function (rows, meta) { searchStripRows = rows; searchStripMeta = meta; applyCurrentView(); },
       sleep: function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); },
       now: function () { return Date.now(); },
       intervalMs: 1500,
       deadlineMs: 90000,
+      runningMs: 330000, // past the worker's 2 minutes of asking a busy tab, a last search there, and those ahead of it
     });
   }
 
   // Leave search mode and return to the current nav view (allThreads is still loaded).
   function clearSearch() {
     searchMode = false;
-    searchResults = [];
+    showSearchResults([]);
     searchQuery = "";
     searchInput.value = "";
     pageIndex = 0;
@@ -635,7 +746,10 @@
     searchStripRows = [];
     searchStripMeta = { done: false, atDeadline: false };
     renderSidebar(); // restore the nav highlight
-    applyCurrentView();
+    if (!listReloading) { applyCurrentView(); return; }
+    // The search came before the list was read, or the list changed meanwhile. What waits behind the pill is in it.
+    if (heldNewRows.length) { heldNewRows = []; renderNewPill(); }
+    loadThreads();
   }
 
   // The "Search results for …" header with a clear (×) button, shown above server-search results.
@@ -652,12 +766,44 @@
     return header;
   }
 
+  // Why a source couldn't be searched and what to do about it, by the worker's reason (a2927). An extension from
+  // before reasons only ever reported a busy tab. None may say to reload: that can end the one paired Google
+  // Messages session (a2943).
+  const SEARCH_UNASKED_WORDS = {
+    busy: ["ask", "it was busy. Search again in a minute."],
+    no_tab: ["search", "it isn't open in a browser tab. Open it and search again."],
+    asleep: ["search", "its tab is asleep in Chrome. Click that tab once and search again."],
+    no_answer: ["search", "its tab didn't answer. Click that tab once and search again."],
+    failed: ["search", "the search didn't work on its page. Search again in a minute."],
+  };
+
+  // The conversations a source lists as matches but Bento couldn't check, each a link to it there (a2968). Bento never
+  // opens an unread one itself, as that would mark it read; following the link is Scott's own choice.
+  function renderUnchecked(row) {
+    const one = row.unchecked.length === 1;
+    const line = el("div", "bento-search-strip__unchecked", row.label + " lists "
+      + (one ? "this conversation as a match" : "these conversations as matches") + ", but Bento didn't check "
+      + (one ? "it: " : "them: "));
+    row.unchecked.forEach(function (c, i) {
+      const link = el("a", "", c.name + (c.unread ? " (unread)" : ""));
+      link.href = c.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      if (i) line.appendChild(el("span", "", ", "));
+      line.appendChild(link);
+    });
+    return line;
+  }
+
   // The per-source "searching…" strip, built from the descriptor-driven model (searchStripRows). A row
   // spins while its source is queued/running, settles to a done marker with its hit count once the source
   // reports, and shows a muted "couldn't reach" rather than spinning forever past the deadline. Labels are
   // descriptor labels, never a source name (a2871). Null when no platform search is in flight.
   function renderSearchStatusStrip() {
-    if (!searchStripRows.length) return null;
+    // Chat sources with stored history but no web search (Google Messages, a2943): a plain notice, shown
+    // whether or not a platform search is in flight -- so it stands even when no other source can be searched.
+    const notices = bentoNoWebSearchNotices(enabledAccounts, BENTO_SOURCES);
+    if (!searchStripRows.length && !notices.length) return null;
     const strip = el("div", "bento-search-strip");
     strip.setAttribute("role", "status");
     strip.setAttribute("aria-live", "polite");
@@ -669,31 +815,52 @@
       } else if (row.state === "unreachable") {
         r.appendChild(el("span", "bento-search-strip__dot"));
         r.appendChild(el("span", "bento-search-strip__label", "Couldn't reach " + row.label));
+      } else if (row.state === "unasked") { // never searched, so no count may stand for it (a2923)
+        const words = SEARCH_UNASKED_WORDS[row.reason] || SEARCH_UNASKED_WORDS.busy;
+        r.appendChild(el("span", "bento-search-strip__dot"));
+        r.appendChild(el("span", "bento-search-strip__label",
+          "Couldn't " + words[0] + " " + row.label + ": " + words[1]
+          + (row.found > 0 ? " · " + row.found + " found" : "")));
       } else { // done: a settled marker and, when it found older hits, how many it folded in
         r.appendChild(el("span", "bento-search-strip__dot"));
         r.appendChild(el("span", "bento-search-strip__label",
-          row.label + (row.found > 0 ? " · " + row.found + " found" : "")));
+          row.label + (row.found > 0 ? " · " + row.found + " found" : "")
+          + (row.unchecked ? " · " + row.unchecked.length + " not checked" : "")));
       }
       strip.appendChild(r);
     });
-    // Clear end state: the platform search settled and added nothing older beyond the stored hits.
+    searchStripRows.forEach(function (row) { if (row.unchecked) strip.appendChild(renderUnchecked(row)); });
+    // A source with stored history but no web search: say so plainly, never "Couldn't search" -- its stored
+    // messages already match in Bento's own search, so there is nothing wrong to report (a2943).
+    notices.forEach(function (n) {
+      const r = el("div", "bento-search-strip__row bento-search-strip__row--stored-only");
+      r.appendChild(el("span", "bento-search-strip__dot"));
+      r.appendChild(el("span", "bento-search-strip__label",
+        n.label + " can't be searched on the web; showing stored messages"));
+      strip.appendChild(r);
+    });
+    // Clear end state: the platform search settled and added nothing older beyond the stored hits. Only say
+    // it when EVERY source actually ran and reported done -- with a source unasked, unreachable or not all checked Bento
+    // can't claim there are no older matches, it simply doesn't know (a2923).
     const totalFound = searchStripRows.reduce(function (n, row) { return n + (row.found || 0); }, 0);
-    if (searchStripMeta.done && totalFound === 0) {
+    const allRan = searchStripRows.every(function (row) { return row.state === "done" && !row.unchecked; });
+    if (searchStripMeta.done && allRan && totalFound === 0) {
       strip.appendChild(el("div", "bento-search-strip__end", "No older matches."));
     }
     return strip;
   }
 
-  // Render server-search results: no client filter, no category tabs, just the header + paged list.
+  // Render server-search results: no client filter, no category tabs, just the header, the list and "Load more".
   function renderSearchView() {
+    if (searchPending) { // whatever redraws the list meanwhile must not say that nothing matches
+      inboxRoot.textContent = "";
+      inboxRoot.appendChild(el("div", "bento-status", "Searching…"));
+      return;
+    }
     filteredThreads = searchResults;
-    const pageCount = Math.max(1, Math.ceil(filteredThreads.length / PAGE_SIZE));
-    if (pageIndex > pageCount - 1) pageIndex = pageCount - 1;
-    if (pageIndex < 0) pageIndex = 0;
-    const start = pageIndex * PAGE_SIZE;
-    pageThreads = filteredThreads.slice(start, start + PAGE_SIZE);
+    pageThreads = searchResults; // one growing list: "Load more" adds to it, and there are no pages to turn
     inboxRoot.textContent = "";
-    inboxRoot.appendChild(renderSearchHeader(filteredThreads.length));
+    inboxRoot.appendChild(renderSearchHeader(searchResults.length + searchUnloaded));
     // The platform-search strip sits under the header and survives each merge re-render (it reads the
     // shared strip model, repainted by the poll), so it shows even while there are no stored hits yet.
     const strip = renderSearchStatusStrip();
@@ -708,7 +875,20 @@
     ul.setAttribute("aria-label", "Search results");
     pageThreads.forEach(function (t) { ul.appendChild(renderThreadRow(t)); });
     inboxRoot.appendChild(ul);
+    if (searchUnloaded > 0) inboxRoot.appendChild(renderLoadMore());
     reapplyCursor();
+  }
+
+  function renderLoadMore() {
+    const wrap = el("div", "bento-load-more");
+    const btn = el("button", "pf-v6-c-button pf-m-link pf-m-small");
+    btn.type = "button";
+    btn.disabled = searchLoadingMore;
+    btn.appendChild(el("span", "pf-v6-c-button__text",
+      searchLoadingMore ? "Loading…" : "Load more (" + searchUnloaded + ")"));
+    btn.addEventListener("click", loadMoreResults);
+    wrap.appendChild(btn);
+    return wrap;
   }
 
   // Render allThreads through the search filter, then the category tab, one page at a time.
@@ -716,6 +896,9 @@
   function applyCurrentView() {
     renderCurrentView();
     syncListHash();
+    // Fresh list data just landed; re-sync an open label picker's ticks against it (a2923). A no-op when the
+    // picker is hidden (the common case), so this costs nothing until one is open over the list.
+    refreshPickerTicks();
   }
 
   function renderCurrentView() {
@@ -784,6 +967,12 @@
     return pageThreads.map(function (t) { return t.thread_id; });
   }
 
+  // Bulk "Labels": the shared picker across every selected conversation, from the labels the page already holds.
+  function openBulkLabelPicker(threadIds) {
+    const targets = pickerTargetsFor(threadIds || []);
+    if (targets.length) openLabelPicker(targets, { account: sharedAccount(targets) });
+  }
+
 
   // The Gmail-style toolbar above the list: a select-all checkbox (with dropdown caret),
   // refresh and a ⋮ menu on the left; "1–N of N" with ‹ › paging on the right. The select-all
@@ -821,37 +1010,36 @@
     const refreshHint = "Refresh" + (lastSyncText ? " · " + lastSyncText : "");
     refresh.setAttribute("aria-label", refreshHint);
     refresh.title = refreshHint;
-    if (syncing || listReloading) refresh.classList.add("is-spinning");
+    if (syncing || (listReloading && !searchMode)) refresh.classList.add("is-spinning");
     refresh.appendChild(el("span", "bento-icon", "⟳"));
     refresh.addEventListener("click", function () { refreshBtn.click(); });
     toolbarRefreshEl = refresh; // so setSyncing can spin it and setSyncStatus can retitle it
     left.appendChild(refresh);
 
-    // Selection actions: archive / delete / read / unread / star, acting on every
-    // ticked thread. Hidden until something on the page is selected.
+    // Selection actions, acting on every ticked thread. Same named SVG icons, order and tooltip wording
+    // as the open-conversation toolbar (app-thread.js): both build buttons with cardIcon(svgIcon(...)) off
+    // the shared BENTO_ACTIONS descriptors, so the two toolbars can't drift (a2885). Hidden until a row is ticked.
     const selActions = el("div", "bento-listbar__selactions");
-    function barAction(glyph, label, fn) {
-      const b = el("button", "pf-v6-c-button pf-m-plain pf-m-small");
-      b.type = "button"; b.setAttribute("aria-label", label); b.title = label;
-      b.appendChild(el("span", "bento-icon", glyph));
-      b.addEventListener("click", function () {
+    const bulkHandlers = {
+      archive: function (ids) { doThreadAction("archive", ids); },
+      delete: function (ids) { doThreadAction("trash", ids); },
+      read: function (ids) { doThreadAction("read", ids); },
+      unread: function (ids) { doThreadAction("unread", ids); },
+      snooze: function (ids) { openSnoozePicker(ids); },
+      move: function (ids) { doMoveTo(ids); },
+      label: function (ids) { openBulkLabelPicker(ids); },
+    };
+    function barAction(key) {
+      const spec = BENTO_ACTIONS[key];
+      const fn = bulkHandlers[key];
+      // cardIcon(svgIcon(...)) is the same shared builder the reader toolbar uses (app-thread.js act()),
+      // off the same BENTO_ACTIONS descriptors, so the two toolbars' icons and wording can't drift (a2885).
+      return cardIcon(svgIcon(spec.icon), spec.label, function () {
         const ids = Array.from(selectedIds);
         if (ids.length) fn(ids);
       });
-      return b;
     }
-    selActions.appendChild(barAction("\u{1F5C4}", "Archive selected",
-      function (ids) { doThreadAction("archive", ids); }));
-    selActions.appendChild(barAction("\u{1F4C1}", "Move selected to…",
-      function (ids) { doMoveTo(ids); }));
-    selActions.appendChild(barAction("\u{1F5D1}", "Delete selected",
-      function (ids) { doThreadAction("trash", ids); }));
-    selActions.appendChild(barAction("✉", "Mark selected read",
-      function (ids) { doThreadAction("read", ids); }));
-    selActions.appendChild(barAction("✓", "Mark selected unread",
-      function (ids) { doThreadAction("unread", ids); }));
-    selActions.appendChild(barAction("★", "Star selected",
-      function (ids) { doThreadAction("star", ids, true); }));
+    BENTO_BULK_ORDER.forEach(function (key) { selActions.appendChild(barAction(key)); });
     toolbarSelActions = selActions;
     left.appendChild(selActions);
 
@@ -865,6 +1053,12 @@
     listbar.appendChild(left);
 
     const right = el("div", "bento-listbar__right");
+    if (searchMode) { // one growing list, with "Load more" under it instead of pages
+      right.appendChild(el("span", "bento-listbar__range", "1–" + total + " of " + (total + searchUnloaded)));
+      listbar.appendChild(right);
+      syncToolbarSelection();
+      return listbar;
+    }
     const start = total > 0 ? pageIndex * PAGE_SIZE + 1 : 0;
     const end = Math.min(total, (pageIndex + 1) * PAGE_SIZE);
     const range = total > 0 ? start + "–" + end + " of " + total : "0 of 0";
@@ -912,6 +1106,7 @@
     if (typeof seq === "number" && seq !== loadSeq) return false;
     if (!cachedList || !cachedList.length) return false;
     allThreads = withUnsettledActions(cachedList, 0); // no telling how old the cached copy is
+    listAskedAt = 0;
     pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
     applyCurrentView();
     return true;
@@ -920,7 +1115,7 @@
   async function loadThreads(targetPage) {
     // Loading a nav view always exits server-search mode (a nav click clears the search box too).
     searchMode = false;
-    searchResults = [];
+    showSearchResults([]);
     cursorIndex = -1;
     alertSection.hidden = true;
     alertSection.textContent = "";
@@ -969,6 +1164,7 @@
       const loaded = (payload && (payload.threads || payload.conversations)) || [];
       if (bentoCache) bentoCache.putList(selection, loaded);
       allThreads = withUnsettledActions(loaded, requestedAt);
+      listAskedAt = requestedAt;
       // Default to page 0; a route restore (back/reload) passes the page to land on, clamped in
       // applyCurrentView once the filtered length is known.
       pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;

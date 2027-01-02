@@ -34,7 +34,11 @@ const ALLOWED = {
     'sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger" || sourceOrKind === "linkedin"',
     // (B) runtime data: the per-source deep-link builders and the Messenger media tiles return source-specific
     // DATA (a URL / attachment list), they do not gate a control.
-    'thread.source !== "messenger"', 'thread.source !== "linkedin"', 'm.source !== "messenger"',
+    'thread.source !== "slack"', 'thread.source !== "messenger"', 'thread.source !== "linkedin"', 'm.source !== "messenger"',
+    // (A) display: a LinkedIn row's "[Photo]" line is its collector's own wording, drawn as the picture (a2913).
+    'm.source !== "linkedin"',
+    // (A) display: likewise a Google Messages "[File: name]" line, drawn as the file (a2982).
+    'm && m.source === "messages" && unfiled.length',
     // (B) runtime: which failed chat-reply drafts to restore (Messenger/LinkedIn reply through the inline composer).
     'd.source === "messenger" || d.source === "linkedin"',
     // (B/C) the Delete control's WORDING/confirm, driven by the mirror's runtime state and irreversibility, not a tier.
@@ -49,10 +53,12 @@ const ALLOWED = {
     'if (m.source === "slack")', 'm.source !== "messages"',
     // (A) display: the Open-in-X link label for a text.
     'threadSource === "messages"',
+    // (A) display: the words on a Google Messages file Bento has no copy of (a2982).
+    '!f.url && m.source === "messages"',
     // (A) feature: the Gmail-only newsletter unsubscribe toggle.
     'm.source === "gmail" && m.newsletter',
-    // (B) runtime: Slack reactions allow several per person (keepsMine); Slack permalink/channel from the thread.
-    'm.source === "slack"', 'currentThread.source === "slack"', 'threadSource === "slack"',
+    // (B) runtime: the Slack permalink/channel from the thread.
+    'm.source === "slack"', 'threadSource === "slack"',
     // (C) reply-widget: which composer the footer shows, and which bubble a reply targets inline.
     'if (source === "messenger" || source === "linkedin")', '} else if (source === "messages") {',
     'm.source === "messenger" || m.source === "messages" || m.source === "linkedin"',
@@ -62,7 +68,7 @@ const ALLOWED = {
   ],
   "app-compose.js": [
     // (C) widget: a Messages draft is edited in its own box; a Gmail draft also syncs to Gmail's Drafts folder.
-    'd.source === "messages" && d.thread_id', 'closing.source === "gmail"',
+    'd.source === "messages" && d.thread_id && !bentoIsNewChat(d.thread_id)', 'closing.source === "gmail"',
   ],
   "app-leftpane.js": [
     // (A) nav/display: the "open a label in Gmail" hint, and the draft-list "sending"/kind labels.
@@ -70,8 +76,8 @@ const ALLOWED = {
     'd.source === "messages" ? "Message" : d.source === "slack"',
   ],
   "app-actions.js": [
-    // (C) widget: a Messages reply/draft is handled in its own box, not the mail editor.
-    'currentThread.source === "messages"', 'if (d.source === "messages")',
+    // (C) widget: a Messages draft is handled in its own box, not the mail editor.
+    'if (d.source === "messages" && !bentoIsNewChat(d.thread_id))',
   ],
   "app-inbox.js": [
     // (A) display: the row's Delete label (the control itself is bentoCapability-driven).
@@ -79,7 +85,7 @@ const ALLOWED = {
   ],
   "app-texts.js": [
     // (C) widget: the text box acts only on its own Google Messages draft.
-    'd.source !== "messages" || !d.thread_id',
+    'd.source === "messages" && d.thread_id && !takeBackUnsent',
   ],
   "app-settings-detail.js": [
     // (A) the untouched Gmail @-triage label mirror block (Red Hat Gmail only).

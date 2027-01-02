@@ -11,7 +11,7 @@
  * A label's `color` came from Gmail and is attacker-influenced, so it is never
  * injected into the DOM or CSS raw: colourVariant() maps it to one of a fixed
  * allowlist of PatternFly label colour classes (by hue when it is a strict
- * #rrggbb, otherwise by hashing the label's path). See labelChip().
+ * #rrggbb, otherwise by hashing the label's path). See labelChipRow().
  *
  * Layout: a Gmail-style app built on PatternFly components. A left pane (Inbox,
  * then a nested label tree, then Drafts and Archive) and a compact thread list
@@ -65,14 +65,36 @@ function bentoSearchableAccounts(accounts, sources) {
   });
 }
 
-// The per-source "searching…" strip model from a /api/search/status payload. ONE row per SOURCE (its
-// descriptor label), deduped across accounts of the same kind -- two Slack accounts show one "Slack"
-// row -- in the order the submitted set first names each kind. The ``submitted`` set fixes the row set
-// up front, so a source that never reports still has a row to settle. State folds the per-account states:
-// "running" while any account is queued/running (or absent from the payload), "done" once every account of
-// that kind reported done, and "unreachable" once the run is over without that -- ``atDeadline``, OR the
-// server called the whole phrase ``phraseDone`` while this source never reported (gatehouse r5111687205).
-// ``found`` sums the hits each kind reported, so the end state can tell "older matches merged" from none.
+// The chat sources that hold stored history but have NO web search for Bento to drive (Google Messages:
+// its web app has no message search, Dolza 2 probe, a2943). For each such source with an enabled
+// account, the search strip shows a plain, reassuring notice -- "<label> can't be searched on the web;
+// showing stored messages" -- rather than asking the page and failing with "Couldn't search". Descriptor-
+// driven: a chat source whose declaration says search is false, never a source name; one deduped entry per
+// kind, in first-seen order. Fails closed when the declarations never loaded (no descriptor -> no notice).
+function bentoNoWebSearchNotices(accounts, sources) {
+  const map = sources || {};
+  const seen = {};
+  const out = [];
+  (accounts || []).forEach(function (a) {
+    if (!a || !a.enabled || !a.address || !a.kind) return;
+    if (seen[a.kind]) return;
+    const descriptor = map[a.kind];
+    if (!descriptor || descriptor.search) return;   // no descriptor, or it has a web search -> no notice
+    if (!bentoIsChatSource(a.kind)) return;          // only a stored-history chat source gets the notice
+    seen[a.kind] = true;
+    out.push({ kind: a.kind, label: descriptor.label || a.kind });
+  });
+  return out;
+}
+
+// The per-source "searching…" strip model from a /api/search/status payload: one row per SOURCE, its accounts folded
+// together, in the order ``submitted`` first names each kind -- so one that never reports still has a row to settle.
+// "running" while any account is queued, running or not in the payload; "done" once all are; "unasked" once one
+// couldn't be searched (a2923), with the first such account's ``reason`` when it gave one (a2927); "unreachable" once
+// the run is over without any of those -- ``atDeadline``, or the server called the phrase ``phraseDone`` while this
+// source never reported (gatehouse r5111687205). ``found`` sums what every account reported, an unasked source's
+// other accounts included. ``unchecked``, only when there are any, is the conversations the source lists as matches
+// but Bento couldn't check, as {name, url, unread} (a2968).
 function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phraseDone) {
   const map = sources || {};
   const byAccount = {};
@@ -88,20 +110,35 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
   });
   return order.map(function (kind) {
     const descriptor = map[kind] || {};
-    let allDone = true;
+    let allDone = true;       // every account of this kind reported "done"
+    let anyUnasked = false;   // some account came back "unasked" (never searched)
+    let reason = "";          // why, as the worker reported it
+    let anyRunning = false;   // some account still queued/running, or not yet in the payload
     let found = 0;
+    let unchecked = [];
     groups[kind].forEach(function (a) {
       const st = byAccount[a.address];
-      if (st) {
-        found += (typeof st.found === "number" ? st.found : 0);
-        if (st.state !== "done") allDone = false;
-      } else {
-        allDone = false; // not yet reported into the status payload -> still working
-      }
+      if (!st) { allDone = false; anyRunning = true; return; } // not yet reported -> still working
+      found += (typeof st.found === "number" ? st.found : 0);
+      unchecked = unchecked.concat(st.unchecked || []);
+      if (st.state === "done") return;
+      allDone = false;
+      if (st.state === "unasked") { anyUnasked = true; reason = reason || st.reason || ""; }
+      else anyRunning = true; // "queued" or "running"
     });
     const settled = atDeadline || phraseDone;
-    const state = allDone ? "done" : (settled ? "unreachable" : "running");
-    return { kind: kind, label: descriptor.label || kind, state: state, found: found };
+    // Running still wins while any account of the kind is queued/running (or unreported) and the run isn't
+    // over. Otherwise: all done -> done; else an "unasked" account -> unasked, which we PREFER to
+    // "unreachable" as the more specific, actionable reason ("its tab isn't open") over "couldn't reach".
+    let state;
+    if (anyRunning && !settled) state = "running";
+    else if (allDone) state = "done";
+    else if (anyUnasked) state = "unasked";
+    else state = settled ? "unreachable" : "running";
+    const row = { kind: kind, label: descriptor.label || kind, state: state, found: found };
+    if (state === "unasked" && reason) row.reason = reason;
+    if (unchecked.length) row.unchecked = unchecked;
+    return row;
   });
 }
 
@@ -110,7 +147,8 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
 // /api/threads?q=), repaints the strip, and STOPS on ``status.done``, on the deadline, or the moment a
 // newer search / clearSearch wins -- caught by ``currentSeq() !== seq`` so a stale loop never touches a
 // fresh view. ``opts`` injects: query, submitted, sources, seq, currentSeq, getStatus, refreshThreads,
-// renderStrip, sleep, now, intervalMs, deadlineMs. Returns once the loop settles.
+// renderStrip, sleep, now, intervalMs, deadlineMs, and runningMs: the longer deadline while the extension says it is
+// running one, since a busy tab is asked again for minutes and only then reported (a2923). Returns once the loop settles.
 async function bentoRunPlatformSearch(opts) {
   const start = opts.now();
   // Park a platform search per account and WAIT for the submits to land before the first status poll, so a
@@ -139,7 +177,8 @@ async function bentoRunPlatformSearch(opts) {
     // "couldn't reach" can be told from the status endpoint being down, then poll on (gatehouse r5111441312).
     try { status = await opts.getStatus(opts.query); } catch (e) { console.warn("Bento: search status poll failed", e && e.name); status = null; }
     if (opts.currentSeq() !== opts.seq) return;
-    const atDeadline = (opts.now() - start) >= opts.deadlineMs;
+    const handedOut = ((status && status.accounts) || []).some(function (s) { return s.state === "running"; });
+    const atDeadline = (opts.now() - start) >= ((handedOut && opts.runningMs) || opts.deadlineMs);
     const done = !!(status && status.done);
     // ``done`` settles any source that never reported to "unreachable", so the whole-phrase-done exit below
     // can't leave a strip row spinning forever when the server stops tracking the query (gatehouse r5111687205).
@@ -258,15 +297,15 @@ function bentoReportSpamControl(source, e2ee, name) {
 
 // The messenger.com URL for an open Messenger thread, or "" for any other source. The thread_id is
 // "messenger:<cid>"; the link is /e2ee/t/<cid>/ for an encrypted chat (so Messenger opens it in the e2ee
-// surface) and /t/<cid>/ otherwise. Drives the toolbar's "Open in Messenger" (a2795 live-QE #4). Pure.
+// surface) and /t/<cid>/ otherwise. An encrypted chat in Messenger's archive shows only at /archived/t/<cid>/: its
+// /e2ee/ address says "No chats selected" (a3048). Drives the toolbar's "Open in Messenger" (a2795 live-QE #4). Pure.
 function bentoMessengerThreadUrl(thread) {
   if (!thread || thread.source !== "messenger") return "";
   var tid = String(thread.thread_id || "");
   var cid = tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : tid;
   if (!cid) return "";
-  return thread.e2ee
-    ? "https://www.messenger.com/e2ee/t/" + cid + "/"
-    : "https://www.messenger.com/t/" + cid + "/";
+  if (!thread.e2ee) return "https://www.messenger.com/t/" + cid + "/";
+  return "https://www.messenger.com/" + (thread.archived ? "archived" : "e2ee") + "/t/" + cid + "/";
 }
 
 // The messages in a thread detail that genuinely belong to it, dropping any a stale/contaminated cache entry
@@ -347,7 +386,7 @@ function bentoPendingToShow(pending, serverMessages) {
 // Wording shared by every failed send (text box, chat bubble, Drafts list, toast): one that may already have
 // gone out reads "Check first", never "Not sent"/"Couldn't send", so Retry never looks safe (a2828). Pure.
 function bentoSendTrouble(maybeSent, why) {
-  const reason = String(why || "").replace(/; not sent$/, "") || (maybeSent ? "it may already have been sent" : "");
+  const reason = String(why || "").replace(/; not sent$/, "").replace(/^(Not sent: )+/, "") || (maybeSent ? "it may already have been sent" : "");
   return (maybeSent ? "Check first" : "Not sent") + (reason ? ": " + reason : "");
 }
 
@@ -368,20 +407,27 @@ function bentoFailedSends(drafts, threadId, known) {
 
 // The tiles for what a Messenger message carries besides text (a video, voice clip, file, call or shared link), as
 // [{kind, label, detail, url, thumb}]. ``threadUrl`` is the conversation on messenger.com, where everything but
-// a shared link opens. A message stored before its media was kept is read from its "One video attached" line.
-// Pure (a2795 media).
+// a shared link opens, and a file Bento has its own copy of (a2936). A message stored before its media was kept is read
+// from its "One video attached" line. Pure (a2795 media).
 function bentoMediaTiles(m, threadUrl) {
   if (!m || m.source !== "messenger") return [];
   let media = m.media || [];
   if (!media.length) {
-    const found = /^(?:an?|one|\d+)\s+(video|audio file|voice message|file|rich content attachment)s?\s+attached$/i
+    const found = /^(?:an?|one|\d+)\s+(video|audio file|voice message|file|rich content attachment)s?\s+attached(?:, named\s[\s\S]+)?$/i
       .exec(String(m.body_text || "").trim());
     const kinds = { video: "video", "audio file": "audio", "voice message": "audio", file: "file" };
     if (found) media = [{ kind: kinds[found[1].toLowerCase()] || "link" }];
   }
   const labels = { video: "Video", audio: "Voice message", file: "File", link: "Shared content", call: "Call" };
   const photo = (m.photos || [])[0];
-  return media.filter(function (x) { return x && labels[x.kind]; }).map(function (x) {
+  const name = /\sattached, named\s+([\s\S]+)$/i.exec(String(m.body_text || "").trim());
+  const files = (m.files || []).map(function (f) {
+    return { kind: "file", label: f.name, detail: !f.url ? "Open in Messenger" : /\.pdf$/i.test(f.name) ? "Open" : "Download",
+      url: f.url || threadUrl || "", thumb: "" };
+  });
+  return files.concat(media.filter(function (x) {
+    return x && labels[x.kind] && !(x.kind === "file" && files.length);
+  }).map(function (x) {
     let host = "";
     try {
       const u = new URL(x.url || "");
@@ -389,17 +435,37 @@ function bentoMediaTiles(m, threadUrl) {
     } catch (e) { void e; }
     return {
       kind: x.kind,
-      label: ((x.kind === "call" || (x.kind === "link" && host)) && x.title) || labels[x.kind],
+      label: ((x.kind === "call" || x.kind === "file" || (x.kind === "link" && host)) && x.title)
+        || (x.kind === "file" && name && name[1]) || labels[x.kind],
       detail: host || "Open in Messenger",
       url: host ? x.url : threadUrl || "",
       thumb: (x.kind === "video" || x.kind === "link") && photo && photo.url ? photo.url : "",
     };
-  });
+  }));
+}
+
+// A LinkedIn message without the "[Photo]" lines that stand for its pictures, which are drawn instead, nor the
+// "[File: plan.pdf]" ones for the files listed under it, as {message, missing}: ``missing`` is how many of the pictures
+// Bento has no copy of. A Google Messages file has such a line too. Any other message comes back as it is. Pure (a2913,
+// a2924, a2982).
+function bentoPhotoLines(m) {
+  const lines = String((m && m.body_text) || "").split("\n");
+  const listed = m && m.files && m.files.length;
+  const unfiled = lines.filter(function (line) { return !listed || !/^\[File(: .*)?\]$/.test(line.trim()); });
+  const words = unfiled.filter(function (line) { return line.trim() !== "[Photo]"; });
+  const named = unfiled.length - words.length;
+  if (m && m.source === "messages" && unfiled.length < lines.length) {
+    const said = unfiled.join("\n").trim();
+    return { message: Object.assign({}, m, { body_text: said, snippet: said }), missing: 0 };
+  }
+  if (!m || m.source !== "linkedin" || words.length === lines.length) return { message: m, missing: 0 };
+  const text = words.join("\n").trim();
+  return { message: Object.assign({}, m, { body_text: text, snippet: text }), missing: Math.max(0, named - (m.photos || []).length) };
 }
 
 // Whether a message's text is only the line Messenger writes for an attachment, which its tile replaces.
 function bentoIsAttachmentLine(text) {
-  return /^(an?|one|\d+)\s+[a-z ]+\s+attached$/i.test(String(text || "").trim());
+  return /^(an?|one|\d+)\s+[a-z ]+\s+attached(, named\s[\s\S]+)?$/i.test(String(text || "").trim());
 }
 
 // The aggregate count on a reaction entry, defaulting to 1 for a missing or malformed value. Mirrors the
@@ -409,13 +475,19 @@ function bentoReactionCount(entry) {
   return n > 0 ? n : 1;
 }
 
+// Whether two emoji are the same one: a site may write ❤ with or without the mark (U+FE0F) that asks for colour. Pure.
+function bentoSameEmoji(a, b) {
+  return String(a || "").replace(/\ufe0f/g, "") === String(b || "").replace(/\ufe0f/g, "");
+}
+
 // Add Scott's just-picked reaction to a message's reactions list optimistically, mirroring the store's
 // apply_own_reaction: mark that emoji his own (count 1 when new, bumped when it was only others'), AND --
 // since Messenger allows one reaction per person per message -- drop his ``mine`` off any OTHER emoji and
 // decrement it, so the new reaction REPLACES the old one rather than piling up (a2795 C02). The harvested
 // bubble reconciles it on the next refresh. Pure; returns a new list, never mutating the input.
-// ``keepsMine``: Slack lets one person add several reactions, so his others stay.
-function bentoAddReaction(reactions, emoji, keepsMine) {
+// ``replaceable`` lists the emoji that give way, for Slack and LinkedIn: one he put on there that Bento can't pick
+// stays. Without it they all do.
+function bentoAddReaction(reactions, emoji, replaceable) {
   const list = Array.isArray(reactions) ? reactions : [];
   if (!emoji) return list.slice();
   const out = [];
@@ -425,11 +497,11 @@ function bentoAddReaction(reactions, emoji, keepsMine) {
     if (!r || !r.emoji) { if (r) out.push(r); continue; }
     const entry = Object.assign({}, r);
     const count = bentoReactionCount(entry);
-    if (entry.emoji === emoji) {
+    if (bentoSameEmoji(entry.emoji, emoji)) {
       found = true;
       if (!entry.mine) { entry.count = count + 1; entry.mine = true; }
       out.push(entry);
-    } else if (entry.mine && !keepsMine) {
+    } else if (entry.mine && (!replaceable || replaceable.some(function (e) { return bentoSameEmoji(e, entry.emoji); }))) {
       delete entry.mine;
       if (count - 1 <= 0) continue; // he was the only one on it -> drop the pill
       entry.count = count - 1;
@@ -453,7 +525,7 @@ function bentoRemoveReaction(reactions, emoji) {
   for (let i = 0; i < list.length; i++) {
     const r = list[i];
     if (!r) continue;
-    if (r.emoji === emoji) {
+    if (bentoSameEmoji(r.emoji, emoji)) {
       const count = bentoReactionCount(r);
       if (count - 1 <= 0) continue; // only one -> drop the pill
       const entry = Object.assign({}, r);
@@ -467,6 +539,41 @@ function bentoRemoveReaction(reactions, emoji) {
   return out;
 }
 
+// The address that opens a Slack conversation in the browser, or "" for any other source. Slack's own message links
+// (/archives/) stop at a page that tries to launch the desktop app, so this is the web client's: the workspace and
+// the conversation, and for a channel thread the thread beside it, as the extension opens one to reply. The
+// conversation is the thread id for a DM or group DM; for a channel thread that is its first message, and the channel
+// is in the message's link. A conversation stored before its workspace was known keeps the link. Pure.
+function bentoSlackThreadUrl(thread) {
+  if (!thread || thread.source !== "slack") return "";
+  const link = (thread.messages || []).map(function (m) { return (m && m.permalink) || ""; }).find(Boolean) || "";
+  const id = String(thread.thread_id || "").replace(/^slack:/, "");
+  const inThread = /^\d+\.\d+$/.test(id);
+  const conv = inThread ? (/\/archives\/([A-Z0-9]+)/.exec(link) || [])[1] : /^[A-Z0-9]+$/.test(id) ? id : "";
+  if (!conv || !/^[TE][A-Z0-9]+$/.test(thread.account || "")) return link;
+  return "https://app.slack.com/client/" + thread.account + "/" + conv + (inThread ? "/thread/" + conv + "-" + id : "");
+}
+
+// What a conversation says of the actions its site hasn't taken yet (``held``, from /api/actions/failures): one line
+// each, naming the service by ``label``. "" for its reason means nobody has come for it, so no tab is open. The same
+// change waiting twice, one being tried and a newer one behind it, is one line, with the reason if either has one
+// (a3023). Pure.
+const BENTO_HELD_WORDS = { archive: "archiving this", unarchive: "moving this back to the inbox", trash: "deleting this",
+  delete: "deleting this", spam: "reporting this", read: "marking this read", unread: "marking this unread",
+  mute: "muting this", unmute: "unmuting this", star: "starring this", unstar: "unstarring this",
+  relabel: "changing its labels", delabel: "changing its labels", snooze: "snoozing this", unsnooze: "waking this" };
+function bentoHeldLines(held, threadId, label) {
+  const reasons = new Map(); // what waits -> why, in the order they were asked for
+  (held || []).filter(function (a) { return a && a.thread_id === threadId; }).forEach(function (a) {
+    const what = a.action === "react" ? "your " + a.emoji + " reaction" : BENTO_HELD_WORDS[a.action] || "a change";
+    reasons.set(what, reasons.get(what) || String(a.reason || "").replace(/^waiting: /, "").replace(/\.$/, ""));
+  });
+  return Array.from(reasons, function (entry) {
+    const why = entry[1] || "Open " + label + " in Chrome and it goes out";
+    return "Waiting for " + label + ": " + entry[0] + ". " + why.charAt(0).toUpperCase() + why.slice(1) + ".";
+  });
+}
+
 // Whether Scott himself reacted with ``emoji`` on a message -- true ONLY when that emoji's entry carries the
 // own-reaction ``mine`` flag the store stamps, NOT merely because an aggregate pill for it exists. Clicking a
 // scraped aggregate reaction (someone else's) must ADD his, never queue a removal of a shared pill; only his
@@ -474,7 +581,7 @@ function bentoRemoveReaction(reactions, emoji) {
 // checked state before it clicks, so this is the optimistic guess.
 function bentoReactionIsMine(reactions, emoji) {
   if (!emoji || !Array.isArray(reactions)) return false;
-  return reactions.some(function (r) { return r && r.emoji === emoji && r.mine; });
+  return reactions.some(function (r) { return r && bentoSameEmoji(r.emoji, emoji) && r.mine; });
 }
 
 // Why Bento can't do ``control`` ("reply" or "react") on this message, or "" when it can or its source has no
@@ -493,7 +600,7 @@ function bentoControlReason(source, control, messageId, sms) {
   if (source !== "messages") return "";
   if (sms && control === "reply") return "A plain SMS text can't be quoted; use the box below";
   if (/^messages:M.*_~get_/.test(messageId || "")) return "This picture message isn't downloaded yet; open Google Messages to get it";
-  if (!/^messages:L/.test(messageId || "")) return "";
+  if (!/^messages:(L|M.*_~line_)/.test(messageId || "")) return ""; // "_~line_": such a line kept after a newer one (a2946)
   return control === "reply" ? "Bento has only a preview of this text so far; use the box below"
     : "Bento has only a preview of this text so far";
 }
@@ -633,17 +740,99 @@ function bentoSelfInitial(source, letter, identityName, address) {
   return (basis.replace(/^[^A-Za-z0-9]+/, "").charAt(0) || "?").toUpperCase();
 }
 
+// A phone number in E.164 form ("+13305550123"), or "" when ``typed`` isn't a whole one: words, a short code, an
+// extension, or a number with no country code that isn't North American. extension/chrome/messages-content.js has the
+// same function for the numbers Google shows; tests/js/phone-numbers.json holds both to the same answers (a2911).
+function bentoPhoneE164(typed) {
+  const shown = String(typed || "").replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+    .replace(/[\u2010-\u2015\u2212]/g, "-").trim();
+  if (!/^\+?[\d\s().-]+$/.test(shown)) return "";
+  let digits = shown.replace(/\D/g, "");
+  if (shown[0] !== "+") {
+    if (digits.length === 10) digits = "1" + digits;
+    if (digits[0] !== "1") return "";
+  }
+  return /^(1[2-9]\d{2}[2-9]\d{6}|[2-9]\d{7,14})$/.test(digits) ? "+" + digits : "";
+}
+
+// Whether a draft's thread id stands for a conversation still to be started ("messages:new:13305550123").
+function bentoIsNewChat(threadId) {
+  return /^[a-z]+:new:/.test(threadId || "");
+}
+
+// The conversation a typed phone number goes to (``source`` takes them: picker_new_from_number): the one Bento knows
+// under that number, else the one the service opens for it, as {thread_id, isNew}. An {error} when more than one
+// carries it. Null when ``typed`` isn't a whole number. ``isNew`` is false for one of ``texted``, the numbers Bento has
+// texted before: that conversation exists, though the service may list it under a name (a3023).
+function bentoNumberTarget(typed, recipients, source, texted) {
+  const number = bentoPhoneE164(typed);
+  if (!number) return null;
+  const known = (recipients || []).filter(function (r) { return bentoPhoneE164(r && r.name) === number; });
+  if (!known.length) return { thread_id: source + ":new:" + number.slice(1), isNew: (texted || []).indexOf(number) === -1 };
+  if (known.length === 1 && known[0].thread_id) return { thread_id: known[0].thread_id };
+  return { error: "More than one conversation has that number. Open the right one and write there." };
+}
+
+// What the Send button says: who a picked message goes to, when ``target`` names them, and whether that may start a new
+// conversation: Bento can't tell a number whose conversation the service lists under a name (a3023). A draft that may already have gone out (``maybeSent``) warns that pressing sends it again (a2828).
+function bentoSendLabel(target, maybeSent) {
+  const notes = [];
+  if (target && target.isNew) notes.push("new conversation if there isn't one");
+  if (maybeSent) notes.push("may arrive twice");
+  return (maybeSent ? "Send again" : "Send") + (target ? " to " + target.to : "") +
+    (notes.length ? " (" + notes.join(", ") + ")" : "");
+}
+
+// Who a To line names, where a person counts only once picked from the service's people search (LinkedIn, Slack): its names in
+// order, each {name, person}, ``person`` the pick {name, thread_id} or null. Names are separated by commas, and a picked
+// one may hold commas itself ("Dee Dunn, MBA"). Two picks of one name, with that name there once: nobody can tell which
+// is meant, so neither counts. Pure, DOM-free.
+function bentoPeopleIn(to, picked) {
+  const text = String(to || "");
+  const same = function (a, b) { return a.toLowerCase() === b.toLowerCase(); };
+  const unused = (picked || []).slice().sort(function (a, b) { return b.name.length - a.name.length; });
+  const parts = [];
+  let at = 0;
+  for (;;) {
+    while (at < text.length && /[\s,]/.test(text[at])) at += 1;
+    if (at >= text.length) break;
+    const i = unused.findIndex(function (p) {
+      return same(text.slice(at, at + p.name.length), p.name) && /^\s*(,|$)/.test(text.slice(at + p.name.length));
+    });
+    const comma = text.indexOf(",", at);
+    const end = i >= 0 ? at + unused[i].name.length : comma < 0 ? text.length : comma;
+    parts.push({ name: text.slice(at, end).trim(), person: i >= 0 ? unused.splice(i, 1)[0] : null });
+    at = end;
+  }
+  parts.forEach(function (part) {
+    if (unused.some(function (p) { return same(p.name, part.name); })) part.person = null;
+  });
+  return parts;
+}
+
+// The thread id of a new message to the people picked: "linkedin:new:<id>", or for a group "linkedin:new:<id>,<id>".
+function bentoNewThreadId(people) {
+  return people.map(function (p, i) { return i ? p.thread_id.split(":new:")[1] : p.thread_id; }).join(",");
+}
+
 // Resolve a picker compose's To name to the conversation it must go INTO, for any source whose new message
 // is picked rather than typed (``requires_picker``, spec 003 §4.3, S10/D3). A name resolves when exactly one
 // known conversation carries it: returns that thread_id. Otherwise, a source whose service can start a brand
 // new chat from a typed name (``allowNew`` = descriptor.picker_new_from_search, Messenger) sends an empty
-// thread_id and the extension runs the service's own New-message search; every other picker source (Slack,
-// Google Messages, LinkedIn) is refused with a "why" and the editor stays open, since a name there is not an
-// identity (no match) or is shared across people (a collapsed entry with no thread_id). Pure, DOM-free.
-function bentoPickerTarget(name, recipients, allowNew) {
+// thread_id and the extension runs the service's own New-message search; every other picker source (Google
+// Messages, or LinkedIn and Slack until a person is picked) is refused with a "why" and the editor stays open, since a name there is not an
+// identity (no match) or is shared across people (a collapsed entry with no thread_id). ``numbers`` names the source
+// when it also takes a typed phone number (picker_new_from_number, a2911), and ``texted`` is for bentoNumberTarget. Pure, DOM-free.
+function bentoPickerTarget(name, recipients, allowNew, picked, numbers, texted) {
   const want = String(name || "").trim().toLowerCase();
   // An empty To never enables Send, not even on a search picker: there is nobody to start a chat with yet.
   if (!want) return { error: "Type who you want to message." };
+  // Where the search must be answered with a pick (``allowNew`` "pick", LinkedIn and Slack, a2869), ``picked`` is everyone Scott
+  // chose, each {name, thread_id}. They count only while To names them and nobody else, and then beat a known
+  // conversation of the same name, since he pointed at those people. Several make a group (a2937).
+  const named = allowNew === "pick" ? bentoPeopleIn(name, picked) : [];
+  const missing = named.find(function (part) { return !part.person; });
+  if (named.length && !missing) return { thread_id: bentoNewThreadId(named.map(function (part) { return part.person; })) };
   // One pass, stopping at the second match: the compose calls this on every keystroke, so don't allocate a
   // filtered array or keep scanning once a name is already ambiguous.
   const list = recipients || [];
@@ -653,8 +842,24 @@ function bentoPickerTarget(name, recipients, allowNew) {
     if (String(list[i] && list[i].name || "").toLowerCase() === want) { one = list[i]; count += 1; }
   }
   if (count !== 1) one = null;
+  // Nobody of that name: what else a conversation goes by, which is how he may type himself ("me", a3023).
+  if (!count) {
+    one = list.find(function (r) {
+      return ((r && r.aliases) || []).some(function (alias) { return String(alias).toLowerCase() === want; });
+    });
+  }
   if (one && one.thread_id) return { thread_id: one.thread_id };
+  const byNumber = numbers && !count ? bentoNumberTarget(name, recipients, numbers, texted) : null;
+  if (byNumber) return byNumber;
+  if (allowNew === "pick") {
+    return { error: count ? "More than one conversation has that name. Find them below and pick one."
+      : named.length > 1 ? "Find " + missing.name + " below and pick them." : "Find this person below and pick them." };
+  }
   if (allowNew) return { thread_id: "" }; // a typed new name: the service's own New-message search finds them
+  if (!count && numbers) {
+    return { error: /[a-z]/i.test(want) ? "Pick someone you already have a conversation with, or type a full phone number."
+      : "That isn't a full phone number. Include the area code, or + and the country code outside the US and Canada." };
+  }
   if (!count) return { error: "Pick someone you already have a conversation with." };
   return { error: "More than one conversation has that name. Open the right one and write there." };
 }
@@ -688,6 +893,7 @@ if (typeof module !== "undefined" && module.exports) {
     reactionReactors: bentoReactionReactors,
     isSingleEmoji: bentoIsSingleEmoji,
     searchableAccounts: bentoSearchableAccounts,
+    noWebSearchNotices: bentoNoWebSearchNotices,
     searchStripRows: bentoSearchStripRows,
     runPlatformSearch: bentoRunPlatformSearch,
     // Tests load the declarations by hand (there is no app-shell fetch under node).
@@ -709,14 +915,21 @@ if (typeof module !== "undefined" && module.exports) {
     detailOwnMessages: bentoDetailOwnMessages,
     linkedinThreadUrl: bentoLinkedinThreadUrl,
     pickerTarget: bentoPickerTarget,
+    peopleIn: bentoPeopleIn,
+    phoneE164: bentoPhoneE164,
+    sendLabel: bentoSendLabel,
+    isNewChat: bentoIsNewChat,
     viewTabForPaint: bentoViewTabForPaint,
     isMediaPlaceholder: bentoIsMediaPlaceholder,
     pendingToShow: bentoPendingToShow,
     sendTrouble: bentoSendTrouble,
     failedSends: bentoFailedSends,
     mediaTiles: bentoMediaTiles,
+    photoLines: bentoPhotoLines,
     isAttachmentLine: bentoIsAttachmentLine,
     addReaction: bentoAddReaction,
+    heldLines: bentoHeldLines,
+    slackThreadUrl: bentoSlackThreadUrl,
     removeReaction: bentoRemoveReaction,
     reactionIsMine: bentoReactionIsMine,
     selfInitial: bentoSelfInitial,
