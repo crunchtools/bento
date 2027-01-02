@@ -584,6 +584,22 @@ test("findMessagesTab: a discarded tab is woken and retried; while still asleep 
   assert.deepEqual(woken.reloaded, [1]);
 });
 
+test("findMessagesTab: a discarded tab holding Scott's unsent draft is never reloaded out from under him (a2981, pre-review item 4)", async () => {
+  // A sleeping tab last seen holding unsent text: waking it reloads it and throws the draft away, so it must be
+  // reported "asleep" (he clicks it) rather than revived. The last-known flag arrives via BENTO_MESSAGES_UNSENT.
+  const held = loadMessagesWorker([{ id: 1, discarded: true }], { wakes: true });
+  held.hear({ type: "BENTO_MESSAGES_UNSENT", unsent: true }, { tab: { id: 1 } });
+  assert.equal((await held.findMessagesTab({ wake: true })).why, "asleep");
+  assert.deepEqual(held.reloaded, []); // never woken: his words are safe
+
+  // With two sleeping tabs, only the one NOT holding a draft is spared for the reload, and then used.
+  const pick = loadMessagesWorker([{ id: 1, discarded: true }, { id: 2, discarded: true }], { wakes: true });
+  pick.hear({ type: "BENTO_MESSAGES_UNSENT", unsent: true }, { tab: { id: 1 } }); // tab 1 holds a draft
+  const got = await pick.findMessagesTab({ wake: true });
+  assert.deepEqual(pick.reloaded, [2]); // tab 2 (no draft) is the sparable one
+  assert.equal(got.id, 2);
+});
+
 test("findMessagesTab: a tab orphaned by an extension reload gets its script back and is used", async () => {
   const worker = loadMessagesWorker([{ id: 1 }], { 1: "no-listener", revives: { 1: PING } });
   assert.equal((await worker.findMessagesTab()).id, 1);
