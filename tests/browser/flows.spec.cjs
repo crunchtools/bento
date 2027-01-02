@@ -919,10 +919,12 @@ test.describe("held archive", () => {
       expect(await listed(page, id)).toBe(true);
       await page.clock.fastForward(6_000);
       // An Undo the feed hadn't heard of is in the next one. Otherwise another device archived it after the Undo.
+      // Poll, not a one-shot read: onCacheDelta settles allThreads asynchronously, so under load the row's
+      // departure can lag the feed() call (this was flow 9h's load-sensitive flake). Same idiom as flows 9f/9j.
       await feed([], back ? [id] : []);
-      expect(await listed(page, id)).toBe(back);
+      await expect.poll(() => listed(page, id)).toBe(back);
       await feed([], []);
-      expect(await listed(page, id)).toBe(back);
+      await expect.poll(() => listed(page, id)).toBe(back);
     });
   }
 
