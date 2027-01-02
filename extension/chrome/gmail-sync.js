@@ -69,20 +69,41 @@ function inboxFolderBucket(hash) {
   return isInboxHash(hash) ? "primary" : null;
 }
 
+// Drop the oldest keys of an insertion-ordered object until it holds at most ``max``. The content-script maps
+// below would otherwise grow one entry per thread/message seen for the life of the tab -- a content script, with
+// no MV3 worker recycle to clear them.
+function capOldest(obj, max) {
+  var keys = Object.keys(obj);
+  for (var i = 0; i < keys.length - max; i++) delete obj[keys[i]];
+}
+
+var INBOX_LABELS_MAX = 2000;
+
 // Keep what Gmail says of each message in ``threads``: whether it carries the inbox label. ``known`` is {thread id:
 // {message id: true|false}}, by message because an answer may hold only some of a conversation's. A message that came
 // with no labels at all says nothing. It is the only proof Bento takes that a drawn row is inbox mail: the address
 // changes before the list does, and the lists of folders looked at earlier stay in the page, so rows of Sent can be
-// read under "#inbox" (a2904). Pure and exported for tests.
+// read under "#inbox" (a2904). Bounded to the most-recently-seen threads (see capOldest); the reader only needs the
+// threads Gmail is currently showing. Pure and exported for tests.
 function noteInboxLabels(known, threads) {
   threads.forEach(function (t) {
     if (!t.thread) return;
+    var touched = false;
     t.messages.forEach(function (m) {
       if (!m.labels.length) return;
       if (!known[t.thread]) known[t.thread] = Object.create(null);
       known[t.thread][m.id] = m.labels.indexOf("^i") >= 0;
+      touched = true;
     });
+    if (touched) {
+      // Move a re-seen thread to the most-recent end (keeping its accumulated rows) so eviction drops the
+      // least-recently-seen thread, never one Gmail is actively showing.
+      var rows = known[t.thread];
+      delete known[t.thread];
+      known[t.thread] = rows;
+    }
   });
+  capOldest(known, INBOX_LABELS_MAX);
 }
 
 // The labels Gmail's own client puts on a draft it saves. The request below names no others.
@@ -136,6 +157,7 @@ function draftRequest(req, now) {
     module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, draftRequest: draftRequest,
       parseThreads: parseThreads, parseDrafts: parseDrafts, isInboxHash: isInboxHash,
       inboxFolderBucket: inboxFolderBucket, noteInboxLabels: noteInboxLabels,
+      capOldest: capOldest, INBOX_LABELS_MAX: INBOX_LABELS_MAX,
       inboxFolderCapture: inboxFolderCapture, freshInboxFolder: freshInboxFolder,
       freshInboxFolderUnion: freshInboxFolderUnion };
   }
@@ -165,6 +187,7 @@ function draftRequest(req, now) {
   // is showing, while the list Bento scrapes may not be on screen at all (a2938).
   var toldOf = Object.create(null);
   var NEW_MAIL_MS = 5 * 60 * 1000; // filed longer ago than this, it isn't news
+  var TOLD_MAX = 5000; // far more than one NEW_MAIL_MS window of inbox mail; keeps toldOf from growing for the tab's life
 
   function reloadIfStale() {
     if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
@@ -248,6 +271,7 @@ function draftRequest(req, now) {
               fresh.push(m.id);
             });
           });
+          capOldest(toldOf, TOLD_MAX); // bound the told-set; a rare re-notify of an evicted fresh id is harmless (ingest is idempotent)
           if (fresh.length) window.postMessage({ bento: "gm-mail", ids: fresh }, location.origin);
           var snap = inboxFolderCapture(kind, location.hash, root, Date.now());
           if (snap) {

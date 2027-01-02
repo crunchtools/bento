@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts, isInboxHash, inboxFolderBucket, inboxFolderCapture, freshInboxFolder, freshInboxFolderUnion, noteInboxLabels } = require("../../extension/chrome/gmail-sync.js");
+const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts, isInboxHash, inboxFolderBucket, inboxFolderCapture, freshInboxFolder, freshInboxFolderUnion, noteInboxLabels, capOldest, INBOX_LABELS_MAX } = require("../../extension/chrome/gmail-sync.js");
 
 test("scanLabelCatalog: reads every catalog row, nested paths and empty labels included", () => {
   const row = (id, name, count) => [id, name, null, null, null, null, count, null];
@@ -141,6 +141,39 @@ test("noteInboxLabels: keeps Gmail's latest word on each message, and an answer 
   assert.deepEqual(hear(message("msg-f:79", "4f", ["^f"])), { 77: false, 78: true, 79: false }); // only his new reply
   assert.deepEqual(hear(message("msg-f:78", "4e", [])), { 77: false, 78: true, 79: false });
   assert.deepEqual(hear(message("msg-f:78", "4e", ["^all"])), { 77: false, 78: false, 79: false }); // archived
+});
+
+test("noteInboxLabels: bounds the thread map, so a long-open tab (no MV3 recycle) can't grow it forever", () => {
+  const known = Object.create(null);
+  for (let i = 0; i < INBOX_LABELS_MAX + 50; i++) {
+    noteInboxLabels(known, [{ thread: "t" + i, messages: [{ id: "m" + i, labels: ["^i"] }] }]);
+  }
+  assert.equal(Object.keys(known).length, INBOX_LABELS_MAX);
+  assert.ok(!("t0" in known)); // the oldest threads were evicted
+  assert.ok(("t" + (INBOX_LABELS_MAX + 49)) in known); // the most recent survive
+});
+
+test("noteInboxLabels: a re-seen thread is kept fresh, so an actively shown thread is never evicted", () => {
+  const known = Object.create(null);
+  noteInboxLabels(known, [{ thread: "keep", messages: [{ id: "m0", labels: ["^i"] }] }]);
+  for (let i = 0; i < INBOX_LABELS_MAX + 10; i++) {
+    noteInboxLabels(known, [{ thread: "f" + i, messages: [{ id: "x" + i, labels: ["^i"] }] }]);
+    noteInboxLabels(known, [{ thread: "keep", messages: [{ id: "m1", labels: ["^i"] }] }]); // still on screen
+  }
+  assert.equal(Object.keys(known).length, INBOX_LABELS_MAX);
+  assert.ok("keep" in known); // re-seen every round, so never the least-recent
+  assert.equal(known.keep.m0, true); // its accumulated rows survive the move-to-end
+});
+
+test("capOldest: drops the oldest keys past the cap, so the told-set / inboxLabels can't grow for the tab's life", () => {
+  const obj = Object.create(null);
+  for (let i = 0; i < 10; i++) obj["k" + i] = true;
+  capOldest(obj, 4);
+  assert.deepEqual(Object.keys(obj), ["k6", "k7", "k8", "k9"]); // only the four most recent survive, in order
+  capOldest(obj, 4); // already at the cap: a no-op
+  assert.deepEqual(Object.keys(obj), ["k6", "k7", "k8", "k9"]);
+  capOldest(obj, 0); // a zero cap clears it
+  assert.deepEqual(Object.keys(obj), []);
 });
 
 test("freshInboxFolder: a snapshot is used while fresh and dropped once stale", () => {
