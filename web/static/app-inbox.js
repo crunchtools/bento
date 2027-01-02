@@ -592,7 +592,7 @@
       if (seq !== loadSeq || mine < searchShownSeq) return false;
       const rows = (payload && payload.threads) || [];
       if (!rows.length) break;
-      threads = threads.concat(rows);
+      rows.forEach(function (r) { threads.push(r); }); // in place: a fresh concat would copy the prefix each round
       total = payload.total;
       if (threads.length >= total) break;
     }
@@ -640,13 +640,17 @@
         const rows = (payload && payload.threads) || [];
         total = payload.total;
         if (!rows.length) break;
-        added = added.concat(rows);
+        rows.forEach(function (r) { added.push(r); }); // in place, as below: no whole-list copy per page
         if (from + added.length >= total) break;
       }
       if (seq !== loadSeq) return;
-      const fresh = withUnsettledActions(added, requestedAt).filter(function (t) { return !searchShownIds.has(t.thread_id); });
-      searchResults = searchResults.concat(fresh);
-      fresh.forEach(function (t) { searchShownIds.add(t.thread_id); });
+      // Append in place and grow the shown-id set in the same pass: searchResults.concat(fresh) would copy the whole
+      // (growing) list on every Load more, making paging quadratic (gatehouse r5120736724).
+      withUnsettledActions(added, requestedAt).forEach(function (t) {
+        if (searchShownIds.has(t.thread_id)) return; // a re-sort can re-serve a shown row; skip it, never a duplicate
+        searchResults.push(t);
+        searchShownIds.add(t.thread_id);
+      });
       searchUnloaded = Math.max(0, total - searchResults.length);
     } catch (err) {
       if (seq !== loadSeq) return;

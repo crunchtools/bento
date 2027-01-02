@@ -1809,24 +1809,27 @@ test("renderSearchStatusStrip: 'No older matches.' only when every source actual
   assert.ok(stripTexts(allDone).includes("No older matches."));
 });
 
-// --- loadMoreResults paging + renderEmptyState (app-inbox.js) -------------------------------------------
+// --- loadMoreResults paging + renderEmptyState + undo (app-inbox.js / app-actions.js) -------------------
 // These share the classic-script scope with app-state.js (the search* state, inboxRoot, nav, selection) and
-// app-helpers.js (`el`), so we load the same four parts as ONE program under the fake document, stub the two
-// collaborators app-inbox calls from files not loaded here (withUnsettledActions from app-actions.js, showToast
-// from app-shell.js), neutralise applyCurrentView's real render cascade, and drive the functions directly.
+// app-helpers.js (`el`), so we load those parts as ONE program under the fake document. app-actions.js comes in
+// too (for the real withUnsettledActions, applyActionLocally, captureActionSnapshot and putListsBack the undo
+// tests exercise); only showToast (from app-shell.js) is stubbed, applyCurrentView's real render cascade is
+// neutralised in init, and the functions are driven directly.
 function loadInbox(getJSON) {
   const STATIC = path.join(__dirname, "..", "..", "web", "static");
-  const src = ["app.js", "app-state.js", "app-helpers.js", "app-inbox.js"]
+  const src = ["app.js", "app-state.js", "app-helpers.js", "app-inbox.js", "app-actions.js"]
     .map(function (f) { return fs.readFileSync(path.join(STATIC, f), "utf8"); })
     .join("\n")
-    + "\nfunction withUnsettledActions(list) { return list; }"
     + "\nfunction showToast() {}"
     + "\nglobalThis.__inbox = {"
     + "  init: function () { applyCurrentView = function () {}; getJSON = __getJSON; },"
-    + "  setSearch: function (results, wanted, query) {"
+    + "  setSearch: function (results, wanted, query, unloaded) {"
     + "    searchMode = true; searchQuery = query; showSearchResults(results); searchWanted = wanted;"
-    + "    searchUnloaded = 0; searchLoadingMore = false; loadSeq = 1; searchReadSeq = 0; searchShownSeq = 0; },"
+    + "    searchUnloaded = unloaded || 0; searchLoadingMore = false; loadSeq = 1; searchReadSeq = 0; searchShownSeq = 0; },"
     + "  loadMore: function () { return loadMoreResults(); },"
+    + "  snapshot: function () { return captureActionSnapshot(); },"
+    + "  apply: function (verb, ids) { applyActionLocally(verb, ids); },"
+    + "  putBack: function (snap) { return putListsBack(snap); },"
     + "  state: function () { return { results: searchResults, wanted: searchWanted, unloaded: searchUnloaded, loadingMore: searchLoadingMore, shownIds: Array.from(searchShownIds) }; },"
     + "  emptyState: function (accounts, sel) { inboxRoot.children.length = 0;" // the fake node's textContent='' keeps children
     + "    nav = { accounts: accounts }; selection = sel; renderEmptyState(); return inboxRoot; },"
@@ -1851,7 +1854,7 @@ function loadInbox(getJSON) {
     document: {
       createElement: mk, documentElement: { classList: { toggle: nothing } },
       querySelector: function () { return null; }, getElementById: function () { return mk("div"); },
-      body: { appendChild: nothing },
+      body: { appendChild: nothing }, addEventListener: nothing, // app-actions.js binds a keydown handler at load
     },
   };
   ctx.window = ctx;
@@ -1965,4 +1968,117 @@ test("searchShownIds is rebuilt on replace and extended on append, not rescanned
   assert.equal(st.shownIds.length, st.results.length, "one id per shown result after append");
   assert.equal(new Set(st.shownIds).size, st.shownIds.length, "no duplicate ids in the set");
   assert.ok(st.shownIds.includes("t:2"), "the appended page's ids are added");
+});
+
+test("loadMoreResults appends in place, never copying the whole list (finding r5120736724, #190)", async () => {
+  const srv = pagingServer(100);
+  const inbox = loadInbox(srv.getJSON);
+  const first = [];
+  for (let i = 0; i < 25; i += 1) first.push({ thread_id: "t:" + i });
+  inbox.setSearch(first, 25, "q", 75);
+
+  const before = inbox.state().results; // the live array backing the view
+  await inbox.loadMore();
+  const after = inbox.state();
+  assert.strictEqual(after.results, before, "the same array is grown in place, not replaced by a concat copy");
+  assert.equal(after.results.length, 50, "the page is appended");
+  assert.ok(after.results.some(function (t) { return t.thread_id === "t:49"; }), "the new rows are there");
+  assert.equal(after.shownIds.length, 50, "the id set grew in the same pass, one entry per row");
+});
+
+// A /api/threads server over a mutable ordered id list, so a trash can take a row (and the total) away.
+function mutableServer(ids) {
+  return {
+    remove: function (id) { const i = ids.indexOf(id); if (i >= 0) ids.splice(i, 1); },
+    getJSON: async function (url) {
+      const off = Number((url.match(/offset=(\d+)/) || [])[1] || 0);
+      const lim = Number((url.match(/limit=(\d+)/) || [])[1] || 0);
+      return { threads: ids.slice(off, off + lim).map(function (id) { return { thread_id: id }; }), total: ids.length };
+    },
+  };
+}
+
+test("undo after trash + Load more restores the trashed row AND keeps the paged-in page (bug in 445dc7d, #190)", async () => {
+  // The persistent shown-id set made undo lose data: putListsBack replaced searchResults from the snapshot (which
+  // predates the extra page) without touching searchShownIds, so the page vanished and its ids stayed in the set,
+  // filtering it out of every later Load more.
+  const ids = [];
+  for (let i = 0; i < 100; i += 1) ids.push("t:" + i);
+  const srv = mutableServer(ids);
+  const inbox = loadInbox(srv.getJSON);
+  const first = [];
+  for (let i = 0; i < 25; i += 1) first.push({ thread_id: "t:" + i });
+  inbox.setSearch(first, 25, "q", 75); // 25 of 100 shown
+
+  const snap = inbox.snapshot();
+  inbox.apply("trash", ["t:5"]);       // leaves the list at once ...
+  srv.remove("t:5");                   // ... and the server has it queued, so the count drops too
+  assert.ok(!inbox.state().results.some(function (t) { return t.thread_id === "t:5"; }), "trashed row gone on apply");
+
+  await inbox.loadMore();              // pages t:25..t:49 in below the 24 still shown
+  assert.ok(inbox.state().results.some(function (t) { return t.thread_id === "t:49"; }), "a second page is loaded");
+
+  assert.equal(inbox.putBack(snap), true, "the snapshot is still for the list on screen");
+  const st = inbox.state();
+  const rowIds = st.results.map(function (t) { return t.thread_id; });
+  assert.ok(rowIds.includes("t:5"), "undo brings the trashed row back");
+  assert.ok(rowIds.includes("t:49"), "and keeps the page loaded after the trash");
+  assert.equal(new Set(rowIds).size, rowIds.length, "no duplicate rows");
+  assert.deepEqual([...st.shownIds].sort(), rowIds.slice().sort(), "the id set matches the list exactly");
+  assert.equal(st.results.length + st.unloaded, 100, "shown + held is the whole result set again");
+
+  // And a later Load more still brings genuinely new rows -- the set is not stuck filtering the recovered page.
+  await inbox.loadMore();
+  const grown = inbox.state();
+  assert.ok(grown.results.length > 50, "Load more runs on after undo and brings new rows");
+  assert.equal(new Set(grown.results.map(function (t) { return t.thread_id; })).size, grown.results.length,
+    "and still no duplicates");
+});
+
+test("undo after star + Load more reverts the star and keeps the paged-in page (bug in 445dc7d, #190)", async () => {
+  const ids = [];
+  for (let i = 0; i < 100; i += 1) ids.push("t:" + i);
+  const inbox = loadInbox(mutableServer(ids).getJSON);
+  const first = [];
+  for (let i = 0; i < 25; i += 1) first.push({ thread_id: "t:" + i, starred: false });
+  inbox.setSearch(first, 25, "q", 75);
+
+  const snap = inbox.snapshot();
+  inbox.apply("star", ["t:5"]);        // a copied row (new object, starred:true) in a fresh array
+  assert.equal(inbox.state().results.find(function (t) { return t.thread_id === "t:5"; }).starred, true, "starred on apply");
+
+  await inbox.loadMore();
+  assert.ok(inbox.state().results.some(function (t) { return t.thread_id === "t:49"; }), "a second page is loaded");
+
+  inbox.putBack(snap);
+  const st = inbox.state();
+  const rowIds = st.results.map(function (t) { return t.thread_id; });
+  assert.equal(st.results.find(function (t) { return t.thread_id === "t:5"; }).starred, false, "undo restores the unstarred row");
+  assert.ok(rowIds.includes("t:49"), "and keeps the page loaded after the star");
+  assert.equal(new Set(rowIds).size, rowIds.length, "no duplicate rows");
+  assert.deepEqual([...st.shownIds].sort(), rowIds.slice().sort(), "the id set matches the list");
+});
+
+test("undo after a same-array action + Load more merges the shared array without doubling it (#190)", async () => {
+  // "mute" doesn't touch the visible list, so listAfterAction returns the SAME array: searchResults stays the very
+  // array the snapshot holds, and the in-place Load more then grows the snapshot's array too. The merge must see
+  // they are one array and not append the page on top of itself.
+  const ids = [];
+  for (let i = 0; i < 100; i += 1) ids.push("t:" + i);
+  const inbox = loadInbox(mutableServer(ids).getJSON);
+  const first = [];
+  for (let i = 0; i < 25; i += 1) first.push({ thread_id: "t:" + i });
+  inbox.setSearch(first, 25, "q", 75);
+
+  const snap = inbox.snapshot();
+  inbox.apply("mute", ["t:5"]);        // a no-op on the list: searchResults stays the array in the snapshot
+  await inbox.loadMore();              // pushes the next page in place -- onto the snapshot's array too
+
+  inbox.putBack(snap);
+  const st = inbox.state();
+  const rowIds = st.results.map(function (t) { return t.thread_id; });
+  assert.equal(new Set(rowIds).size, rowIds.length, "the shared array is not merged into itself twice");
+  assert.ok(rowIds.includes("t:49"), "the paged-in rows are kept");
+  assert.equal(rowIds.length, 50, "25 snapshot rows plus the one page, each counted once");
+  assert.deepEqual([...st.shownIds].sort(), rowIds.slice().sort(), "the id set matches the list");
 });

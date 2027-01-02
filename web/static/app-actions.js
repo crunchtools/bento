@@ -64,6 +64,9 @@
   // stayed an outline, so a second click re-sent star instead of unstar).
   function applyActionLocally(verb, ids, labelList) {
     allThreads = listAfterAction(verb, ids, allThreads, labelList);
+    // Assign searchResults directly rather than through showSearchResults: a removed row's id must stay in
+    // searchShownIds so a not-yet-mirrored page can't re-serve it before the server catches up, and a changed
+    // (copied) row keeps its id either way. putListsBack rebuilds the set on undo.
     searchResults = listAfterAction(verb, ids, searchResults, labelList);
   }
 
@@ -138,7 +141,16 @@
   function putListsBack(snapshot) {
     if (snapshot.seq !== loadSeq) return false;
     allThreads = withUnsettledActions(snapshot.all, 0);
-    if (searchMode) searchResults = withUnsettledActions(snapshot.search, 0);
+    if (searchMode) {
+      // Keep the pages loaded since the snapshot. The snapshot predates them, and their ids linger in searchShownIds,
+      // so replacing searchResults wholesale would both drop the extra page and leave Load more filtering it out for
+      // good. New list = the snapshot plus the rows paged in since, by thread id; showSearchResults rebuilds the id set
+      // in step. concat/filter build fresh arrays, so when the action returned the same array (snapshot.search then
+      // grown in place by Load more, snapshot.search === searchResults), the dedup drops the lot and nothing doubles.
+      const had = new Set(snapshot.search.map(function (t) { return t.thread_id; }));
+      const sinceSnapshot = searchResults.filter(function (t) { return !had.has(t.thread_id); });
+      showSearchResults(withUnsettledActions(snapshot.search.concat(sinceSnapshot), 0));
+    }
     applyCurrentView();
     return true;
   }
