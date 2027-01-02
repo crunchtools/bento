@@ -2547,9 +2547,16 @@ async function openLongChat(page, source) {
     const remove = Element.prototype.remove;
     Element.prototype.remove = function () { remove.call(this); void el.scrollHeight; };
   });
+  // Let fonts finish loading before we scroll and measure. A late font reflow under CI load changes the cards'
+  // heights, which moves the card between readPartway and the "stayed in place" checks and flakes flows 40/41/42
+  // (a3041). document.fonts.ready is a real signal, not a timed guess.
+  await page.evaluate(() => document.fonts && document.fonts.ready);
   const readPartway = () => card.evaluate((el) => el.scrollIntoView({ block: "center" }));
-  // Where the message sits on the screen is what he sees move, whatever the scroll offset says.
-  const top = () => card.evaluate((el) => Math.round(el.getBoundingClientRect().top));
+  // Where the message sits on the screen is what he sees move, whatever the scroll offset says. Read after a frame
+  // so layout is flushed and a scroll or reflow still in flight has landed before we measure -- deterministic, no poll.
+  const top = () => card.evaluate((el) => new Promise((resolve) => {
+    requestAnimationFrame(() => resolve(Math.round(el.getBoundingClientRect().top)));
+  }));
   await readPartway();
   expect(await content.evaluate((el) => el.scrollTop)).toBeGreaterThan(500);
   return { card, top, before: await top(), readPartway };

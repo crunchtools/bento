@@ -528,3 +528,25 @@ test("unsentByThread: emptied boxes drop and the map is capped by LRU (finding 1
   assert.equal(p.run("!!unsentByThread['messages:keep']"), true, "unsent words survive eviction");
   assert.equal(p.run("!!unsentByThread['messages:b']"), true, "a draft-backed box survives eviction");
 });
+
+// The eviction pass reads the map size once and walks the order once, so a large map does not cost O(n^2)
+// per open (the review's HIGH): it still caps empties and never drops a box worth keeping (finding 1 perf, #190).
+test("unsentByThread: the cap holds and eviction is a single pass over a large map (finding 1 perf, #190)", () => {
+  const p = page();
+  const count = () => p.run("Object.keys(unsentByThread).length");
+
+  // A thousand empty, browsed-but-untyped boxes collapse to the cap, not the whole history.
+  p.run("for (var i = 0; i < 1000; i += 1) unsentIn('messages:browsed' + i);");
+  assert.equal(count(), p.run("UNSENT_MAX"), "empties never exceed the cap");
+
+  // A large number of draft-backed boxes are all worth keeping, so none are evicted.
+  p.run("for (var j = 0; j < 1000; j += 1) unsentIn('messages:kept' + j).draftId = j + 1;");
+  assert.equal(count(), 1000, "every draft-backed box survives");
+
+  // Opening more empties on top of them evicts the older empties, in one pass, without touching the kept ones.
+  p.run("for (var k = 0; k < 200; k += 1) unsentIn('messages:more' + k);");
+  assert.ok(count() <= 1001, "only the kept boxes (plus at most the newest empty) remain");
+  assert.equal(p.run("!!unsentByThread['messages:more0']"), false, "older empties are evicted");
+  assert.equal(p.run("!!unsentByThread['messages:kept0']"), true, "every kept box stays");
+  assert.equal(p.run("!!unsentByThread['messages:kept999']"), true);
+});

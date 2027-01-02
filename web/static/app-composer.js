@@ -21,11 +21,16 @@
     const at = unsentOrder.indexOf(tid);
     if (at !== -1) unsentOrder.splice(at, 1);
     unsentOrder.push(tid);
-    // Cap the map: forget the least-recently-touched boxes that hold nothing worth keeping, so a long session
-    // that opens many chats doesn't grow it without bound.
-    for (let i = 0; i < unsentOrder.length && Object.keys(unsentByThread).length > UNSENT_MAX; ) {
-      if (unsentWorthKeeping(unsentOrder[i])) { i += 1; continue; }
-      removeUnsent(unsentOrder[i]); // splices unsentOrder at i, so the next entry shifts into place
+    // Cap the map: when over UNSENT_MAX, forget the least-recently-touched boxes that hold nothing worth keeping.
+    // The size is read once (not per iteration) and we make a single pass from the front, so this stays O(n).
+    let over = Object.keys(unsentByThread).length - UNSENT_MAX;
+    for (let i = 0; over > 0 && i < unsentOrder.length; ) {
+      const old = unsentOrder[i];
+      if (old === tid || unsentWorthKeeping(old)) { i += 1; continue; } // never evict the box we just touched
+      clearTimeout(unsentByThread[old].timer);
+      delete unsentByThread[old];
+      unsentOrder.splice(i, 1); // remove at the known index; the next entry shifts into place
+      over -= 1;
     }
     return unsentByThread[tid];
   }
