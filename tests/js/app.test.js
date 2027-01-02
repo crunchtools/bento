@@ -1824,10 +1824,10 @@ function loadInbox(getJSON) {
     + "\nglobalThis.__inbox = {"
     + "  init: function () { applyCurrentView = function () {}; getJSON = __getJSON; },"
     + "  setSearch: function (results, wanted, query) {"
-    + "    searchMode = true; searchQuery = query; searchResults = results; searchWanted = wanted;"
+    + "    searchMode = true; searchQuery = query; showSearchResults(results); searchWanted = wanted;"
     + "    searchUnloaded = 0; searchLoadingMore = false; loadSeq = 1; searchReadSeq = 0; searchShownSeq = 0; },"
     + "  loadMore: function () { return loadMoreResults(); },"
-    + "  state: function () { return { results: searchResults, wanted: searchWanted, unloaded: searchUnloaded, loadingMore: searchLoadingMore }; },"
+    + "  state: function () { return { results: searchResults, wanted: searchWanted, unloaded: searchUnloaded, loadingMore: searchLoadingMore, shownIds: Array.from(searchShownIds) }; },"
     + "  emptyState: function (accounts, sel) { inboxRoot.children.length = 0;" // the fake node's textContent='' keeps children
     + "    nav = { accounts: accounts }; selection = sel; renderEmptyState(); return inboxRoot; },"
     + "};";
@@ -1943,4 +1943,26 @@ test("loadMoreResults after a re-sort dedups the shifted page and never sticks (
   const beforeLen = inbox.state().results.length;
   await inbox.loadMore();
   assert.ok(inbox.state().results.length >= beforeLen, "a second Load more is not blocked");
+});
+
+test("searchShownIds is rebuilt on replace and extended on append, not rescanned (finding 2 perf, #190)", async () => {
+  const server = async function (url) {
+    const off = Number((url.match(/offset=(\d+)/) || [])[1] || 0);
+    const lim = Number((url.match(/limit=(\d+)/) || [])[1] || 0);
+    const all = [];
+    for (let i = 0; i < 40; i += 1) all.push("t:" + i);
+    return { threads: all.slice(off, off + lim).map(function (id) { return { thread_id: id }; }), total: all.length };
+  };
+  const inbox = loadInbox(server);
+
+  // Replaced results: the set is rebuilt to exactly those ids.
+  inbox.setSearch([{ thread_id: "t:0" }, { thread_id: "t:1" }], 2, "q");
+  assert.deepEqual([...inbox.state().shownIds].sort(), ["t:0", "t:1"], "rebuilt to match the replaced list");
+
+  // Appended page: the set gains the new ids and still has one entry per shown row.
+  await inbox.loadMore();
+  const st = inbox.state();
+  assert.equal(st.shownIds.length, st.results.length, "one id per shown result after append");
+  assert.equal(new Set(st.shownIds).size, st.shownIds.length, "no duplicate ids in the set");
+  assert.ok(st.shownIds.includes("t:2"), "the appended page's ids are added");
 });

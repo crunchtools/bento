@@ -107,6 +107,7 @@
   // the list until cleared. Distinct from the live as-you-type filter of the current view.
   let searchMode = false;
   let searchResults = [];
+  let searchShownIds = new Set(); // thread ids in searchResults, kept in step so Load more dedups without rescanning
   let searchQuery = "";
   let searchPending = false; // the first read of the results hasn't answered yet
   const SEARCH_PAGE = 25; // results shown at first, and how many more each "Load more" brings (a2988)

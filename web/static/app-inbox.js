@@ -570,6 +570,13 @@
     }
   }
 
+  // Replace the shown results and rebuild the shown-id set in step, so Load more can dedup against a Set instead of
+  // rescanning the whole list each page.
+  function showSearchResults(list) {
+    searchResults = list;
+    searchShownIds = new Set(list.map(function (t) { return t.thread_id; }));
+  }
+
   // Read the first ``searchWanted`` results again, from the top: matches the platforms found meanwhile go first, so
   // asking only for the rows after the ones on screen would miss some and repeat others (a2988). False when the
   // answer wasn't used, because the search was left or a later read is already on screen.
@@ -591,7 +598,7 @@
     }
     searchShownSeq = mine;
     searchUnloaded = Math.max(0, total - threads.length);
-    searchResults = withUnsettledActions(threads, requestedAt);
+    showSearchResults(withUnsettledActions(threads, requestedAt));
     return true;
   }
 
@@ -637,9 +644,9 @@
         if (from + added.length >= total) break;
       }
       if (seq !== loadSeq) return;
-      const shown = new Set(searchResults.map(function (t) { return t.thread_id; }));
-      const fresh = withUnsettledActions(added, requestedAt).filter(function (t) { return !shown.has(t.thread_id); });
+      const fresh = withUnsettledActions(added, requestedAt).filter(function (t) { return !searchShownIds.has(t.thread_id); });
       searchResults = searchResults.concat(fresh);
+      fresh.forEach(function (t) { searchShownIds.add(t.thread_id); });
       searchUnloaded = Math.max(0, total - searchResults.length);
     } catch (err) {
       if (seq !== loadSeq) return;
@@ -679,7 +686,7 @@
     } catch (err) {
       if (seq !== loadSeq) return;
       searchPending = false;
-      searchResults = [];
+      showSearchResults([]);
       searchUnloaded = 0;
       inboxRoot.textContent = "";
       showError("Couldn't run the search.");
@@ -725,7 +732,7 @@
   // Leave search mode and return to the current nav view (allThreads is still loaded).
   function clearSearch() {
     searchMode = false;
-    searchResults = [];
+    showSearchResults([]);
     searchQuery = "";
     searchInput.value = "";
     pageIndex = 0;
@@ -1104,7 +1111,7 @@
   async function loadThreads(targetPage) {
     // Loading a nav view always exits server-search mode (a nav click clears the search box too).
     searchMode = false;
-    searchResults = [];
+    showSearchResults([]);
     cursorIndex = -1;
     alertSection.hidden = true;
     alertSection.textContent = "";
