@@ -435,25 +435,10 @@ if (typeof module !== "undefined" && module.exports) {
     "http://127.0.0.1:8765/api/sync/handled?v=" + encodeURIComponent(EXT_VERSION);
   var SYNC_ERROR_BACKOFF_MS = 3000;
 
-  // Fetch a sync URL from this page, or through the worker once the page's own fetch was refused: Chrome's Local
-  // Network Access blocks some sites (LinkedIn) from reaching 127.0.0.1, and the worker is not blocked.
-  var viaWorker = false;
-  function workerFetch(url, method) {
-    return new Promise(function (resolve, reject) {
-      chrome.runtime.sendMessage({ type: "BENTO_LOOPBACK", path: url.replace(/^https?:\/\/[^/]+/, ""), method: method || "GET" }, function (r) {
-        if (chrome.runtime.lastError || !r || r.error) { reject(new Error((r && r.error) || "worker fetch failed")); return; }
-        resolve({ status: r.status, ok: r.status >= 200 && r.status < 300, json: function () { return Promise.resolve(JSON.parse(r.body || "null")); } });
-      });
-    });
-  }
-  function syncFetch(url, opts) {
-    if (viaWorker) return workerFetch(url, opts && opts.method);
-    return fetch(url, opts).catch(function (err) {
-      if (isContextInvalidated(err)) throw err;
-      viaWorker = true;
-      return workerFetch(url, opts && opts.method);
-    });
-  }
+  // The sync long-poll and its ack reach 127.0.0.1 through syncFetch -- page fetch first, then the worker once
+  // Chrome's Local Network Access refuses the page (LinkedIn). That pair lives at module scope above (one
+  // BENTO_LOOPBACK contract, one worker handler, one url-shaped allow-list); it is in scope here, so longPoll
+  // and the ack call it directly rather than a second in-IIFE copy.
 
   function text(el) {
     if (!el) return "";

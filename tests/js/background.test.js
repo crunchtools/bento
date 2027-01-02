@@ -3599,3 +3599,27 @@ test("Google Messages is not searched on the web: a parked search never asks its
   await drainedReports(reports, 1);
   assert.deepEqual([reports.length, reports[0].asked, reports[0].found], [1, false, 0]);
 });
+
+test("BENTO_LOOPBACK: the worker relays an allow-listed sync url and refuses anything else (a2894, pre-review item 1)", async () => {
+  // The single loopback handler (common.js syncFetch is its only caller) fetches only the two sync endpoints on
+  // the loopback origin -- the allow-list is the security boundary, never an open proxy.
+  const worker = loadWorker([], {});
+  let fetched = null;
+  worker.fetch = async (url, opts) => { fetched = { url, method: opts && opts.method }; return { status: 200, text: async () => '{"ok":true}' }; };
+
+  const wait = "http://127.0.0.1:8765/api/sync/wait?v=1";
+  const ok = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: wait, method: "POST" });
+  assert.deepEqual([ok.status, ok.body], [200, '{"ok":true}']);
+  assert.deepEqual([fetched.url, fetched.method], [wait, "POST"]);
+
+  // A path not on the allow-list is refused without ever fetching, even on the loopback origin.
+  fetched = null;
+  const bad = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: "http://127.0.0.1:8765/api/accounts", method: "GET" });
+  assert.match(bad.error, /not allowed/);
+  assert.equal(fetched, null);
+
+  // A different origin is refused too: a traversal or off-host url never relays.
+  const off = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: "https://evil.example/api/sync/wait", method: "GET" });
+  assert.match(off.error, /not allowed/);
+  assert.equal(fetched, null);
+});
