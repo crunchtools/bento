@@ -9,6 +9,7 @@ and stale lifecycle, the bounded in-memory store's eviction, and the _person san
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -318,3 +319,42 @@ def test_report_captures_error_and_replaces_people(app: BentoApp) -> None:
     status, view = _view(app, account, "Alex")
     assert status == 200
     assert view == {"done": True, "people": [], "error": "rate limited"}
+
+
+def test_new_people_verified_safe_under_concurrent_mutation(app: BentoApp) -> None:
+    # new_people_verified iterates _people_searches on the send path while request handlers add, mutate and
+    # evict it from their own threads. Unlocked, that raised "dictionary changed size during iteration" and
+    # the send failed (gatehouse HIGH). Churn the dict from another thread while verifying in a tight loop.
+    account = _capable(app)
+    _submit(app, account, "target")
+    _pending(app)
+    _report(app, account, "target", people=[{"id": "ABC", "name": "Aud"}])
+    assert app.new_people_verified(account, "slack", ["ABC"]) is True
+
+    errors: list[Exception] = []
+    stop = threading.Event()
+
+    def churn() -> None:
+        i = 0
+        try:
+            while not stop.is_set():
+                i += 1
+                name = f"name-{i}"  # a fresh key each time: grows the dict past _MAX_SEARCHES, forcing eviction
+                _submit(app, account, name)
+                _pending(app)  # flips queued -> running, iterating the dict
+                _report(app, account, name, people=[{"id": f"P{i}", "name": "x"}])
+        except Exception as exc:  # surface any raced failure to the asserting thread
+            errors.append(exc)
+
+    worker = threading.Thread(target=churn)
+    worker.start()
+    try:
+        for _ in range(3000):
+            # The send path's check must never raise while the dict is mutating under it.
+            assert isinstance(app.new_people_verified(account, "slack", ["ABC"]), bool)
+    finally:
+        stop.set()
+        worker.join(timeout=10)
+
+    assert not errors, f"concurrent mutator raised: {errors[0]!r}"
+    assert not worker.is_alive()

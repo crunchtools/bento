@@ -60,22 +60,30 @@ class PeopleMixin(_Base):
             return _json(400, {"error": "this account can't look people up"}, origin)
         key = (account, name.strip())
         now = time.monotonic()
-        held = self._people_searches.get(key)
-        if held is None or held["state"] == "done" or now - cast("float", held["at"]) > _STALE_S:
-            self._people_searches.pop(key, None)  # re-added last, so the oldest is always first
-            self._people_searches[key] = {"state": "queued", "source": source.id, "people": [], "error": "", "at": now}
-            while len(self._people_searches) > _MAX_SEARCHES:
-                self._people_searches.pop(next(iter(self._people_searches)))
+        with self._people_searches_lock:
+            held = self._people_searches.get(key)
+            if held is None or held["state"] == "done" or now - cast("float", held["at"]) > _STALE_S:
+                self._people_searches.pop(key, None)  # re-added last, so the oldest is always first
+                self._people_searches[key] = {
+                    "state": "queued",
+                    "source": source.id,
+                    "people": [],
+                    "error": "",
+                    "at": now,
+                }
+                while len(self._people_searches) > _MAX_SEARCHES:
+                    self._people_searches.pop(next(iter(self._people_searches)))
         self._sync.poke()
         return _json(200, {"queued": True}, origin)
 
     def _people_pending(self) -> Response:
         """GET /api/people/pending: the searches waiting for the extension, each handed out once."""
         waiting = []
-        for (account, name), search in list(self._people_searches.items()):
-            if search["state"] == "queued":
-                search["state"] = "running"
-                waiting.append({"account": account, "name": name})
+        with self._people_searches_lock:
+            for (account, name), search in self._people_searches.items():
+                if search["state"] == "queued":
+                    search["state"] = "running"
+                    waiting.append({"account": account, "name": name})
         return _json(200, {"searches": waiting})
 
     def _people_report(self, origin: str | None, body: bytes) -> Response:
@@ -83,13 +91,14 @@ class PeopleMixin(_Base):
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
-        search = self._people_searches.get((str(parsed.get("account")), str(parsed.get("name"))))
-        if search is not None:
-            raw = parsed.get("people")
-            found = [self._person(p, str(search["source"])) for p in (raw if isinstance(raw, list) else [])]
-            search["people"] = [p for p in found if p is not None][:_MAX_PEOPLE]
-            search["error"] = str(parsed.get("error") or "")[:_MAX_FIELD_LEN]
-            search["state"] = "done"
+        with self._people_searches_lock:
+            search = self._people_searches.get((str(parsed.get("account")), str(parsed.get("name"))))
+            if search is not None:
+                raw = parsed.get("people")
+                found = [self._person(p, str(search["source"])) for p in (raw if isinstance(raw, list) else [])]
+                search["people"] = [p for p in found if p is not None][:_MAX_PEOPLE]
+                search["error"] = str(parsed.get("error") or "")[:_MAX_FIELD_LEN]
+                search["state"] = "done"
         return _json(200, {"ok": True}, origin)
 
     @staticmethod
@@ -111,20 +120,32 @@ class PeopleMixin(_Base):
     def _people_view(self, query: dict[str, list[str]]) -> Response:
         """GET /api/people?account=&name=: how that search stands: ``{done, people, error}``."""
         key = (_str_param(query, "account", ""), _str_param(query, "name", "").strip())
-        search = self._people_searches.get(key)
-        if search is None:
-            return _json(404, {"error": "no such search"})
-        return _json(200, {"done": search["state"] == "done", "people": search["people"], "error": search["error"]})
+        with self._people_searches_lock:
+            search = self._people_searches.get(key)
+            if search is None:
+                return _json(404, {"error": "no such search"})
+            # Snapshot under the lock so the response isn't built from a list a concurrent report is replacing.
+            view = {
+                "done": search["state"] == "done",
+                "people": list(cast("list[object]", search["people"])),
+                "error": search["error"],
+            }
+        return _json(200, view)
 
     def new_people_verified(self, account: str, source_id: str, ids: list[str]) -> bool:
         """True when every id in ``ids`` was returned by one of ``account``'s own people searches for
         ``source_id``. The single send path calls this so a new-person send goes only to someone the
-        service's search actually showed, never to a forged or guessed profile id (gatehouse)."""
+        service's search actually showed, never to a forged or guessed profile id (gatehouse).
+
+        Snapshots the matching ids under the lock -- request handlers add, mutate and evict _people_searches
+        from their own threads, so iterating it unlocked raced ("dictionary changed size during iteration")
+        and failed the send -- then checks membership outside it."""
         found: set[str] = set()
-        for (acct, _name), search in self._people_searches.items():
-            if acct == account and str(search["source"]) == source_id:
-                for person in cast("list[dict[str, object]]", search["people"]):
-                    pid = new_person_id(str(person.get("thread_id", "")), source_id)
-                    if pid is not None:
-                        found.add(pid)
+        with self._people_searches_lock:
+            for (acct, _name), search in self._people_searches.items():
+                if acct == account and str(search["source"]) == source_id:
+                    for person in list(cast("list[dict[str, object]]", search["people"])):
+                        pid = new_person_id(str(person.get("thread_id", "")), source_id)
+                        if pid is not None:
+                            found.add(pid)
         return bool(ids) and all(pid in found for pid in ids)

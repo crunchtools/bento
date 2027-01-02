@@ -10,6 +10,7 @@ shared flag, rather than each mixin re-inferring a narrower type. It is imported
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
@@ -54,6 +55,7 @@ class _AppState:
     _search_requested: dict[str, set[str]]
     _search_status: dict[str, dict[str, dict[str, object]]]
     _people_searches: dict[tuple[str, str], dict[str, object]]
+    _people_searches_lock: threading.Lock
     _messages_open_requested: str
     _bodies_wanted: dict[str, dict[str, object]]
     _pending_controls: dict[str, dict[str, object]]

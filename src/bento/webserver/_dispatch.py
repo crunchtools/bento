@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -88,6 +89,9 @@ class AppBase(_Base):
         # In-memory pending phrase searches per account; transient like the sweep (a restart drops them).
         self._search_requested: dict[str, set[str]] = {}
         self._people_searches: dict[tuple[str, str], dict[str, object]] = {}  # (account, name) -> what was found
+        # One lock around every read and write of _people_searches: request handlers run in their own
+        # threads, so the send path's verify must not iterate it while a submit/report/evict mutates it.
+        self._people_searches_lock = threading.Lock()
         # In-memory per-query search progress, so the web UI can show per-source status and a clear end
         # state: query -> {account: {"state": queued|running|done, "found": int}}. Transient like the park
         # above (a restart drops it; the UI falls back to re-polling the stored search). Never logged.
