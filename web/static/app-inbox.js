@@ -609,14 +609,36 @@
     }
   }
 
+  // One more page, read from the last offset and appended — not the whole prefix re-read from the top, which would
+  // make paging quadratic. The top re-read (for matches found meanwhile, a2988) is refreshSearch's job; here the
+  // results on screen are stable, and the seq guard drops this append if a refresh has replaced them underneath.
   async function loadMoreResults() {
     if (searchLoadingMore) return;
     const seq = loadSeq;
+    const mine = ++searchReadSeq;
+    const requestedAt = Date.now();
     searchLoadingMore = true;
     searchWanted += SEARCH_PAGE;
     applyCurrentView();
     try {
-      await readSearchResults(searchQuery, seq);
+      const from = searchResults.length;
+      let added = [];
+      let total = from;
+      while (added.length < SEARCH_PAGE) {
+        // The server gives at most 1000 rows at a time.
+        const payload = await getJSON("/api/threads?limit=" + Math.min(SEARCH_PAGE - added.length, 1000)
+          + "&offset=" + (from + added.length) + "&q=" + encodeURIComponent(searchQuery));
+        if (seq !== loadSeq || mine < searchShownSeq) return; // a newer search, view, or read took over
+        const rows = (payload && payload.threads) || [];
+        total = payload.total;
+        if (!rows.length) break;
+        added = added.concat(rows);
+        if (from + added.length >= total) break;
+      }
+      if (seq !== loadSeq || mine < searchShownSeq) return;
+      searchShownSeq = mine;
+      searchResults = searchResults.concat(withUnsettledActions(added, requestedAt));
+      searchUnloaded = Math.max(0, total - searchResults.length);
     } catch (err) {
       if (seq !== loadSeq) return;
       console.warn("Bento: loading more search results failed", err && err.name);

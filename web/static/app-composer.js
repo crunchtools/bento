@@ -7,8 +7,10 @@
   // still there after another conversation, a reload, or a send that failed.
   // thread id -> {tid, text, target, draftId, dirty, timer, saving, sent}. ``target`` is the message a reply answers.
   const unsentByThread = {};
+  const unsentOrder = []; // thread ids, least-recently-touched first, so a long session's map stays bounded (LRU)
   const UNSENT_SAVE_MS = 700;
   const UNSENT_RETRY_MS = 5000;
+  const UNSENT_MAX = 50; // boxes kept in memory; beyond this the oldest empty ones are evicted
   const UNSENT_BOX_SOURCES = ["messages", "messenger", "linkedin"]; // the chats answered in a box of their own
   let messageBox = null; // the box on screen: {tid, node, input, shown, redraw}
 
@@ -16,7 +18,31 @@
     if (!unsentByThread[tid]) {
       unsentByThread[tid] = { tid: tid, text: "", target: null, draftId: 0, dirty: false, timer: 0, saving: null, sent: false };
     }
+    const at = unsentOrder.indexOf(tid);
+    if (at !== -1) unsentOrder.splice(at, 1);
+    unsentOrder.push(tid);
+    // Cap the map: forget the least-recently-touched boxes that hold nothing worth keeping, so a long session
+    // that opens many chats doesn't grow it without bound.
+    for (let i = 0; i < unsentOrder.length && Object.keys(unsentByThread).length > UNSENT_MAX; ) {
+      if (unsentWorthKeeping(unsentOrder[i])) { i += 1; continue; }
+      removeUnsent(unsentOrder[i]); // splices unsentOrder at i, so the next entry shifts into place
+    }
     return unsentByThread[tid];
+  }
+
+  // Forget a box's words entirely, from the map and the LRU order.
+  function removeUnsent(tid) {
+    if (unsentByThread[tid]) clearTimeout(unsentByThread[tid].timer);
+    delete unsentByThread[tid];
+    const at = unsentOrder.indexOf(tid);
+    if (at !== -1) unsentOrder.splice(at, 1);
+  }
+
+  // Words worth keeping in memory: the box is on screen, they are being typed or saved, or a draft holds them.
+  function unsentWorthKeeping(tid) {
+    const un = unsentByThread[tid];
+    if (!un) return false;
+    return (messageBox && messageBox.tid === tid) || un.dirty || !!un.saving || !!un.draftId || !!un.text.trim();
   }
 
   // Change what is waiting in a conversation's box ({text} or {target}), show it, and save it shortly.
@@ -45,6 +71,7 @@
     });
     await un.saving;
     un.saving = null;
+    if (!unsentWorthKeeping(un.tid)) removeUnsent(un.tid); // a box emptied then saved away holds nothing
   }
 
   // Make the server's draft hold exactly these words, or be gone when the box is empty. Throws when it can't.
@@ -111,8 +138,7 @@
   function forgetUnsent(draftId) {
     Object.keys(unsentByThread).forEach(function (tid) {
       if (unsentByThread[tid].draftId !== draftId) return;
-      clearTimeout(unsentByThread[tid].timer);
-      delete unsentByThread[tid];
+      removeUnsent(tid);
       redrawMessageBox(tid);
     });
   }
@@ -237,7 +263,7 @@
       clearTimeout(un.timer);
       un.sent = true;
       un.text = un.text.trim();
-      delete unsentByThread[tid];
+      removeUnsent(tid);
       redraw();
       look.send(un);
     }

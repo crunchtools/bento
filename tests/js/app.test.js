@@ -1808,3 +1808,109 @@ test("renderSearchStatusStrip: 'No older matches.' only when every source actual
   );
   assert.ok(stripTexts(allDone).includes("No older matches."));
 });
+
+// --- loadMoreResults paging + renderEmptyState (app-inbox.js) -------------------------------------------
+// These share the classic-script scope with app-state.js (the search* state, inboxRoot, nav, selection) and
+// app-helpers.js (`el`), so we load the same four parts as ONE program under the fake document, stub the two
+// collaborators app-inbox calls from files not loaded here (withUnsettledActions from app-actions.js, showToast
+// from app-shell.js), neutralise applyCurrentView's real render cascade, and drive the functions directly.
+function loadInbox(getJSON) {
+  const STATIC = path.join(__dirname, "..", "..", "web", "static");
+  const src = ["app.js", "app-state.js", "app-helpers.js", "app-inbox.js"]
+    .map(function (f) { return fs.readFileSync(path.join(STATIC, f), "utf8"); })
+    .join("\n")
+    + "\nfunction withUnsettledActions(list) { return list; }"
+    + "\nfunction showToast() {}"
+    + "\nglobalThis.__inbox = {"
+    + "  init: function () { applyCurrentView = function () {}; getJSON = __getJSON; },"
+    + "  setSearch: function (results, wanted, query) {"
+    + "    searchMode = true; searchQuery = query; searchResults = results; searchWanted = wanted;"
+    + "    searchUnloaded = 0; searchLoadingMore = false; loadSeq = 1; searchReadSeq = 0; searchShownSeq = 0; },"
+    + "  loadMore: function () { return loadMoreResults(); },"
+    + "  state: function () { return { results: searchResults, wanted: searchWanted, unloaded: searchUnloaded }; },"
+    + "  emptyState: function (accounts, sel) { inboxRoot.children.length = 0;" // the fake node's textContent='' keeps children
+    + "    nav = { accounts: accounts }; selection = sel; renderEmptyState(); return inboxRoot; },"
+    + "};";
+  const nothing = function () { return undefined; };
+  const mk = function (tag) {
+    return {
+      tagName: tag, className: "", textContent: "", children: [], attrs: {},
+      classList: { add: nothing, remove: nothing, toggle: nothing, contains: function () { return false; } },
+      appendChild: function (c) { this.children.push(c); return c; },
+      setAttribute: function (k, v) { this.attrs[k] = v; },
+      addEventListener: nothing,
+      querySelector: function () { return mk("div"); },
+      querySelectorAll: function () { return []; },
+    };
+  };
+  const matchMedia = function () { return { matches: false, addEventListener: nothing, addListener: nothing }; };
+  const ctx = {
+    console: console, __getJSON: getJSON, encodeURIComponent: encodeURIComponent, Date: Date,
+    localStorage: { getItem: function () { return null; }, setItem: nothing },
+    matchMedia: matchMedia,
+    document: {
+      createElement: mk, documentElement: { classList: { toggle: nothing } },
+      querySelector: function () { return null; }, getElementById: function () { return mk("div"); },
+      body: { appendChild: nothing },
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx, { filename: "app-inbox-bundle.js" });
+  ctx.__inbox.init();
+  return ctx.__inbox;
+}
+
+// A /api/threads server that records the offset/limit of each read and serves `total` rows by thread id.
+function pagingServer(total) {
+  const seen = [];
+  return {
+    seen: seen,
+    getJSON: async function (url) {
+      const off = Number((url.match(/offset=(\d+)/) || [])[1] || 0);
+      const lim = Number((url.match(/limit=(\d+)/) || [])[1] || 0);
+      seen.push(off);
+      const rows = [];
+      for (let i = off; i < Math.min(off + lim, total); i += 1) rows.push({ thread_id: "t:" + i });
+      return { threads: rows, total: total };
+    },
+  };
+}
+
+test("loadMoreResults pages from the last offset, never re-reading the prefix (finding 2, #190)", async () => {
+  const srv = pagingServer(200);
+  const inbox = loadInbox(srv.getJSON);
+  const first = [];
+  for (let i = 0; i < 25; i += 1) first.push({ thread_id: "t:" + i });
+  inbox.setSearch(first, 25, "lunch"); // a first page already on screen
+
+  await inbox.loadMore();
+  assert.deepEqual(srv.seen, [25], "asked for the page AFTER the 25 on screen, not a re-read from 0");
+  const st = inbox.state();
+  assert.equal(st.results.length, 50, "the 25 kept plus 25 appended");
+  assert.equal(st.results[0].thread_id, "t:0", "the prefix is untouched");
+  assert.equal(st.results[25].thread_id, "t:25", "the new page follows it");
+  assert.equal(st.unloaded, 150, "200 total minus 50 shown");
+
+  srv.seen.length = 0;
+  await inbox.loadMore();
+  assert.deepEqual(srv.seen, [50], "the next Load more pages from 50, still one page");
+  assert.equal(inbox.state().results.length, 75);
+});
+
+test("renderEmptyState nudges the extension only when no account is connected (finding 4, #190)", () => {
+  const inbox = loadInbox(async function () { return { threads: [], total: 0 }; });
+
+  const noAccounts = stripTexts(inbox.emptyState([], { kind: "allinboxes" }));
+  assert.ok(noAccounts.includes("Your inbox is empty"), "titles the nudge");
+  assert.ok(noAccounts.some(function (t) { return /Chrome extension/.test(t); }), "tells him to install the extension");
+
+  const withAccounts = stripTexts(inbox.emptyState([{ address: "me", kind: "gmail" }], { kind: "allinboxes" }));
+  assert.ok(withAccounts.includes("Inbox zero. Nothing left to file."), "an emptied inbox with accounts is inbox zero");
+  assert.ok(!withAccounts.some(function (t) { return /Chrome extension/.test(t); }), "and never the extension nudge");
+
+  const folder = stripTexts(inbox.emptyState([], { kind: "folder", folder: "starred" }));
+  assert.ok(folder.some(function (t) { return /is empty/.test(t); }), "a non-inbox folder just reads empty");
+  assert.ok(!folder.some(function (t) { return /Chrome extension/.test(t); }), "never the nudge, even with no accounts");
+});

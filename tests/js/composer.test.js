@@ -501,3 +501,30 @@ for (const tid of ["slack:D1", "gmail:T1"]) {
     assert.equal(p.srv.drafts.get(2).body, "");
   });
 }
+
+// The per-thread box map stays bounded over a long session: an emptied box is dropped, boxes browsed but never
+// typed in are evicted LRU, and words still worth keeping (unsaved text or a draft) are never lost (finding 1, #190).
+test("unsentByThread: emptied boxes drop and the map is capped by LRU (finding 1, #190)", () => {
+  const p = page();
+  const count = () => p.run("Object.keys(unsentByThread).length");
+
+  // A box with words is worth keeping; once emptied it is not, and removeUnsent forgets it.
+  p.run("unsentIn('messages:a').text = 'hi';");
+  assert.equal(p.run("unsentWorthKeeping('messages:a')"), true, "words are worth keeping");
+  p.run("unsentByThread['messages:a'].text = '';");
+  assert.equal(p.run("unsentWorthKeeping('messages:a')"), false, "an emptied box is not");
+  p.run("removeUnsent('messages:a')");
+  assert.equal(p.run("!!unsentByThread['messages:a']"), false, "and is forgotten, from the map and the order");
+  assert.equal(p.run("unsentOrder.indexOf('messages:a')"), -1);
+
+  // A box backed by a saved draft is worth keeping even with no text in it.
+  p.run("unsentIn('messages:b').draftId = 7;");
+  assert.equal(p.run("unsentWorthKeeping('messages:b')"), true, "a draft-backed box stays when empty");
+
+  // Opening many chats without typing must not grow the map past the cap, and must never evict unsent words.
+  p.run("unsentIn('messages:keep').text = 'unsent words';");
+  p.run("for (var i = 0; i < 120; i += 1) unsentIn('messages:browsed' + i);");
+  assert.ok(count() <= p.run("UNSENT_MAX"), "the map is capped by LRU eviction");
+  assert.equal(p.run("!!unsentByThread['messages:keep']"), true, "unsent words survive eviction");
+  assert.equal(p.run("!!unsentByThread['messages:b']"), true, "a draft-backed box survives eviction");
+});
