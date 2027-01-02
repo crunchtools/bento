@@ -702,6 +702,28 @@
     startPlatformSearch(q, seq).catch(function (e) { console.warn("Bento: platform search failed to start", e); });
   }
 
+  // Load the source declarations (GET /api/sources) that the platform-search submit set and the capability-gated
+  // controls read. Seeds from the per-device UI-state cache at once (correct on reload), then refreshes; a failed
+  // read keeps that cached seed as the fallback. Either way it opens sourcesReadGate, so a search waiting on the
+  // declarations proceeds (a2871), and repaints on success so capability-gated controls fill in. Fire-and-forget
+  // from app-shell init -- it never gates first render.
+  async function loadSourceDeclarations() {
+    BENTO_SOURCES = uiState.sources || {};
+    try {
+      const doc = await getJSON("/api/sources");
+      const byId = {};
+      ((doc && doc.sources) || []).forEach(function (s) { if (s && s.id) byId[s.id] = s; });
+      BENTO_SOURCES = byId;
+      uiState.sources = byId;
+      persistUiState();
+      sourcesReadGate.settle(); // declarations are in: a platform search waiting on them can proceed
+      applyCurrentView(); // capability-gated controls fill in now the declarations are in
+    } catch (e) {
+      console.warn("Bento: loading source declarations failed", e); // the cached seed stands as the fallback
+      sourcesReadGate.settle(); // still open the gate so a waiting search proceeds on the cached declarations
+    }
+  }
+
   // Submit the phrase to each searchable account and drive the poll/merge loop (a2871). Descriptor-driven:
   // the submit set is bentoSearchableAccounts off the loaded declarations, never a source name.
   async function startPlatformSearch(q, seq) {

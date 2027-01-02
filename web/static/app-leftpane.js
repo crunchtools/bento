@@ -511,10 +511,10 @@
           keyPresent: a.openrouter_key_present === true,
         };
       });
+      accountsReadGate.settle(); // a good read has landed: a waiting platform search can proceed
     } catch (acctErr) {
-      void acctErr;
-    } finally {
-      accountsReadGate.settle(); // first read has landed (ok or not): a waiting platform search can proceed
+      console.warn("Bento: /api/accounts unavailable", acctErr); // like loadFolders; accountsReadOk stays false
+      accountsReadGate.settle(); // still open the gate: a search waiting on it recovers via the search-time retry
     }
   }
 

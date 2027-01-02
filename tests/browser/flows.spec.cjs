@@ -2320,15 +2320,26 @@ test("flow 32: Undo of a Move to on several conversations survives a reload in t
     const threads = await Promise.all(moved.map(async (id) => (await page.request.get("/api/threads/" + id)).json()));
     return threads.filter((t) => t.labels.some((l) => l.path === NAME)).length;
   };
-  expect(await carrying()).toBe(COUNT);
+  // The Move-to applied on all COUNT (the label POSTs above already confirmed it). Don't re-read `carrying()`
+  // here: those COUNT sequential GETs can eat the 8s undo window (UNDO_WINDOW_MS) on a slow runner, after which
+  // hideToast has only removed the toast's class -- the dead Undo button is still in the DOM -- so a raw click
+  // sends nothing and the reload looks like a lost Undo when the test was merely slow.
 
-  // Pressed and reloaded in one go, with no turn of the page's loop between for a late request to start in.
+  // Press Undo and reload in one go, with no loop turn between for a late request to start in. Press ONLY an Undo
+  // that is actually showing, and fail with a message that tells a lapsed window (nothing sent) apart from a real
+  // undo failure (pressed, but the labels stay).
+  await expect(page.locator("#bento-toast.is-shown button").filter({ hasText: "Undo" })).toBeVisible();
   const reloaded = page.waitForEvent("load");
-  await page.evaluate(() => {
-    [...document.querySelectorAll("#bento-toast button")].find((b) => b.textContent.trim() === "Undo").click();
+  const pressed = await page.evaluate(() => {
+    const toast = document.getElementById("bento-toast");
+    const btn = [...document.querySelectorAll("#bento-toast button")].find((b) => b.textContent.trim() === "Undo");
+    const showing = !!(toast && toast.classList.contains("is-shown")) && !!(btn && btn.offsetParent !== null);
+    if (showing) btn.click();
     location.reload();
+    return showing;
   });
   await reloaded;
+  expect(pressed, "the undo window lapsed before the click, so Undo sent nothing").toBe(true);
   await expect.poll(carrying).toBe(0);
   await openList(page);
   expect(await total(page)).toBe(t0); // and the conversations are back in the inbox
