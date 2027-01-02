@@ -787,8 +787,12 @@
       BENTO_SOURCES = byId;
       uiState.sources = byId;
       persistUiState();
+      sourcesReadGate.settle(); // declarations are in: a waiting platform search can read them now
       applyCurrentView();  // capability-gated controls fill in now the declarations are in
-    }).catch(function (e) { console.warn("Bento: loading source declarations failed", e); });
+    }).catch(function (e) {
+      console.warn("Bento: loading source declarations failed", e);
+      sourcesReadGate.settle(); // the read failed; the cached seed stands as the fallback, search must not wait on
+    });
     try { appSettings = (await settingsLoad) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
     await loadLabels();
     // He can search from the cached list before this line is reached, and loadThreads would throw that search

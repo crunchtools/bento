@@ -2000,6 +2000,60 @@ test.describe("search paging", () => {
   });
 });
 
+// a2871 follow-up: the enabled accounts (/api/accounts) and the source declarations (/api/sources) are read at
+// startup AFTER the inbox is shown, so a phrase search fired in that gap used to compute an empty submit set and
+// silently run no platform search -- no per-source strip, no merged older hits (it also explains flow 25/36's
+// intermittent "strip missing" under load). startPlatformSearch now waits for the first read of each before
+// deciding. Timing-free: each test HOLDS one read with page.route, searches, sees the stored rows land anyway,
+// then releases it and watches the platform search submit. Both FAIL without the fix (nothing is ever submitted).
+test.describe("a search before startup has read accounts or sources (a2871)", () => {
+  test.use({ serviceWorkers: "block" }); // a worker's cached GETs would slip past page.route
+
+  // Ingest a stored hit for the phrase, run the search with `hold` held, assert the stored row shows but no
+  // platform search has gone out yet, then release `hold` and assert the per-source strip appears.
+  async function heldSearch(page, hold, phrase) {
+    const { version: v } = await (await page.request.get("/api/version")).json();
+    await page.request.post("/api/ingest?v=" + v, { data: { account: "slack", source: "slack", messages: [{
+      source_message_id: "1690000500.000100", source_thread_id: "D" + phrase, from_name: "Robin", from_address: "",
+      to: "Robin", subject: phrase + " stored", body_text: phrase + " stored match", chip: "DM", ts: 1_690_000_500 }] } });
+
+    await openList(page); // the inbox loads without waiting for the held read
+    await page.fill("#search-input", phrase);
+    await page.press("#search-input", "Enter");
+
+    // The stored search is NOT gated: its one row shows while the read is still held...
+    await expect(page.locator("li.bento-thread", { hasText: phrase })).toHaveCount(1, { timeout: 30_000 });
+    // ...and nothing has been submitted to any source yet, because the values the submit set needs aren't in.
+    await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0);
+
+    // Release the read: the waiting platform search now submits and the per-source strip appears.
+    const submitted = page.waitForRequest(
+      (r) => new URL(r.url()).pathname === "/api/search" && r.method() === "POST", { timeout: 30_000 });
+    hold.release();
+    await submitted;
+    await expect(page.locator(".bento-search-strip__row--running", { hasText: "Searching Slack" }))
+      .toHaveCount(1, { timeout: 30_000 });
+  }
+
+  function holdRoute(page, pattern) {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    return page.route(pattern, async (route) => { await held; await route.continue(); })
+      .then(() => ({ release }));
+  }
+
+  test("flow 43: one fired before the accounts read runs the platform search once it lands", async ({ page }) => {
+    const hold = await holdRoute(page, "**/api/accounts");
+    await heldSearch(page, hold, "Okapiphrase"); // not in the seed
+  });
+
+  test("flow 44: one fired before the source declarations land runs it once they do", async ({ page }) => {
+    // A fresh context has no cached declarations, so BENTO_SOURCES starts empty until /api/sources lands.
+    const hold = await holdRoute(page, "**/api/sources");
+    await heldSearch(page, hold, "Tapirphrase"); // not in the seed
+  });
+});
+
 // a2875 part 3: starring a conversation has no optimistic Starred count, so the fix refreshes the
 // sidebar from the server after the star lands. The crux is that a GET /api/folders fires after the
 // star POST and the unified Starred badge then shows a non-zero count.
@@ -2537,29 +2591,41 @@ test.describe("search while the list loads", () => {
 // message in the live runs (a3041). The scroll is lost when the browser lays the pane out while it is half empty. This
 // one doesn't by itself, so this makes it, by reading the pane's height as each message is taken out.
 async function openLongChat(page, source) {
-  await openList(page);
-  await page.fill("#search-input", `${source}longchat`);
-  await page.press("#search-input", "Enter");
-  // The thread's own id, caught from the detail GET the open fires, so a test can name it in a held line.
-  const detailAsked = page.waitForRequest(
-    (r) => /^\/api\/threads\/[^/]+$/.test(new URL(r.url()).pathname) && r.method() === "GET", { timeout: 30_000 });
-  await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
-  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
-  const threadId = decodeURIComponent(new URL((await detailAsked).url()).pathname.replace("/api/threads/", ""));
-  const content = page.locator("#detail-content");
-  const card = content.locator(".bento-msg").nth(20);
-  await expect(card).toBeVisible();
-  // Start from the same clean card every time, so this is safe to reopen on a server that already ran it
-  // (a CI retry or a repeat reuses one DB): clear any reaction of ours left on it from a past run (a3085).
-  const mine = card.locator(".bento-reaction.is-mine");
-  if (await mine.count()) {
-    const emoji = (await mine.locator(".bento-reaction__emoji").first().innerText()).trim();
-    // Wait for the cleanup's own react answer too, so a flow's first waitForResponse can't catch it late.
-    const cleared = page.waitForResponse((r) => r.url().includes("/api/messenger/react"));
-    await card.locator('.bento-msg__react button[aria-label="React"]').click();
-    await card.locator(`button[aria-label="React ${emoji}"]`).click();
-    await cleared;
-    await expect(mine).toHaveCount(0);
+  async function openOnce() {
+    await openList(page);
+    await page.fill("#search-input", `${source}longchat`);
+    await page.press("#search-input", "Enter");
+    // The thread's own id, caught from the detail GET the open fires, so a test can name it in a held line.
+    const detailAsked = page.waitForRequest(
+      (r) => /^\/api\/threads\/[^/]+$/.test(new URL(r.url()).pathname) && r.method() === "GET", { timeout: 30_000 });
+    await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    const threadId = decodeURIComponent(new URL((await detailAsked).url()).pathname.replace("/api/threads/", ""));
+    const content = page.locator("#detail-content");
+    const card = content.locator(".bento-msg").nth(20);
+    await expect(card).toBeVisible();
+    return { threadId, content, card };
+  }
+
+  let { threadId, content, card } = await openOnce();
+  // Start from the same clean card every time, so this is safe to reopen on a server that already ran it (a CI
+  // retry or a repeat reuses one DB): clear any reaction of ours left on the measured card from a past run (a3085).
+  // Clear it through the server's own API, not the React menu: that menu opens then picks in two clicks, and a
+  // background reread of the just-opened thread can rebuild the card between them -- closing the menu so the second
+  // click never fires and the test hangs to its timeout (a3051). A queued reaction persists server-side but is not
+  // pushed to an already-open thread, so re-open to show the clean card rather than wait on a repaint that never comes.
+  if (await card.locator(".bento-reaction.is-mine").count()) {
+    const emoji = (await card.locator(".bento-reaction.is-mine .bento-reaction__emoji").first().innerText()).trim();
+    const detail = await (await page.request.get(`/api/threads/${encodeURIComponent(threadId)}`)).json();
+    const m = (detail.messages || [])[20] || {}; // the detail's messages are the .bento-msg cards in order, so [20] is nth(20)
+    const smid = String(m.message_id || "").replace((m.source || "") + ":", "");
+    const resp = await page.request.post("/api/messenger/react", {
+      headers: { "Content-Type": "application/json" },
+      data: { thread_id: threadId, source_message_id: smid, emoji: emoji, remove: true },
+    });
+    expect(resp.ok(), `clearing ${emoji} on the measured card returned ${resp.status()}`).toBeTruthy();
+    ({ threadId, content, card } = await openOnce()); // re-open: the fresh detail shows the measured card with the reaction gone
+    await expect(card.locator(".bento-reaction.is-mine")).toHaveCount(0);
   }
   await content.evaluate((el) => {
     const remove = Element.prototype.remove;

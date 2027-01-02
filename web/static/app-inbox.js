@@ -699,12 +699,24 @@
     // In parallel with the stored hits: ask every account whose SOURCE can search its own web history to
     // run the same phrase, and fold older hits in as each reports. Guarded by `seq`, so a newer search or
     // clearSearch (both bump loadSeq) stops it. No searchable account -> nothing submitted, stored hits stand.
-    startPlatformSearch(q, seq);
+    startPlatformSearch(q, seq).catch(function (e) { console.warn("Bento: platform search failed to start", e); });
   }
 
   // Submit the phrase to each searchable account and drive the poll/merge loop (a2871). Descriptor-driven:
   // the submit set is bentoSearchableAccounts off the loaded declarations, never a source name.
-  function startPlatformSearch(q, seq) {
+  async function startPlatformSearch(q, seq) {
+    // Startup reads the enabled accounts and the source declarations AFTER the inbox is shown (app-shell init), so a
+    // search fired in that gap would compute an empty submit set and quietly search nothing (a2871 follow-up). Wait
+    // for the first read of each to settle -- this gates only the platform search, never first render -- then decide.
+    await accountsReadGate.promise;
+    await sourcesReadGate.promise;
+    // A first accounts read that failed left the set empty and swallowed its error; read once more now rather than
+    // silently searching nothing. A failed sources read keeps the cached declarations (BENTO_SOURCES) as its fallback.
+    if (!accountsReadOk) await loadAccountPrefs();
+    if (seq !== loadSeq) return; // a newer search or clearSearch took over while we waited
+    // Repaint now the two values are in: the "can't be searched on the web" notice reads the same accounts and
+    // sources, so it shows from here even when nothing can be web-searched and no strip follows (a2871 follow-up).
+    applyCurrentView();
     const submitted = bentoSearchableAccounts(enabledAccounts, BENTO_SOURCES);
     if (!submitted.length) return; // no source can search its own history here -> stored hits only
     // bentoRunPlatformSearch submits the searches (waiting, but bounded, so a status read can't beat them and

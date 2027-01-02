@@ -495,6 +495,7 @@
       // Cache the enabled, approved accounts (with their source kind) for the platform phrase search, so
       // runSearch picks the searchable ones off the descriptors without a second /api/accounts fetch (a2871).
       enabledAccounts = known.filter(function (a) { return a && a.enabled && a.address && a.kind; });
+      accountsReadOk = true; // a good read: startPlatformSearch need not retry /api/accounts at search time
       // Until the sidebar's own load lands, its accounts stand in, so a thread opened first has the right colours.
       if (!nav.accounts.length) {
         nav.accounts = known.filter(function (a) { return a && a.enabled; })
@@ -512,6 +513,8 @@
       });
     } catch (acctErr) {
       void acctErr;
+    } finally {
+      accountsReadGate.settle(); // first read has landed (ok or not): a waiting platform search can proceed
     }
   }
 
