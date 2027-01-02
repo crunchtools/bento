@@ -327,6 +327,7 @@ class AppBase(_Base):
             "/api/sources/health": self._api_sources_health_report,
             "/api/settings": self._settings_update,
             "/api/labels": self._label_create,
+            "/api/threads/labels": self._thread_labels_batch,
             "/api/snooze": self._snooze,
             "/api/newsletter-senders": self._newsletter_sender,
             "/mcp": self._mcp_endpoint,

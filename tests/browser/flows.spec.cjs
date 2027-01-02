@@ -232,9 +232,10 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   const moved = page.locator("li.bento-thread").filter({ hasText: /ping on the thing|on it, sending/i });
   await expect(moved).toHaveCount(0);
 
-  // Undo brings it back and takes the label off again, on the server too.
-  const unlabelled = page.waitForResponse((r) => /\/api\/threads\/slack.*\/labels$/.test(decodeURIComponent(r.url()))
-    && r.request().postDataJSON().remove.length > 0);
+  // Undo brings it back and takes the label off again, on the server too. The restore is now ONE batched
+  // request to /api/threads/labels carrying each conversation's change (a3051), not a POST per thread.
+  const unlabelled = page.waitForResponse((r) => /\/api\/threads\/labels$/.test(new URL(r.url()).pathname)
+    && (r.request().postDataJSON().threads || []).some((t) => /^slack/.test(t.thread_id) && t.remove.length > 0));
   await page.locator("#bento-toast").getByText("Undo").click();
   expect((await unlabelled).status()).toBe(200);
   await openList(page);
@@ -1092,8 +1093,13 @@ test.describe("held archive", () => {
     let restored;
     const restoreAnswered = new Promise((resolve) => { restored = resolve; });
     const labelWrites = [];
-    await page.route("**/api/threads/*/labels", async (route) => {
+    // The Move-to's label apply goes to /api/threads/<id>/labels; the Undo's restore now goes to the batched
+    // /api/threads/labels (a3051). Catch both, and tell a restore (a remove) from the apply by body shape.
+    await page.route(/\/api\/threads\/(labels|[^/]+\/labels)$/, async (route) => {
       const body = route.request().postDataJSON();
+      const isRestore = Array.isArray(body.threads)
+        ? body.threads.some((t) => t.remove && t.remove.length)
+        : (body.remove && body.remove.length);
       labelWrites.push(body);
       if (labelWrites.length === 1) {
         await undoAnswered;
@@ -1101,7 +1107,7 @@ test.describe("held archive", () => {
       }
       await route.fulfill({ response: await route.fetch() });
       labelWrites[labelWrites.indexOf(body)] = "answered";
-      if (body.remove.length) restored();
+      if (isRestore) restored();
     });
     await page.route("**/api/actions/undo", async (route) => {
       await route.fulfill({ response: await route.fetch() });

@@ -72,8 +72,13 @@ function pickerPage(postImpl) {
     // applyPickerChanges is optimistic + non-blocking (a2853): it reflects and closes synchronously, then
     // writes in the background. Flush the background writes so assertions see the reconciled state too.
     apply: async () => { vm.runInContext("applyPickerChanges", ctx)(); await settle(); await settle(); },
-    undo: (snap, added) => vm.runInContext("undoLabelChange", ctx)(snap, added),
+    undo: (snap, added, undoing) => vm.runInContext("undoLabelChange", ctx)(snap, added, undoing),
   };
+}
+
+/** A batch-endpoint (/api/threads/labels) stub: echo each requested thread back as a landed result. */
+function batchOk(url, body) {
+  return { results: (body.threads || []).map((t) => ({ thread_id: t.thread_id, message_labels: {}, label_ids: t.add })) };
 }
 
 /** Register a label in both catalogs so labelLookup resolves its id to an object. */
@@ -172,8 +177,8 @@ test("re-applying a label the thread already has writes nothing", async () => {
   assert.equal(p.posts.length, 0);
 });
 
-test("undo restores each thread in one request to the thread endpoint", async () => {
-  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+test("undo restores every thread in ONE batched request (a3051)", async () => {
+  const p = pickerPage(batchOk);
   addLabel(p, 1, "Orig");
   addLabel(p, 5, "Added");
   // Two threads were labeled this session (added id 5); their snapshot held only id 1.
@@ -185,9 +190,35 @@ test("undo restores each thread in one request to the thread endpoint", async ()
 
   await p.undo(snap, [5]);
 
-  // One POST per thread, to the thread endpoint: re-add the original, remove the session's addition.
-  assert.deepEqual(p.posts.map((q) => q.url), ["/api/threads/gmail%3AA/labels", "/api/threads/gmail%3AB/labels"]);
-  assert.ok(p.posts.every((q) => q.body.add.indexOf(1) >= 0 && q.body.remove.indexOf(5) >= 0));
+  // ONE POST, to the batch endpoint, carrying every thread -- not one request per thread (the old path,
+  // whose separate keepalive POSTs a reload right after Undo could sever partway, a2927/a3051).
+  assert.equal(p.posts.length, 1);
+  assert.equal(p.posts[0].url, "/api/threads/labels");
+  const threads = p.posts[0].body.threads;
+  assert.deepEqual(threads.map((t) => t.thread_id), ["gmail:A", "gmail:B"]);
+  // Each thread re-adds its original and removes the session's addition.
+  assert.ok(threads.every((t) => t.add.indexOf(1) >= 0 && t.remove.indexOf(5) >= 0));
+  assert.equal(p.posts[0].body.restore, true);
+});
+
+test("a Move-to undo of eight conversations is one request, not eight (a3051)", async () => {
+  // The bug: undoing a Move-to fired one keepalive POST per conversation, and a reload on the heels of the
+  // Undo severed all but the first few before they reached the server (carrying=7 of 8 in the gate). One
+  // request can't be torn partway, so every conversation's labels come back.
+  const p = pickerPage(batchOk);
+  addLabel(p, 1, "Orig");
+  addLabel(p, 5, "Added");
+  const snap = [];
+  for (let i = 0; i < 8; i++) snap.push({ thread_id: "gmail:T" + i, account: "a@x", labels: [1] });
+  p.sandbox.allThreads = snap.map((s) => ({ thread_id: s.thread_id, labels: [] }));
+  // Move-to passes an `undoing` promise of the threads whose archive was undone -- here, all eight.
+  const undoing = Promise.resolve(snap.map((s) => s.thread_id));
+
+  await p.undo(snap, [5], undoing);
+
+  assert.equal(p.posts.length, 1);
+  assert.equal(p.posts[0].url, "/api/threads/labels");
+  assert.equal(p.posts[0].body.threads.length, 8);
 });
 
 test("the list's bulk Labels opens the picker on each conversation, from the rows on screen (a2905)", async () => {
@@ -211,12 +242,14 @@ test("the list's bulk Labels opens the picker on each conversation, from the row
 });
 
 test("undo puts a removed customer label back, along with the labels beside it (a2905)", async () => {
-  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+  const p = pickerPage(batchOk);
   addLabel(p, 1, "@Action");
   addLabel(p, 7, "organizations/Customers/Acme");
   p.sandbox.allThreads = [{ thread_id: "gmail:A", labels: [] }];
   await p.undo([{ thread_id: "gmail:A", account: "a@x", labels: [1, 7] }], []);
-  // ``restore``: the server must not clear @Action because a customer label goes on.
-  assert.deepEqual(plain(p.posts.map((q) => q.body)), [{ add: [1, 7], remove: [], restore: true }]);
+  // ``restore``: the server must not clear @Action because a customer label goes on. One batched request.
+  assert.equal(p.posts.length, 1);
+  assert.equal(p.posts[0].url, "/api/threads/labels");
+  assert.deepEqual(plain(p.posts[0].body), { threads: [{ thread_id: "gmail:A", add: [1, 7], remove: [] }], restore: true });
   assert.deepEqual(plain(p.sandbox.allThreads[0].labels.map((l) => l.id)), [1, 7]);
 });

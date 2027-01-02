@@ -66,7 +66,7 @@ function pickerPage(postImpl) {
       calls.posts.push({ url, opts });
       // Default: a promise that never settles -- the worst case, a mirror that never confirms. We keep the
       // resolver (and never call it) so the hung write can't accidentally be garbage-collected mid-test.
-      return postImpl ? postImpl() : new Promise(function (resolve) { calls.pending.push(resolve); });
+      return postImpl ? postImpl(url, opts) : new Promise(function (resolve) { calls.pending.push(resolve); });
     },
   };
   const ctx = vm.createContext(sandbox);
@@ -142,54 +142,75 @@ test("Move to picks a label without waiting on the mirror, then hands off to arc
   assert.equal(p.view.hidden, true);
 });
 
+// A batch-endpoint stub: echo each requested thread back as a landed result, for tests that read the
+// reconciled state. (`mark` lets a test fail a chosen conversation.)
+const batchReply = (mark) => (url, opts) => {
+  const threads = JSON.parse(opts.body).threads;
+  return Promise.resolve({
+    ok: true,
+    json: () => Promise.resolve({
+      results: threads.map((t, i) => (mark && mark(t, i)) || { thread_id: t.thread_id, message_labels: {}, label_ids: t.add }),
+    }),
+  });
+};
+
 test("Undo fires its label write synchronously and with keepalive", async () => {
   const p = pickerPage(); // POST never settles
-  // Undo of a session that only ADDED label 7: the restore removes it again (one thread, one request).
+  // Undo of a session that only ADDED label 7: the restore removes it again. One batched keepalive request.
   vm.runInContext("undoLabelChange", p.ctx)([{ thread_id: "gmail:T1", account: "a@x", labels: [] }], [7]);
   // Already issued inside the Undo click -- a reload a millisecond later can't lose it.
   assert.equal(p.calls.posts.length, 1);
-  assert.equal(p.calls.posts[0].url, "/api/threads/gmail%3AT1/labels");
+  assert.equal(p.calls.posts[0].url, "/api/threads/labels");
   assert.equal(p.calls.posts[0].opts.keepalive, true, "Undo's label write must be keepalive");
   const body = sentBody(p.calls.posts[0]);
-  assert.deepEqual(body.remove, [7]); // the added label comes back off
-  assert.deepEqual(body.add, []);
+  assert.deepEqual(body.threads, [{ thread_id: "gmail:T1", add: [], remove: [7] }]); // the added label comes back off
+  assert.equal(body.restore, true);
 });
 
-test("Undo on several conversations sends every restore inside the click (a2927)", () => {
+test("Undo on several conversations sends every restore in ONE request inside the click (a2927/a3051)", () => {
   const p = pickerPage(); // no POST ever settles, so one that waited for another would never be sent
   const ids = ["gmail:T1", "gmail:T2", "gmail:T3"];
   vm.runInContext("undoLabelChange", p.ctx)(ids.map((id) => ({ thread_id: id, account: "a@x", labels: [] })), [7]);
-  assert.deepEqual(p.calls.posts.map((post) => post.url), ids.map((id) => "/api/threads/" + encodeURIComponent(id) + "/labels"));
-  assert.ok(p.calls.posts.every((post) => post.opts.keepalive === true));
+  // ONE keepalive request carries every conversation -- not one per thread, whose later POSTs a reload
+  // right after Undo could sever before they reached the server (a3051).
+  assert.equal(p.calls.posts.length, 1);
+  assert.equal(p.calls.posts[0].url, "/api/threads/labels");
+  assert.equal(p.calls.posts[0].opts.keepalive, true);
+  assert.deepEqual(sentBody(p.calls.posts[0]).threads.map((t) => t.thread_id), ids);
 });
 
 test("Undo restores the conversations it can and says how many it couldn't (a2927)", async () => {
-  let answered = 0;
-  const p = pickerPage(() => Promise.resolve(++answered === 1
-    ? { ok: false, status: 500, json: () => Promise.resolve({ error: "server said no" }) }
-    : { ok: true, json: () => Promise.resolve({ label_ids: [], message_labels: {} }) }));
+  // The server reports each conversation in the one response: here the first comes back an error.
+  const p = pickerPage(batchReply((t, i) => (i === 0 ? { thread_id: t.thread_id, error: "server said no" } : null)));
   p.sandbox.allThreads = ["gmail:T1", "gmail:T2", "gmail:T3"].map((id) => ({ thread_id: id, labels: [p.LABEL] }));
   const undo = (ids) => vm.runInContext("undoLabelChange", p.ctx)(ids.map((id) => ({ thread_id: id, account: "a@x", labels: [] })), [7]);
   await undo(["gmail:T1", "gmail:T2", "gmail:T3"]);
   assert.deepEqual([...p.sandbox.allThreads].map((t) => t.labels.length), [1, 0, 0]);
   assert.deepEqual(p.calls.toasts, ["Couldn't undo the label change on 1 of 3 conversations."]);
-  answered = 0;
   await undo(["gmail:T1"]);
   assert.equal(p.calls.toasts[1], "Couldn't undo the label change.");
 });
 
 test("Undo of a Move to sends the label restores with the archive's undo; what stayed moved gets its label back (a2927)", async () => {
-  const p = pickerPage(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ label_ids: [], message_labels: {} }) }));
+  const p = pickerPage(batchReply());
   let undone;
   const undoing = new Promise((resolve) => { undone = resolve; });
   const snap = ["gmail:T1", "gmail:T2"].map((id) => ({ thread_id: id, account: "a@x", labels: [] }));
   const over = vm.runInContext("undoLabelChange", p.ctx)(snap, [7], undoing);
-  const sent = () => p.calls.posts.map((post) => [decodeURIComponent(post.url.split("/")[3]), sentBody(post).add, sentBody(post).remove]);
-  assert.deepEqual(sent(), [["gmail:T1", [], [7]], ["gmail:T2", [], [7]]]); // no answer about the archive yet
+  // One batched restore for both, fired inside the click -- no answer about the archive yet.
+  assert.equal(p.calls.posts[0].url, "/api/threads/labels");
+  assert.deepEqual(sentBody(p.calls.posts[0]).threads, [
+    { thread_id: "gmail:T1", add: [], remove: [7] },
+    { thread_id: "gmail:T2", add: [], remove: [7] },
+  ]);
+  assert.equal(sentBody(p.calls.posts[0]).restore, true);
   await settle();
   assert.equal(p.calls.loadThreads, 0); // the list would still be without them: not read until the archive is undone
   undone(["gmail:T1"]); // T2's archive had already gone out
   await over;
-  assert.deepEqual(sent().slice(2), [["gmail:T2", [7], []]]);
+  // T2 stayed moved, so one more batched request puts its label back (restore:false, a fresh filing).
+  assert.equal(p.calls.posts.length, 2);
+  assert.deepEqual(sentBody(p.calls.posts[1]).threads, [{ thread_id: "gmail:T2", add: [7], remove: [] }]);
+  assert.equal(sentBody(p.calls.posts[1]).restore, false);
   assert.deepEqual([p.calls.loadThreads, p.calls.toasts.length], [1, 0]);
 });
