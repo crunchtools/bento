@@ -20,7 +20,7 @@ import pytest
 from bento import models
 from bento.eml import IngestMessage, parse_eml
 from bento.models import MESSAGES_ACCOUNT
-from bento.store import Store
+from bento.store import CountScope, Store
 from bento.store._constants import ACTION_MAX_RETRIES
 from bento.webserver import BentoApp
 
@@ -97,7 +97,9 @@ def test_two_texts_in_one_conversation_collapse_into_one_thread(store: Store) ->
             _text("m2", subject="sure", from_name="me", from_address="self", ts=_PAST_TS + 60),
         ],
     )
-    assert store.count_threads("messages") == 1  # grouped on the conversation id, not split per message
+    assert (
+        store.count_threads(CountScope(source="messages")) == 1
+    )  # grouped on the conversation id, not split per message
     detail = store.get_thread(f"messages:{_CID}")
     assert detail is not None
     assert len(detail.messages) == 2
@@ -329,7 +331,8 @@ def test_archived_text_with_no_machine_ts_is_not_resurrected_by_a_re_scrape(stor
 # ---- Step 3, T8: Bento-local archive/read; no mirror unless the flag is on -------------------
 
 
-def test_read_mark_applies_locally_and_stays_local_by_default(store: Store) -> None:
+def test_read_mark_applies_locally_and_stays_local_when_mirror_disabled(store: Store) -> None:
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("u1", subject="ping", unread=True)])
     rows = {r.thread_id: r for r in store.list_threads(source="messages")}
     assert rows[f"messages:{_CID}"].unread is True
@@ -343,7 +346,8 @@ def test_read_mark_applies_locally_and_stays_local_by_default(store: Store) -> N
     assert "messages" not in store.accounts_with_pending_actions()
 
 
-def test_archive_is_local_by_default_not_queued(store: Store) -> None:
+def test_archive_is_local_when_mirror_disabled_not_queued(store: Store) -> None:
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
     summary = store.perform_action("archive", f"messages:{_CID}")
     assert summary is not None
@@ -405,6 +409,20 @@ def test_unarchive_is_mirrored_with_the_name_google_messages_lists_it_under(stor
     assert summary["state"] == "queued"
     [entry] = store.pending_actions("messages")
     assert (entry["conversation_name"], entry["conversation_snippet"]) == ("Alex", "see you")
+
+
+def test_a_reply_is_handed_out_with_how_google_messages_last_listed_its_conversation(store: Store) -> None:
+    # Archived or deleted there, the conversation is found again by its name and latest line, or its number (a2916).
+    preview = _text(f"L{_CID}_x", from_name="me", from_address="self", to="(330) 555-0123", subject="see you")
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(preview, snippet="see you")])
+    for thread_id in (f"messages:{_CID}", "messages:new:13305550123"):
+        draft = store.create_draft(MESSAGES_ACCOUNT, "messages", "compose", thread_id=thread_id, body="hi")
+        token = store.arm_draft(draft["id"])
+        assert token is not None
+        store.send_draft(draft["id"], token)
+    known, new = store.pending_sends(MESSAGES_ACCOUNT)
+    assert (known["conversation_name"], known["conversation_snippet"]) == ("(330) 555-0123", "see you")
+    assert "conversation_name" not in new
 
 
 def test_unarchiving_his_own_conversation_looks_for_it_under_his_name(store: Store) -> None:
@@ -712,6 +730,7 @@ def test_trash_mirrors_as_an_archive_never_a_delete(store: Store) -> None:
 
 def test_trash_stays_local_when_the_mirror_is_off(store: Store) -> None:
     # Mirror off: a trash drops the text from Bento's inbox but writes nothing to Messages.
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
     summary = store.perform_action("trash", f"messages:{_CID}")
     assert summary is not None
@@ -946,6 +965,135 @@ def test_a_group_preview_naming_its_sender_gives_way_to_that_text_only(store: St
     assert shown("Alex Roe", "ok", "Sam: ok") == 2  # the same words from someone else
 
 
+def _group(
+    store: Store, bubble: str, preview: str, *, sender: str = "Pat Roe", reacted: bool = False, minutes: int = 62
+):
+    """A group chat both have spoken in: its newest bubble, and its list preview timed ``minutes`` later."""
+    group = {"chip": "Group DM", "from_address": ""}
+    earlier = _text(f"M{_CID}_0", from_name="Lee Roe", subject="hello", ts=_PAST_TS - 60, **group)
+    said = _text(f"M{_CID}_a", from_name=sender, ts=_PAST_TS, **group)
+    said = replace(said, snippet=bubble, body_text=bubble, reactions='[{"emoji": "👍", "count": 1}]' if reacted else "")
+    listed = _text(f"L{_CID}_x", from_name="Lee Roe, Pat Roe", to="me", ts=_PAST_TS + minutes * 60, **group)
+    store.upsert_messages(MESSAGES_ACCOUNT, [earlier, said, replace(listed, snippet=preview, body_text=preview)])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    return detail
+
+
+_LONG = "Dinner is at seven on Friday, please bring a folding chair.And a dish to share with everybody there"
+
+
+def test_a_group_text_appears_once_though_its_preview_is_spaced_and_timed_differently(store: Store) -> None:
+    # The live row (a2901): the list shows the line break as a space, and a reaction moved its time an hour on.
+    detail = _group(store, _LONG, "Pat: " + _LONG.replace(".And", ". And")[:90], reacted=True)
+    assert [m.message_id for m in detail.messages] == [f"messages:M{_CID}_0", f"messages:M{_CID}_a"]
+    assert detail.message_count == 2
+    assert detail.title.startswith("Group DM: Lee Roe, Pat Roe — ")
+    row = store.list_threads()[0]
+    assert (row.message_count, row.participants) == (2, ("Lee Roe", "Pat Roe"))
+    # Hidden, not deleted: this row is what the inbox list and the unread mark are read from.
+    assert store._conn.execute("SELECT COUNT(*) FROM messages WHERE message_id LIKE 'messages:L%'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("words", "sender", "reacted", "cards"),
+    [
+        (_LONG, "Pat Roe", False, 1),  # long enough to be the same line at any time
+        ("ok", "Pat Roe", True, 1),  # the reaction explains the later time
+        ("ok", "Pat Roe", False, 2),  # a short text said again an hour later is a new one
+        (_LONG, "Aunt Pat", False, 1),  # the list leaves out the first word of the name
+        (_LONG, "Lee Roe, Pat Roe", False, 1),  # a bubble whose sender Google Messages didn't name
+        (_LONG, "Lee Roe", True, 2),  # someone else's words
+    ],
+)
+def test_which_group_previews_repeat_the_newest_text(
+    store: Store, words: str, sender: str, reacted: bool, cards: int
+) -> None:
+    assert len(_group(store, words, f"Pat: {words}", sender=sender, reacted=reacted).messages) == cards + 1
+
+
+@pytest.mark.parametrize(
+    ("words", "preview", "sender", "cards"),
+    [
+        ("[File: plan.pdf]", "File", "Pat Roe", 1),  # the live row (a3022)
+        ("Here it is\n[File: plan.pdf]", "File", "Pat Roe", 1),
+        ("[File: plan.pdf]", "Pat: File", "Pat Roe", 1),
+        ("[File: plan.pdf]", "Pat: File", "Lee Roe", 2),  # someone else's file, not collected yet
+        ("[File: plan.pdf]", "Pat: File it under taxes", "Pat Roe", 2),
+        ("see you at seven", "File", "Pat Roe", 2),  # a file not collected yet
+    ],
+)
+def test_a_file_appears_once_though_the_list_leaves_out_its_name(
+    store: Store, words: str, preview: str, sender: str, cards: int
+) -> None:
+    assert len(_group(store, words, preview, sender=sender, minutes=1).messages) == cards + 1
+
+
+@pytest.mark.parametrize(
+    ("words", "preview", "sender", "cards"),
+    [
+        ("Photo", "Picture", "Pat Roe", 1),  # the live row (a3054)
+        ("Photo", "Pat: Picture", "Pat Roe", 1),
+        ("Voice message", "Audio clip", "Pat Roe", 1),
+        ("Voice message", "Pat: Audio clip", "Pat Roe", 1),
+        ("Video", "Video", "Pat Roe", 1),  # the two agree on these
+        ("Video", "Pat: Video", "Pat Roe", 1),
+        ("Photo", "Pat: Picture", "Lee Roe", 2),  # someone else's picture, not collected yet
+        ("Photo", "Pat: Picture this", "Pat Roe", 2),
+        ("Photo", "Audio clip", "Pat Roe", 2),  # a newer message, not collected yet
+        ("see you at seven", "Picture", "Pat Roe", 2),
+        ("see you at seven", "", "Pat Roe", 2),
+    ],
+)
+def test_a_picture_or_recording_appears_once_though_the_list_calls_it_something_else(
+    store: Store, words: str, preview: str, sender: str, cards: int
+) -> None:
+    assert len(_group(store, words, preview, sender=sender, minutes=1).messages) == cards + 1
+
+
+_REACTED = "\u200b❤️\u200b to “ {} ”"  # as Google Messages lists a reaction
+
+
+@pytest.mark.parametrize(
+    ("words", "preview", "reacted", "cards"),
+    [
+        ("see you at seven", _REACTED.format("see you at seven"), "❤", 1),  # his own, the live rows
+        ("see you at seven", "Lee: " + _REACTED.format("see you at seven"), "❤️", 1),  # someone else's
+        (_LONG, _REACTED.format(_LONG)[:90], "❤", 1),  # cut short
+        ("see you at seven", _REACTED.format("see you at seven"), "👍", 2),  # the bubble doesn't show this one yet
+        ("see you at seven", _REACTED.format("see you at seven"), "", 2),
+        ("see you at seven", _REACTED.format("see you"), "❤", 2),  # a reaction to another text
+        ("see you at seven", "❤️ to “see you at seven”", "❤", 2),  # typed by a person
+    ],
+)
+def test_a_reactions_list_line_is_no_extra_message_once_its_bubble_shows_it(
+    store: Store, words: str, preview: str, reacted: str, cards: int
+) -> None:
+    group = {"chip": "Group DM", "from_address": ""}
+    said = replace(
+        _text(f"M{_CID}_a", from_name="Pat Roe", ts=_PAST_TS, **group),
+        snippet=words,
+        body_text=words,
+        reactions=json.dumps([{"emoji": reacted, "count": 1}]) if reacted else "",
+    )
+    newer = _text(f"M{_CID}_b", from_name="Lee Roe", subject="ok", ts=_PAST_TS + 60, **group)
+    listed = _text(
+        f"L{_CID}_x", from_name="me", from_address="self", to="Book club", chip="Group DM", ts=_PAST_TS + 9000
+    )
+    store.upsert_messages(MESSAGES_ACCOUNT, [said, newer, replace(listed, snippet=preview, body_text=preview)])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert (len(detail.messages), detail.message_count) == (cards + 1, cards + 1)
+
+
+def test_a_group_title_lists_each_person_once_while_a_new_text_shows_from_the_preview(store: Store) -> None:
+    detail = _group(store, "see you there", "Lee: running late")
+    assert len(detail.messages) == 3
+    assert detail.participants == ("Lee Roe", "Pat Roe")
+    assert detail.title.startswith("Group DM: Lee Roe, Pat Roe — ")
+    assert store.list_threads()[0].participants == ("Lee Roe", "Pat Roe")
+
+
 def test_a_new_text_repeating_an_older_one_still_shows(store: Store) -> None:
     def line(mid: str, words: str, ts: float) -> IngestMessage:
         return replace(_text(mid, ts=ts), snippet=words, body_text=words)
@@ -1000,3 +1148,152 @@ def test_finding_the_newest_line_does_not_read_the_whole_conversation(store: Sto
     query = next(sql for sql in ran if "nb.ts_utc > mb.ts_utc" in sql)
     details = [str(row["detail"]) for row in store._conn.execute("EXPLAIN QUERY PLAN " + query)]
     assert any("idx_messages_thread_when (thread_id=? AND ts_utc>?)" in detail for detail in details)
+
+
+# ---- a2946: an incoming text seen only in the list outlives Scott's reply ------------------------
+
+_GROUP = {"chip": "Group DM", "from_address": ""}
+_MIN = 60.0
+
+
+def _listed(words: str, at: float, *, own: bool = False, mid: str = f"L{_CID}_x", date: str = "now") -> IngestMessage:
+    """The group chat's one line in Google Messages' list: its latest text, his own or someone's."""
+    who = {"from_name": "me", "from_address": "self", "to": "Book club"} if own else {"from_name": "Book club"}
+    line = _text(mid, ts=_PAST_TS + at, **{**_GROUP, "to": "me", **who})
+    return replace(line, snippet=words, body_text=words, subject=words, date=date)
+
+
+def _bubble(name: str, words: str, at: float, *, sender: str = "Lee Roe") -> IngestMessage:
+    who = {"from_name": "me", "from_address": "self", "to": "Book club"} if sender == "me" else {"from_name": sender}
+    said = _text(f"M{_CID}_{name}", ts=_PAST_TS + at, **{**_GROUP, **who})
+    return replace(said, snippet=words, body_text=words, subject=words)
+
+
+def _shown(store: Store) -> list[str]:
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert store.list_threads()[0].message_count == detail.message_count == len(detail.messages)
+    return [m.body_text for m in detail.messages]
+
+
+@pytest.mark.parametrize("new_id", [f"L{_CID}_x", f"L{_CID}_y"])
+def test_an_incoming_text_stays_after_he_replies(store: Store, new_id: str) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_bubble("old", "hello", -3600)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(_listed("Lee: dinner at 7?", 0), unread=True)])
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {f"L{_CID}_x"}, floor=_FLOOR, remove=True)
+    for at in (2 * _MIN, 13 * _MIN):  # read again later, it is still there, once
+        store.upsert_messages(MESSAGES_ACCOUNT, [_listed("see you", at, own=True, mid=new_id)])
+        store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {new_id}, floor=_FLOOR, remove=True)
+        assert _shown(store) == ["hello", "Lee: dinner at 7?", "see you"]
+    row = store.list_threads(inbox_only=True)[0]
+    assert (row.snippet, row.unread) == ("see you", False)
+    assert [hit.thread_id for hit in store.search_threads("dinner")] == [f"messages:{_CID}"]
+
+
+def test_a_kept_text_gives_way_to_the_real_one(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 20)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("see you", 2 * _MIN, own=True)])
+    # His own text alone says nothing of hers, whatever its words.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_bubble("b", "see you", 2 * _MIN, sender="me")])
+    assert _shown(store) == ["Lee: dinner at 7?", "see you"]
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {f"L{_CID}_x"}, floor=_FLOOR)
+    _, _, cursor = store.sync_delta("2020-01-01T00:00:00", [MESSAGES_ACCOUNT])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_bubble("a", "dinner at 7?", 0)])
+    assert _shown(store) == ["dinner at 7?", "see you"]
+    assert [row.message_count for row in store.sync_delta(cursor, [MESSAGES_ACCOUNT])[0]] == [2]  # an open page is told
+
+
+@pytest.mark.parametrize(("line", "words"), [("Lee: Picture", "Photo"), ("Lee: Audio clip", "Voice message")])
+def test_a_kept_picture_or_recording_gives_way_to_the_real_one(store: Store, line: str, words: str) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed(line, 20)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("see you", 2 * _MIN, own=True)])
+    assert _shown(store) == [line, "see you"]
+    store.upsert_messages(MESSAGES_ACCOUNT, [_bubble("a", words, 0)])
+    assert _shown(store) == [words, "see you"]
+
+
+def test_a_text_already_collected_is_not_kept_twice(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 20), _bubble("a", "dinner at 7?", 0)])
+    # The page's list can lag behind the open chat: his reply is collected before the line changes.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_bubble("b", "see you", 2 * _MIN, sender="me")])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("see you", 2 * _MIN, own=True)])
+    assert _shown(store) == ["dinner at 7?", "see you"]
+    assert store._conn.execute("SELECT COUNT(*) FROM message_history WHERE field = 'deleted'").fetchone()[0] == 0
+
+
+def test_the_same_short_text_sent_again_is_kept_and_his_same_reply_shows(store: Store) -> None:
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_bubble("a", "ok", 0), _bubble("b", "and you?", 5 * _MIN, sender="me"), _listed("Lee: ok", 600)],
+    )
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("ok", 12 * _MIN, own=True)])
+    assert _shown(store) == ["ok", "and you?", "Lee: ok", "ok"]
+
+
+def test_a_kept_text_never_sorts_after_the_reply(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 3600, date="2 hr")])  # rounded up
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("see you", 600, own=True)])
+    assert _shown(store) == ["Lee: dinner at 7?", "see you"]
+    assert store.list_threads()[0].snippet == "see you"
+
+
+def test_a_reaction_listed_before_his_reply_is_not_kept_as_a_text(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: " + _REACTED.format("see you"), 0)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("great", 60, own=True)])
+    assert _shown(store) == ["great"]
+
+
+# ---- a2950: so does one that another incoming text follows before he replies ---------------------
+
+
+@pytest.mark.parametrize("new_id", [f"L{_CID}_x", f"L{_CID}_y"])
+def test_incoming_texts_between_two_reads_all_stay(store: Store, new_id: str) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(_listed("Lee: dinner at 7?", 0), unread=True)])
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {f"L{_CID}_x"}, floor=_FLOOR, remove=True)
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(_listed("Sam: or 8?", 2 * _MIN, mid=new_id), unread=True)])
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {new_id}, floor=_FLOOR, remove=True)
+    assert _shown(store) == ["Lee: dinner at 7?", "Sam: or 8?"]
+    row = store.list_threads(inbox_only=True)[0]
+    assert (row.snippet, row.unread) == ("Sam: or 8?", True)
+    # Read in Google Messages, the chat is read here too: the kept text has no unread mark of its own.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Sam: or 8?", 3 * _MIN, mid=new_id)])
+    assert store.list_threads(inbox_only=True)[0].unread is False
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: 8 it is", 5 * _MIN, mid=new_id)])
+    assert _shown(store) == ["Lee: dinner at 7?", "Sam: or 8?", "Lee: 8 it is"]
+    # Once the chat is opened, each gives way to the real one.
+    said = [("a", "dinner at 7?", 0, "Lee Roe"), ("b", "or 8?", 2, "Sam Poe"), ("c", "8 it is", 5, "Lee Roe")]
+    store.upsert_messages(
+        MESSAGES_ACCOUNT, [_bubble(name, words, at * _MIN, sender=sender) for name, words, at, sender in said]
+    )
+    assert _shown(store) == ["dinner at 7?", "or 8?", "8 it is"]
+
+
+def test_an_incoming_line_read_again_is_not_kept_as_another_text(store: Store) -> None:
+    for at, date in ((0, "now"), (11 * _MIN, "11 min"), (59 * _MIN, "1 hr"), (-40 * _MIN, "2 hr")):
+        store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", at, date=date)])
+        assert _shown(store) == ["Lee: dinner at 7?"]
+    # A line whose words were not read takes nobody's place.
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(_listed("", 300 * _MIN), subject="Book club")])
+    assert _shown(store) == ["Lee: dinner at 7?"]
+
+
+def test_the_same_incoming_words_hours_later_are_another_text(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: ok", 0)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: ok", 300 * _MIN)])
+    assert _shown(store) == ["Lee: ok", "Lee: ok"]
+
+
+def test_a_text_deleted_in_google_messages_is_not_kept_when_the_list_goes_back(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 0)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: wrong chat", 300 * _MIN)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 0)])
+    assert _shown(store) == ["Lee: dinner at 7?"]
+
+
+def test_a_reaction_in_the_list_does_not_take_a_texts_place(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Lee: dinner at 7?", 0)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Sam: " + _REACTED.format("dinner at 7?"), 2 * _MIN)])
+    assert _shown(store)[0] == "Lee: dinner at 7?"
+    # The next text takes the reaction's line: a reaction is not kept.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("Sam: yes", 4 * _MIN)])
+    assert _shown(store) == ["Lee: dinner at 7?", "Sam: yes"]

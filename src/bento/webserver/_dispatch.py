@@ -87,11 +87,15 @@ class AppBase(_Base):
         self._sweep_requested = None
         # In-memory pending phrase searches per account; transient like the sweep (a restart drops them).
         self._search_requested: dict[str, set[str]] = {}
+        self._people_searches: dict[tuple[str, str], dict[str, object]] = {}  # (account, name) -> what was found
         # In-memory per-query search progress, so the web UI can show per-source status and a clear end
         # state: query -> {account: {"state": queued|running|done, "found": int}}. Transient like the park
         # above (a restart drops it; the UI falls back to re-polling the stored search). Never logged.
         self._search_status: dict[str, dict[str, dict[str, object]]] = {}
         self._messages_open_requested = ""  # one-shot like the sweep: the conversation to bring forward (a2819)
+        # Messages of a just-opened conversation whose text is being fetched: message id -> what to fetch (a2978).
+        # In memory only; the background backfill has them too.
+        self._bodies_wanted: dict[str, dict[str, object]] = {}
         # One-shot controls for the extension (S9b), keyed by account so the queue stays bounded: at
         # most one pending control per account, each dropped after a TTL if never collected.
         self._pending_controls: dict[str, dict[str, object]] = {}
@@ -233,6 +237,8 @@ class AppBase(_Base):
             "/api/search/pending": lambda: self._search_pending(query),
             "/api/search/pending-accounts": self._search_pending_accounts,
             "/api/search/status": lambda: self._search_status_view(query),
+            "/api/people": lambda: self._people_view(query),
+            "/api/people/pending": self._people_pending,
             "/api/actions/failures": lambda: self._actions_failures(query),
             "/api/label-mirror/recent": lambda: self._label_mirror_recent(query),
             "/api/messages-mirror/recent": lambda: self._messages_mirror_recent(query),
@@ -248,6 +254,8 @@ class AppBase(_Base):
             "/api/gmail-labels/to-learn": lambda: self._gmail_labels_to_learn(query),
             "/api/bodies/pending": lambda: self._bodies_pending(query),
             "/api/bodies/pending-accounts": self._bodies_pending_accounts,
+            "/api/bodies/want": lambda: self._bodies_waiting(query),
+            "/api/bodies/wanted": self._bodies_wanted_pending,
             "/api/bodies/stats": self._bodies_stats,
             "/api/enumerate/pending": lambda: self._enumerate_pending(query),
             "/api/enumerate/pending-accounts": self._enumerate_pending_accounts,
@@ -297,11 +305,15 @@ class AppBase(_Base):
             "/api/actions/undo": self._actions_undo,
             "/api/search": self._search_submit,
             "/api/search/report": self._search_report,
+            "/api/people": self._people_submit,
+            "/api/people/report": self._people_report,
             "/api/messenger/react": self._react,
             "/api/actions/report": self._actions_report,
+            "/api/bodies/want": self._bodies_want,
             "/api/bodies/report": self._bodies_report,
             "/api/enumerate/report": self._enumerate_report,
             "/api/avatars/email-report": self._email_avatars_report,
+            "/api/slack-files": self._slack_file,
             "/api/brief": self._brief_generate,
             "/api/drafts": self._draft_create,
             "/api/sends/report": self._sends_report,
@@ -328,6 +340,8 @@ class AppBase(_Base):
             return plain_route(origin)
         if path.startswith("/api/messages/") and path.endswith("/labels"):
             return self._message_labels(path, origin, body)
+        if path.startswith("/api/threads/") and path.endswith("/labels"):
+            return self._thread_labels(path, origin, body)
         if path.startswith("/api/threads/") and path.endswith("/summarize"):
             return self._thread_summarize(path, origin)
         if path.startswith("/api/nuggets/"):

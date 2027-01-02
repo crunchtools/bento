@@ -1,6 +1,13 @@
 # Gourmand exceptions. Each entry is a finding reviewed by hand and kept on
 # purpose; the justification says why. Genuine code smells are fixed in the code,
 # not listed here -- these are by-design choices and false positives only.
+#
+# PR1 (backend landing): backend entries from the 0.10 backend cleanup (a3071),
+# web/extension entries carried forward from main unchanged (PR2/PR3 update those).
+
+# Gourmand exceptions. Each entry is a finding reviewed by hand and kept on
+# purpose; the justification says why. Genuine code smells are fixed in the code,
+# not listed here -- these are by-design choices and false positives only.
 
 # -- ruff runs inside the sdlc-commit hook, not as a standalone pre-commit id --
 [[exceptions]]
@@ -103,6 +110,13 @@ path = "tests/_fakes.py"
 justification = "The msg() test builder takes boolean fixture toggles (list_unsub, in_inbox) to construct Message test data; boolean builder parameters are idiomatic in test fixtures, not production flag proliferation."
 classification = "by_design"
 
+[[exceptions]]
+check = "CH006-primitive_obsession"
+path = "src/bento/store/inbox.py"
+pattern = "set_inbox_truth"
+justification = "set_inbox_truth's two bools are orthogonal dimensions of one truth pass, not a primitive-obsession smell: 'remove' is whether the pass is a complete page-through that may sweep (vs an add-only quick pass), and 'unfloored_adds' (a2876) is whether the read is Gmail's own authoritative Inbox-folder label index, whose adds ignore the age floor. Both are keyword-only, so every call names them."
+classification = "by_design"
+
 # -- a2586's test-lint policy, inherited by this branch --
 [[exceptions]]
 check = "EV002-manifest_lint_suppression"
@@ -115,14 +129,6 @@ classification = "by_design"
 check = "CH012-copy_paste_detection"
 path = "src/bento/cli.py"
 justification = "The subcommand builders (_add_draft_parser, _add_serve_parser) and the shared _add_common_args are each a run of argparse add_argument calls, so the copy-paste detector reads their shape as identical even though each configures different flags. The genuinely shared flags (--config, --verbose) are already factored into _add_common_args; the rest are per-command and cannot be deduplicated without an indirection that reads worse than the flat calls."
-classification = "by_design"
-
-# -- the two deliberate sync-read entry points, kept separate by design (a2744) --
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/content.js"
-pattern = "readGmailList"
-justification = "readGmailList (in:inbox/in:sent) and readGmailDrafts (in:draft) are the two deliberate sync-read entry points, kept separate by design (a2744) so the normal path is untouched by the draft-tolerant one -- the same normal-vs-draft split the gmail-sync parseThreads/parseDrafts pair carries. The genuinely shared part, the /api/ingest row shape, is already factored into the one gmailRow builder they both call; what remains similar is the unavoidable read skeleton (query, one list request, status guard, per-message loop, return), while they differ in the query, the thread-id fallback, unread, the category truth, and the draft id-shape tally. Merging them behind a flag would read worse than the two flat readers."
 classification = "by_design"
 
 # -- per-method route dispatchers, called from the request dispatcher --
@@ -164,6 +170,13 @@ justification = "_RequestHandler is the BaseHTTPRequestHandler subclass that _Be
 classification = "by_design"
 
 # ---- #19 lint wave (Ashigaru a2728): ruff-required suppressions and parametrised SQL ----
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/snoozes.py"
+pattern = "count_snoozed_threads"
+justification = "count_snoozed_threads: S608 on a parametrised SQL query — the only variable spliced in (`unread`) is a constant SQL fragment chosen by the bool flag, never caller input, and the account is a bound parameter (a2882). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/eml.py"
@@ -328,15 +341,36 @@ classification = "by_design"
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store/inbox.py"
-pattern = "reconcile_messenger_inbox"
-justification = "reconcile_messenger_inbox: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+pattern = "reconcile_inbox_from_walk"
+justification = "reconcile_inbox_from_walk: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store/inbox.py"
-pattern = "search_threads"
-justification = "search_threads: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+pattern = "bring_back_places"
+justification = "bring_back_places: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "_do_sweep"
+justification = "_do_sweep: ruff-required suppression(s) — (account, source) key one sweep and the rest tune one guarded removal, so the argument count is the generalized sweep's own shape, not accidental growth (a2892). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "sweep_if_authoritative"
+justification = "sweep_if_authoritative: ruff-required suppression(s) — (account, source) key one sweep and the rest tune its gate (floor/complete/margin/confirm_gap), the generalized sweep's own shape (a2892). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "search_page"
+justification = "search_page: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
@@ -502,6 +536,13 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
+path = "src/bento/webserver/_sync.py"
+pattern = "_authoritative_inbox_sweep"
+justification = "_authoritative_inbox_sweep: ruff-required suppression(s) — one complete-list walk, keyed by (account, source) with the rest shaping it (authoritative/floor/complete/origin); the argument count is the generalized endpoint's own shape, not accidental growth (a2892). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
 path = "src/bento/webserver/_actions.py"
 pattern = "_summarizer_tick"
 justification = "_summarizer_tick: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
@@ -531,8 +572,15 @@ classification = "by_design"
 [[exceptions]]
 check = "DB002-unsafe_sql_construction"
 path = "src/bento/store/inbox.py"
-pattern = "reconcile_messenger_inbox"
-justification = "reconcile_messenger_inbox: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the victim ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+pattern = "reconcile_inbox_from_walk"
+justification = "reconcile_inbox_from_walk: the SQL is a fixed fragment; column names are hardcoded and every value (account, source, the seen thread ids, the victim ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/inbox.py"
+pattern = "bring_back_places"
+justification = "bring_back_places: the SQL is a fixed fragment; column names are hardcoded and every value (account, source, the seen thread ids, the brought-back ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]
@@ -584,10 +632,466 @@ path = "src/bento/models.py"
 justification = "OPENROUTER_KEY_PATH is the container's mounted-secret location for the OpenRouter key; it MUST be the absolute mount path the runtime delivers the key to, not a repo-relative path. The only absolute path in this module."
 classification = "by_design"
 
+# ---- #19 lint wave: EV004 best-effort / top-level-worker catches (Prime-approved, per function) ----
+
 [[exceptions]]
-check = "EV006-silent_fallbacks"
+check = "EV004-redundant_error_handling"
 path = "src/bento/models.py"
-justification = "probe_model (the only EV006 site in this module) fails closed: any exception from the one-token create probe means the model is not usable here, so it reports 'no_access' -- the safe default that hides an ungranted model from the picker rather than offering one that will fail at send time. This is the deliberate provider fail-closed path, not a swallowed bug."
+pattern = "list_openrouter_models"
+justification = "the OpenRouter listing fetch is best-effort; on URLError/ValueError/OSError it logs at warning and returns the cached/partial model set, so a transient network failure cannot break the models API."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "src/bento/models.py"
+pattern = "list_candidate_models"
+justification = "the publisher listing fetch is best-effort; on URLError/ValueError/OSError it logs at warning and falls back to CANDIDATE_FALLBACK, so the picker still offers the known models."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "src/bento/webserver/_actions.py"
+pattern = "run_summarizer_worker"
+justification = "the summariser daemon loop MUST NOT raise out of the loop (per its docstring), so a bad tick is logged at warning and the loop continues to the next message. This is the top-level worker guard."
+classification = "by_design"
+
+# ---- #19 lint wave: EV010 deliberate named helpers (Prime-approved option a; trivial ones inlined) ----
+
+# ---- #19 lint wave: CH012 deliberate-parallel / coincidental-shape (Prime-approved; none extracted cleanly) ----
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "sync_delta"
+justification = "sync_delta and get_thread share the lock-then-execute-a-thread-scoped-SELECT-then-iterate-rows skeleton and the COALESCE(NULLIF(ts_utc,''),received_at) ordering idiom (now a shared _LATEST_ROW constant), which the detector reads as duplication. The two carry no shared logic: one returns a paginated change-feed page of (upserts, tombstones, cursor), the other builds one thread's full ThreadDetail. Merging them would be an indirection that reads worse than two focused readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "get_thread"
+justification = "The detector matched get_thread against messages.py's _collapse_messenger_bubble_twins on the lock-free thread-scoped-SELECT-then-iterate-rows skeleton, not on any shared logic: one builds a thread's ThreadDetail, the other collapses a pending/sent bubble twin. Coincidental shape, the same hub-reader pairing already noted for sync_delta/get_thread; merging them would read worse than two focused functions."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_inbox_from_walk"
+justification = "reconcile_inbox_from_walk and bring_back_places are the two arms of the same generalized placement truth -- one removes threads gone at the source, the other brings archived chats back when they return to the list (a2884; source-generic a2892). They deliberately share the seen-ids/cutoff/_tx/guarded-SELECT-then-UPDATE skeleton; the detector reads the parallel shape as duplication, but they move membership in opposite directions under different guards and merging them into one direction-flagged helper would read worse than the two mirrored readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "bring_back_places"
+justification = "bring_back_places deliberately mirrors reconcile_inbox_from_walk (the two arms of placement truth: bring archived chats back vs remove threads gone at the source, a2884/a2892). The shared seen-ids/cutoff/_tx/guarded-SELECT-then-UPDATE skeleton is intentional symmetry, not shared logic; the two carry opposite membership moves and different guards, so a merged helper would be indirection that reads worse."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "sweep_if_authoritative"
+justification = "sweep_if_authoritative is the third arm of the same generalized placement-truth family as reconcile_inbox_from_walk and bring_back_places (a2884; source-generic a2892): it drives the bring-back and the gone-at-source sweep together behind the high-water/floor guards. It shares the family's seen-ids/cutoff/_tx skeleton, so the detector's cluster anchor lands on it; the arms move membership in different directions under different guards and merging them reads worse than the mirrored readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "_do_sweep"
+justification = "_do_sweep is the fourth member of the generalized placement-truth cluster (a2884/a2892): the private helper sweep_if_authoritative calls to apply one sweep once the guards pass. It shares the family's seen-ids/cutoff/_tx skeleton the detector reads as duplication; it is deliberate symmetry with reconcile_inbox_from_walk/bring_back_places, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/mail.py"
+pattern = "_parse_message_block"
+justification = "_parse_message_block (parse an MCP message block) and webserver._thread_summarize (summarise a thread) are unrelated functions that share only a short build-a-dict/loop skeleton; the detector matched structure, not logic -- the agent.py exception documents the same false positive."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/mail.py"
+pattern = "fetch_threads"
+justification = "McpMail.fetch_threads (fetch threads over MCP) and webserver._brief_generate (generate the inbox brief) are unrelated; the 100%% match is a coincidental assign/loop/return skeleton across the two files."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "set_inbox_truth"
+justification = "set_inbox_truth / set_category_truth / set_label_truth are mirror truth-setters for different id namespaces (inbox vs category vs label); the parallel trio is clearer than a merged setter that branches on kind for every SQL statement."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "set_category_truth"
+justification = "Mirror of set_inbox_truth/set_label_truth for the category namespace; kept parallel deliberately (see set_inbox_truth) rather than merged behind a kind flag."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "set_label_truth"
+justification = "Mirror of set_inbox_truth/set_category_truth for the user-label namespace; kept parallel deliberately (see set_inbox_truth). With the fourth setter added (set_drafts_truth, a2744) the detector's cluster anchor can land on this one too."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/actions.py"
+pattern = "set_drafts_truth"
+justification = "The fourth mirror truth-setter (a2744), owning the reserved Drafts folder from a complete in:draft read. Same deliberate parallel shape as set_inbox_truth/set_category_truth/set_label_truth but a different namespace and reserved label; merging the family behind a kind flag that branches every SQL statement reads worse than the flat setters. The detector's 4-function cluster anchor now lands on this one."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/messages.py"
+pattern = "set_brief"
+justification = "set_brief and set_brief_group write the two brief scopes (per-account vs per-group) with the same upsert shape but different keys; the parallel pair reads clearer than a merged writer."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/media.py"
+pattern = "purge_non_slack_avatars"
+justification = "purge_non_slack_avatars (a one-shot DELETE) matches set_brief / set_brief_group only on a short lock-execute-commit skeleton; unrelated logic, coincidental shape."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "count_threads"
+justification = "count_threads shares the WHERE-clause build with list_threads and update_account because it counts the same rows they read/update; the shared filter is intentional parallelism, and the bodies (COUNT vs SELECT vs UPDATE) differ."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/actions.py"
+pattern = "_add_label_to_messages_locked"
+justification = "_add_label_to_messages_locked and _remove_label_from_messages_locked are mirror twins differing only in the membership test (None vs not-None) and INSERT-vs-DELETE; the mirrored pair is clearer than one method that branches the body on an add flag."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/messages.py"
+pattern = "_derive_body_text_from_html"
+justification = "_derive_body_text_from_html (strip HTML to text) and webserver._window_since_for (compute a time window) are unrelated 4-statement functions; the 100%% match is a coincidental skeleton across files."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_sync.py"
+justification = "The reconcile/truth endpoints (_inbox_truth/_category_truth/_label_truth/_drafts_truth) are deliberately parallel: each takes the extension's posted view of one surface, diffs it against the store, and returns the same Response shape. The shared skeleton is the idiom; each diffs a different surface against different store calls, so merging them behind an abstraction reads worse than the flat handlers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_threads.py"
+justification = "The thread/draft/nugget handlers (_nugget_undo/_nugget_save, _thread_summarize/_draft_create, and the draft CRUD family) are thin parallel endpoints sharing the parse id -> store call -> Response idiom; the detector reports a cluster and pairwise matches whose anchor rotates. Each handler reads different fields and calls a different store method; the shared shape is the idiom, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_dispatch.py"
+justification = "_draft_action (dispatch of POST /api/drafts/<id>/<action>) shares only a short partition-rest-then-branch skeleton with ThreadsMixin._nugget_action (the /api/nuggets/<id>/<action> dispatcher); they route to unrelated handlers. Two deliberate sub-path dispatchers, the same kind EV010 exempts for the route tables, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_settings.py"
+justification = "_account_update is a thin parallel endpoint -- parse the id, validate the PATCH fields, call the store, return a Response -- that matches the same idiom across the other handler modules (_actions/_media/_threads). The shared shape is the endpoint idiom; it validates account fields against account store calls, distinct from every function it matches."
+classification = "by_design"
+
+# a2775: coincidental three/ten-statement skeletons the webserver split surfaced on the store
+# side (the pair's anchor rotated to store when webserver.py's file-scoped exception was removed).
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/base.py"
+pattern = "_migrate_fts"
+justification = "StoreBase._migrate_fts (create the FTS mirror and backfill it) and webserver._server._RequestHandler._write (send status, headers, body) are unrelated; the 100%% match is a coincidental three-statement assign/call/call skeleton across the two files, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "list_threads"
+justification = "InboxMixin.list_threads (build the thread-list query and run it) and webserver._helpers._account_update_fields (validate an account PATCH body) are unrelated functions that share only a build-up-then-return skeleton; the detector matched structure, not logic, across the two files."
+classification = "by_design"
+
+# a2775: the webserver split introduced two typing-only base classes in _protocol.py -- a plain
+# class (not a Protocol) is required so the shared mutable flags stay authoritative when a mixin
+# writes one; a Protocol would let each mixin re-infer a narrower type and clash when composed.
+[[exceptions]]
+check = "DC004-dead_structs"
+path = "src/bento/webserver/_protocol.py"
+pattern = "_AppState"
+justification = "_AppState declares the shared per-process instance state (store, mcp server, extension-status flags) so mypy can check each route mixin in isolation. It is a base class used only under TYPE_CHECKING; AppBase provides the real state at runtime and is the construction site. Never instantiated by design, like a trait/impl target."
+classification = "by_design"
+
+[[exceptions]]
+check = "DC004-dead_structs"
+path = "src/bento/webserver/_protocol.py"
+pattern = "AppProtocol"
+justification = "AppProtocol combines _AppState (shared state) and _AppMethods (every handler signature) into the single cross-area surface a route mixin lists as its base under TYPE_CHECKING. At runtime the mixins derive from object, so AppProtocol is never instantiated by design; the composed BentoApp is the real construction site."
+classification = "by_design"
+
+# ---- a2733 enumeration: fire-and-forget worker catches + deliberate mirror twins ----
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/messages.py"
+pattern = "threads_needing_enumeration"
+justification = "threads_needing_enumeration mirrors messages_needing_summary because both are worklist queries: a LIMIT-bounded SELECT over one account's rows filtered to those still needing a pass, returned as a list of small dicts. They query different columns against different predicates (expected_count vs summary-null); the shared shape is the worklist idiom, not shared logic."
+classification = "by_design"
+
+# ---- a2761 Messages archive/read mirror + photos: the apply-flow decomposition and its test seams ----
+
+
+# a2774: the store split introduced a typing-only StoreProtocol whose stubs mirror the real
+# signatures so mypy can check the mixins in isolation.
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/_protocol.py"
+pattern = "list_threads"
+justification = "list_threads: the StoreProtocol stub mirrors the real method's signature so mypy can type cross-area calls; it carries the same PLR0913/PLR0917 suppression the implementation carries (the list_threads filter facets are distinct params), which is already excepted on the implementation."
+classification = "by_design"
+
+# a2775: MediaMixin._avatar (verbatim-moved into _media.py) shares a coincidental 9-statement
+# skeleton with a few unrelated functions across the repo; before the split these matches anchored
+# on the one webserver.py file (covered by its file-scoped exception) and now re-anchor on the
+# other member. File-scoped on _media.py, plus the current anchors, since the pair's anchor rotates.
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_media.py"
+justification = "The media/avatar proxy handlers (_avatar/_media/_email_avatars_*) are thin parallel endpoints sharing the parse query -> fetch/store -> Response idiom; _avatar in particular matches a coincidental 9-statement skeleton in unrelated functions elsewhere. The shared shape is the idiom, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/predraft.py"
+pattern = "needs_reply"
+justification = "predraft.needs_reply (decide whether a message wants a reply) and webserver._media.MediaMixin._avatar (proxy an avatar image) are unrelated; the 100%% match is a coincidental nine-statement guard/branch/return skeleton across the two files, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/snoozes.py"
+pattern = "_queue_snooze_locked"
+justification = "SnoozesMixin._queue_snooze_locked (record a snooze row under the write lock) and webserver._media.MediaMixin._avatar (proxy an avatar image) are unrelated; the 100%% match is a coincidental nine-statement skeleton across the two files, not shared logic."
+classification = "by_design"
+
+# ---- a2786: Facebook Messenger source, a per-source scraper modeled on Google Messages (issue #57) ----
+# messenger-content.js is the Messenger parallel of messages-content.js, exactly as slack-content.js /
+# content.js are parallel per-source scrapers (the #19 lint wave above). Each runs in its own isolated
+# world, loaded independently by the manifest for its own host, and its pure helpers are intertwined
+# with source-specific DOM reading; the #19 wave already found "none extracted cleanly" across these
+# content scripts. The brief for #57 is explicitly "model it on the Google Messages source", so the
+# parallel is by design: the shared SHAPE (time parsing, the removal-floor math, the counts-only diag,
+# the row contract) is the Messages model reused, while each file's DOM map and send policy differ
+# (Messenger is strictly read-only -- no archive/read mirror). Anchored on the messages-content.js side
+# the detector reported.
+
+# ---- a2821 Gmail draft copies ----
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/drafts.py"
+pattern = "create_draft"
+justification = "False match on shape, not a copy: create_draft coerces a draft's fields, resumes an unsent draft or inserts a new one, while InboxMixin.get_thread reads one thread and its messages. They share only the store's lock-then-SELECT outline, on different tables, with nothing to factor out."
+classification = "gourmand_bug"
+
+# ---- a2795 M22 Messenger requests reconcile (Spam-view placement) ----
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_requests"
+justification = "reconcile_messenger_requests: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter (the seen thread ids and the victim ids are passed as bound lists). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_requests"
+justification = "reconcile_messenger_requests: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the cleared ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface. The only interpolation is the ?-placeholder count."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver/_sync.py"
+pattern = "_inbox_truth"
+justification = "_inbox_truth: ruff-required suppression(s) — one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, the Messenger inbox sweep, the Messenger requests reconcile), each a clean early return; the branch/complexity count is inherent to that dispatch. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/gmail_drafts.py"
+pattern = "_drop_gmail_copy_locked"
+justification = "_drop_gmail_copy_locked (queue one Gmail draft copy for discarding, unless Gmail's version won) and MessagesMixin._delete_message_rows_locked (delete a message with its labels and index row) both run a few SQL statements on one id and share nothing else: different tables, different statements, one an UPDATE that must keep the row."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/drafts.py"
+pattern = "create_draft"
+justification = "False match on shape, not a copy: create_draft coerces a draft's fields, resumes an unsent draft or inserts a new one, while InboxMixin.get_thread reads one thread and its messages. They share only the store's lock-then-SELECT outline, on different tables, with nothing to factor out."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/messages.py"
+pattern = "drop_downloaded_stand_ins"
+justification = "The detector matched the shape every row-by-row removal shares: guard, select a thread's rows, delete some. What decides a removal is different: _collapse_messenger_bubble_twins pairs two rows of one Messenger message by sender, body and time, while this one takes the page's list of pictures still waiting and the time it covers."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/_constants.py"
+pattern = "SELECT thread_id, state, undo FROM actions"
+justification = "_ACTIONS_IN_FLIGHT: the SQL joins two fixed fragments of this module and its one value is bound as a ? parameter, so there is no injection surface. ruff's S608 cannot see that the fragment is a constant; the noqa documents why."
+classification = "by_design"
+
+# ---- a2820 LinkedIn ----
+# linkedin-content.js OBSERVES the LinkedIn messaging tab's own voyager GraphQL (modelled on how
+# gmail-sync.js observes Gmail's requests and how Slack's read-only web path feeds ingest), rather than
+# scraping the churny DOM -- live testing showed the messaging DOM has no stable thread ids, no machine
+# timestamps, and a virtualised pane (a2820). linkedin-graphql.js is the MAIN-world, document_start observer
+# (fetch/XHR hook, zero added requests, credentials never read); linkedin-content.js is the isolated-world,
+# marker-based parser + ingest. What Scott does in Bento is done on the page by linkedin-actions.js. The exceptions below are anchored on the linkedin-content.js side the detector reported; the
+# shared row/ingest contract (source, colon-free source_message_id, thread grouping, DM/Group DM chip, the
+# add-only inbox-truth post, the content-free diag) is the cross-source model reused by design.
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/actions.py"
+pattern = "apply_gmail_user_labels"
+justification = "apply_gmail_user_labels: ruff-required suppression(s) — the only interpolated part is the _ACTION_IN_FLIGHT constant and every value is bound as a ? parameter, so there is no injection surface. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/messages.py"
+pattern = "_unread_locked"
+justification = "_unread_locked: ruff-required suppression(s) — the only interpolated part is the _ACTION_IN_FLIGHT constant and every value is bound as a ? parameter, so there is no injection surface. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+# -- the image's entrypoint, not a loose helper script --
+[[exceptions]]
+check = "CH009-random_scripts"
+path = "container/entrypoint.py"
+justification = "This is the container's ENTRYPOINT: the Containerfile copies it into the image beside the httpd.conf it starts Apache with, and tests/test_container.py covers it. It lives with the config it belongs to, and is shipped code rather than a developer script."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/actions.py"
+pattern = "set_drafts_truth"
+justification = "set_drafts_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "repush_unapplied"
+justification = "repush_unapplied: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "set_category_truth"
+justification = "set_category_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "set_label_truth"
+justification = "set_label_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/labels.py"
+pattern = "set_gmail_folders"
+justification = "set_gmail_folders: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/messages.py"
+pattern = "_date_list_line_locked"
+justification = "_date_list_line_locked (is this list line older than the chat's archive?) and _clear_messenger_thread_read_locked (does Messenger show the chat read?) share only the look-up, guard, look-up shape every such question to the store has. They read other columns, compare other things and answer differently; there is no shared logic to take out."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messenger_files.py"
+pattern = "_files"
+justification = "Test helper that names what the assertion reads."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messenger_files.py"
+pattern = "_post"
+justification = "Test helper wrapping the client call."
+classification = "by_design"
+
+[[exceptions]]
+check = "CQ013-hardcoded_years"
+path = "src/bento/store/_search_reads.py"
+pattern = "2027"
+justification = "The minutes on 2027-01-01 when Messenger's search results are known to have been read as the chat list. A one-time repair looks only there, so a fixed past date is the point: it can't go stale."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messages_files.py"
+pattern = "_files"
+justification = "Test helper that names what the assertion reads."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messages_files.py"
+pattern = "_post"
+justification = "Test helper wrapping the client call."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messages_files.py"
+pattern = "_read"
+justification = "Test helper that ingests one message naming its files."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/_constants.py"
+pattern = "SELECT message_id, thread_id, account FROM messages WHERE thread_id = "
+justification = "_THREAD_BODILESS_SQL: the SQL joins two fixed fragments of this module, and its four values are bound as ? parameters, so there is no injection surface. ruff's S608 cannot see that the fragment is a constant; the noqa documents why (a2978)."
+classification = "by_design"
+
+
+# The send/action outcome endpoints' shared opening (parse body -> results list ->
+# valid int id) was extracted into _helpers._report_results (a3071); pair 9
+# (_sends_report vs _actions_report) no longer fires. What remains is structural-only.
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_actions.py"
+justification = "After _report_results factored out the shared results-list/id-validation opening (a3071), the remaining matches are structural noise: _enumerate_report's 12-statement skeleton matches 22 unrelated functions across 22 files, and _brief_generate coincidentally matches store.inbox._participants_for. The other handlers (_actions_submit/_sends_failures/_actions_failures and the pending readers) share only the parse/validate -> store call -> Response idiom, not logic."
+classification = "by_design"
+
+
+# Gourmand exceptions. Each entry is a finding reviewed by hand and kept on
+# purpose; the justification says why. Genuine code smells are fixed in the code,
+# not listed here -- these are by-design choices and false positives only.
+
+# -- the two deliberate sync-read entry points, kept separate by design (a2744) --
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/content.js"
+pattern = "readGmailList"
+justification = "readGmailList (in:inbox/in:sent) and readGmailDrafts (in:draft) are the two deliberate sync-read entry points, kept separate by design (a2744) so the normal path is untouched by the draft-tolerant one -- the same normal-vs-draft split the gmail-sync parseThreads/parseDrafts pair carries. The genuinely shared part, the /api/ingest row shape, is already factored into the one gmailRow builder they both call; what remains similar is the unavoidable read skeleton (query, one list request, status guard, per-message loop, return), while they differ in the query, the thread-id fallback, unread, the category truth, and the draft id-shape tally. Merging them behind a flag would read worse than the two flat readers."
 classification = "by_design"
 
 # ---- #19 lint wave: EV004 best-effort / top-level-worker catches (Prime-approved, per function) ----
@@ -737,27 +1241,6 @@ check = "EV004-redundant_error_handling"
 path = "extension/chrome/slack-content.js"
 pattern = "sendSlackDiag"
 justification = "sendSlackDiag posts an optional diagnostic; a failure to emit it is logged at warning and must not disturb the Slack page. Terminal best-effort handling."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "src/bento/models.py"
-pattern = "list_openrouter_models"
-justification = "the OpenRouter listing fetch is best-effort; on URLError/ValueError/OSError it logs at warning and returns the cached/partial model set, so a transient network failure cannot break the models API."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "src/bento/models.py"
-pattern = "list_candidate_models"
-justification = "the publisher listing fetch is best-effort; on URLError/ValueError/OSError it logs at warning and falls back to CANDIDATE_FALLBACK, so the picker still offers the known models."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV004-redundant_error_handling"
-path = "src/bento/webserver/_actions.py"
-pattern = "run_summarizer_worker"
-justification = "the summariser daemon loop MUST NOT raise out of the loop (per its docstring), so a bad tick is logged at warning and the loop continues to the next message. This is the top-level worker guard."
 classification = "by_design"
 
 [[exceptions]]
@@ -1115,20 +1598,6 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store/inbox.py"
-pattern = "sync_delta"
-justification = "sync_delta and get_thread share the lock-then-execute-a-thread-scoped-SELECT-then-iterate-rows skeleton and the COALESCE(NULLIF(ts_utc,''),received_at) ordering idiom (now a shared _LATEST_ROW constant), which the detector reads as duplication. The two carry no shared logic: one returns a paginated change-feed page of (upserts, tombstones, cursor), the other builds one thread's full ThreadDetail. Merging them would be an indirection that reads worse than two focused readers."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/inbox.py"
-pattern = "get_thread"
-justification = "The detector matched get_thread against messages.py's _collapse_messenger_bubble_twins on the lock-free thread-scoped-SELECT-then-iterate-rows skeleton, not on any shared logic: one builds a thread's ThreadDetail, the other collapses a pending/sent bubble twin. Coincidental shape, the same hub-reader pairing already noted for sync_delta/get_thread; merging them would read worse than two focused functions."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
 path = "extension/chrome/background.js"
 pattern = "findAuthUserFor"
 justification = "findAuthUserFor and its nested tryNext retry share the account-probe shape with sendGmailReplyTab; the detector matched the try-each-tab skeleton, not shared logic -- one finds the signed-in user, the other sends a reply."
@@ -1192,157 +1661,9 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/mail.py"
-pattern = "_parse_message_block"
-justification = "_parse_message_block (parse an MCP message block) and webserver._thread_summarize (summarise a thread) are unrelated functions that share only a short build-a-dict/loop skeleton; the detector matched structure, not logic -- the agent.py exception documents the same false positive."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/mail.py"
-pattern = "fetch_threads"
-justification = "McpMail.fetch_threads (fetch threads over MCP) and webserver._brief_generate (generate the inbox brief) are unrelated; the 100%% match is a coincidental assign/loop/return skeleton across the two files."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/inbox.py"
-pattern = "set_inbox_truth"
-justification = "set_inbox_truth / set_category_truth / set_label_truth are mirror truth-setters for different id namespaces (inbox vs category vs label); the parallel trio is clearer than a merged setter that branches on kind for every SQL statement."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/inbox.py"
-pattern = "set_category_truth"
-justification = "Mirror of set_inbox_truth/set_label_truth for the category namespace; kept parallel deliberately (see set_inbox_truth) rather than merged behind a kind flag."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/inbox.py"
-pattern = "set_label_truth"
-justification = "Mirror of set_inbox_truth/set_category_truth for the user-label namespace; kept parallel deliberately (see set_inbox_truth). With the fourth setter added (set_drafts_truth, a2744) the detector's cluster anchor can land on this one too."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/actions.py"
-pattern = "set_drafts_truth"
-justification = "The fourth mirror truth-setter (a2744), owning the reserved Drafts folder from a complete in:draft read. Same deliberate parallel shape as set_inbox_truth/set_category_truth/set_label_truth but a different namespace and reserved label; merging the family behind a kind flag that branches every SQL statement reads worse than the flat setters. The detector's 4-function cluster anchor now lands on this one."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/messages.py"
-pattern = "set_brief"
-justification = "set_brief and set_brief_group write the two brief scopes (per-account vs per-group) with the same upsert shape but different keys; the parallel pair reads clearer than a merged writer."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/media.py"
-pattern = "purge_non_slack_avatars"
-justification = "purge_non_slack_avatars (a one-shot DELETE) matches set_brief / set_brief_group only on a short lock-execute-commit skeleton; unrelated logic, coincidental shape."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/inbox.py"
-pattern = "count_threads"
-justification = "count_threads shares the WHERE-clause build with list_threads and update_account because it counts the same rows they read/update; the shared filter is intentional parallelism, and the bodies (COUNT vs SELECT vs UPDATE) differ."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/actions.py"
-pattern = "_add_label_to_messages_locked"
-justification = "_add_label_to_messages_locked and _remove_label_from_messages_locked are mirror twins differing only in the membership test (None vs not-None) and INSERT-vs-DELETE; the mirrored pair is clearer than one method that branches the body on an add flag."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/messages.py"
-pattern = "_derive_body_text_from_html"
-justification = "_derive_body_text_from_html (strip HTML to text) and webserver._window_since_for (compute a time window) are unrelated 4-statement functions; the 100%% match is a coincidental skeleton across files."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
 path = "web/static/app-helpers.js"
 pattern = "settingCheckbox"
 justification = "settingCheckbox and switchField are parallel form-control builders (a checkbox vs a switch); they share the build-a-labelled-control shape but render different PatternFly widgets. Parallel builders, not duplication."
-classification = "by_design"
-
-# a2775: the webserver split moved the route-handler cluster that the one file-scoped
-# webserver.py CH012 exception used to cover into per-area modules. The rationale is
-# unchanged -- the handlers are thin, deliberately parallel endpoints that share one idiom
-# (parse/validate the request, call the matching store method, return a Response); the shared
-# SHAPE is the idiom, not shared logic, and merging them behind an abstraction reads worse than
-# the flat handlers. The genuinely shared pieces (_json, _json_object_body, param helpers) are
-# already factored out. File-scoped per module because each cluster is inherently multi-function
-# and its anchor rotates as members are excepted.
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/webserver/_actions.py"
-justification = "The queued-action, send, body/enumerate backfill handlers (_actions_submit/_actions_report/_sends_report/_sends_failures/_actions_failures/_enumerate_report and the pending/pending-accounts readers) are thin parallel endpoints sharing the parse/validate -> store call -> Response idiom; the detector reports pairwise matches and a cross-file cluster whose anchor rotates. Each validates different fields against different store calls; the shared shape is the idiom, not logic."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/webserver/_sync.py"
-justification = "The reconcile/truth endpoints (_inbox_truth/_category_truth/_label_truth/_drafts_truth) are deliberately parallel: each takes the extension's posted view of one surface, diffs it against the store, and returns the same Response shape. The shared skeleton is the idiom; each diffs a different surface against different store calls, so merging them behind an abstraction reads worse than the flat handlers."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/webserver/_threads.py"
-justification = "The thread/draft/nugget handlers (_nugget_undo/_nugget_save, _thread_summarize/_draft_create, and the draft CRUD family) are thin parallel endpoints sharing the parse id -> store call -> Response idiom; the detector reports a cluster and pairwise matches whose anchor rotates. Each handler reads different fields and calls a different store method; the shared shape is the idiom, not shared logic."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/webserver/_dispatch.py"
-justification = "_draft_action (dispatch of POST /api/drafts/<id>/<action>) shares only a short partition-rest-then-branch skeleton with ThreadsMixin._nugget_action (the /api/nuggets/<id>/<action> dispatcher); they route to unrelated handlers. Two deliberate sub-path dispatchers, the same kind EV010 exempts for the route tables, not shared logic."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/webserver/_settings.py"
-justification = "_account_update is a thin parallel endpoint -- parse the id, validate the PATCH fields, call the store, return a Response -- that matches the same idiom across the other handler modules (_actions/_media/_threads). The shared shape is the endpoint idiom; it validates account fields against account store calls, distinct from every function it matches."
-classification = "by_design"
-
-# a2775: coincidental three/ten-statement skeletons the webserver split surfaced on the store
-# side (the pair's anchor rotated to store when webserver.py's file-scoped exception was removed).
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/base.py"
-pattern = "_migrate_fts"
-justification = "StoreBase._migrate_fts (create the FTS mirror and backfill it) and webserver._server._RequestHandler._write (send status, headers, body) are unrelated; the 100%% match is a coincidental three-statement assign/call/call skeleton across the two files, not shared logic."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/inbox.py"
-pattern = "list_threads"
-justification = "InboxMixin.list_threads (build the thread-list query and run it) and webserver._helpers._account_update_fields (validate an account PATCH body) are unrelated functions that share only a build-up-then-return skeleton; the detector matched structure, not logic, across the two files."
-classification = "by_design"
-
-# a2775: the webserver split introduced two typing-only base classes in _protocol.py -- a plain
-# class (not a Protocol) is required so the shared mutable flags stay authoritative when a mixin
-# writes one; a Protocol would let each mixin re-infer a narrower type and clash when composed.
-[[exceptions]]
-check = "DC004-dead_structs"
-path = "src/bento/webserver/_protocol.py"
-pattern = "_AppState"
-justification = "_AppState declares the shared per-process instance state (store, mcp server, extension-status flags) so mypy can check each route mixin in isolation. It is a base class used only under TYPE_CHECKING; AppBase provides the real state at runtime and is the construction site. Never instantiated by design, like a trait/impl target."
-classification = "by_design"
-
-[[exceptions]]
-check = "DC004-dead_structs"
-path = "src/bento/webserver/_protocol.py"
-pattern = "AppProtocol"
-justification = "AppProtocol combines _AppState (shared state) and _AppMethods (every handler signature) into the single cross-area surface a route mixin lists as its base under TYPE_CHECKING. At runtime the mixins derive from object, so AppProtocol is never instantiated by design; the composed BentoApp is the real construction site."
 classification = "by_design"
 
 # ---- a2733 enumeration: fire-and-forget worker catches + deliberate mirror twins ----
@@ -1373,13 +1694,6 @@ check = "CH012-copy_paste_detection"
 path = "extension/chrome/background.js"
 pattern = "drainActions"
 justification = "drainActions and drainEnumeration are deliberate sibling worklist drainers -- same pending-accounts/pending/report loop over a fresh background tab -- differing in the endpoint set and the per-item scrape. The parallel drainers are clearer as flat siblings than behind one parametrised drainer that branches on worklist kind."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/messages.py"
-pattern = "threads_needing_enumeration"
-justification = "threads_needing_enumeration mirrors messages_needing_summary because both are worklist queries: a LIMIT-bounded SELECT over one account's rows filtered to those still needing a pass, returned as a list of small dicts. They query different columns against different predicates (expected_count vs summary-null); the shared shape is the worklist idiom, not shared logic."
 classification = "by_design"
 
 # -- deliberate test seam: the content script is a browser IIFE that can't be required under node --
@@ -1501,40 +1815,6 @@ pattern = "bentoCapability"
 justification = "the one declaration lookup (GET /api/sources capability table) every control reads instead of testing a source name (spec 003 §3.7, S10/D1): called from bentoReportSpamControl (same file) and from the label grey-out, Move-to-Inbox and React gating in app-thread.js plus the label-note in app-inbox.js. Only looks single-use because the per-file EV010 scan cannot see the cross-file callers."
 classification = "gourmand_bug"
 
-
-# a2774: the store split introduced a typing-only StoreProtocol whose stubs mirror the real
-# signatures so mypy can check the mixins in isolation.
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/_protocol.py"
-pattern = "list_threads"
-justification = "list_threads: the StoreProtocol stub mirrors the real method's signature so mypy can type cross-area calls; it carries the same PLR0913/PLR0917 suppression the implementation carries (the list_threads filter facets are distinct params), which is already excepted on the implementation."
-classification = "by_design"
-
-# a2775: MediaMixin._avatar (verbatim-moved into _media.py) shares a coincidental 9-statement
-# skeleton with a few unrelated functions across the repo; before the split these matches anchored
-# on the one webserver.py file (covered by its file-scoped exception) and now re-anchor on the
-# other member. File-scoped on _media.py, plus the current anchors, since the pair's anchor rotates.
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/webserver/_media.py"
-justification = "The media/avatar proxy handlers (_avatar/_media/_email_avatars_*) are thin parallel endpoints sharing the parse query -> fetch/store -> Response idiom; _avatar in particular matches a coincidental 9-statement skeleton in unrelated functions elsewhere. The shared shape is the idiom, not shared logic."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/predraft.py"
-pattern = "needs_reply"
-justification = "predraft.needs_reply (decide whether a message wants a reply) and webserver._media.MediaMixin._avatar (proxy an avatar image) are unrelated; the 100%% match is a coincidental nine-statement guard/branch/return skeleton across the two files, not shared logic."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/snoozes.py"
-pattern = "_queue_snooze_locked"
-justification = "SnoozesMixin._queue_snooze_locked (record a snooze row under the write lock) and webserver._media.MediaMixin._avatar (proxy an avatar image) are unrelated; the 100%% match is a coincidental nine-statement skeleton across the two files, not shared logic."
-classification = "by_design"
-
 # ---- a2786: Facebook Messenger source, a per-source scraper modeled on Google Messages (issue #57) ----
 # messenger-content.js is the Messenger parallel of messages-content.js, exactly as slack-content.js /
 # content.js are parallel per-source scrapers (the #19 lint wave above). Each runs in its own isolated
@@ -1645,14 +1925,6 @@ pattern = "scanLabelCatalog"
 justification = "Pure parser of Gmail's label catalog rows, kept outside the browser-only closure so tests/js/gmail-sync.test.js can run it under node. Bento labels real mail with the ids it returns, so what does and does not count as a catalog row is asserted in isolation."
 classification = "by_design"
 
-# ---- a2821 Gmail draft copies ----
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/drafts.py"
-pattern = "create_draft"
-justification = "False match on shape, not a copy: create_draft coerces a draft's fields, resumes an unsent draft or inserts a new one, while InboxMixin.get_thread reads one thread and its messages. They share only the store's lock-then-SELECT outline, on different tables, with nothing to factor out."
-classification = "gourmand_bug"
-
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/messages-content.js"
@@ -1703,28 +1975,6 @@ pattern = "bentoMsgrNamesAgree"
 justification = "Pure predicate matching two conversation names tolerant of sidebar truncation. Exported and unit-tested; now called only from bentoMsgrProveOpenThread after the old inline agree-guard was replaced by that tested helper (a2795 Sev1). A tested named predicate, not over-decomposition."
 classification = "by_design"
 
-# ---- a2795 M22 Messenger requests reconcile (Spam-view placement) ----
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/inbox.py"
-pattern = "reconcile_messenger_requests"
-justification = "reconcile_messenger_requests: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter (the seen thread ids and the victim ids are passed as bound lists). The underlying rule is satisfied by design; the noqa documents why."
-classification = "by_design"
-
-[[exceptions]]
-check = "DB002-unsafe_sql_construction"
-path = "src/bento/store/inbox.py"
-pattern = "reconcile_messenger_requests"
-justification = "reconcile_messenger_requests: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the cleared ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface. The only interpolation is the ?-placeholder count."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/webserver/_sync.py"
-pattern = "_inbox_truth"
-justification = "_inbox_truth: ruff-required suppression(s) — one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, the Messenger inbox sweep, the Messenger requests reconcile), each a clean early return; the branch/complexity count is inherent to that dispatch. The underlying rule is satisfied by design; the noqa documents why."
-classification = "by_design"
-
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/messenger-content.js"
@@ -1754,13 +2004,6 @@ justification = "A security boundary with its own test: turns plain reply text i
 classification = "by_design"
 
 [[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/gmail_drafts.py"
-pattern = "_drop_gmail_copy_locked"
-justification = "_drop_gmail_copy_locked (queue one Gmail draft copy for discarding, unless Gmail's version won) and MessagesMixin._delete_message_rows_locked (delete a message with its labels and index row) both run a few SQL statements on one id and share nothing else: different tables, different statements, one an UPDATE that must keep the row."
-classification = "by_design"
-
-[[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/messages-content.js"
 pattern = "bentoMsgProvenConv"
@@ -1768,32 +2011,11 @@ justification = "Pure test seam and exported helper: the whole decision of wheth
 classification = "by_design"
 
 [[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/drafts.py"
-pattern = "create_draft"
-justification = "False match on shape, not a copy: create_draft coerces a draft's fields, resumes an unsent draft or inserts a new one, while InboxMixin.get_thread reads one thread and its messages. They share only the store's lock-then-SELECT outline, on different tables, with nothing to factor out."
-classification = "gourmand_bug"
-
-[[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/messages-content.js"
 pattern = "leaveConv"
 justification = "Not single-use: the history walk is also handed it by reference (its env's leave), which the detector doesn't count as a call. Both close the open conversation the same way."
 classification = "gourmand_bug"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "src/bento/store/messages.py"
-pattern = "drop_downloaded_stand_ins"
-justification = "The detector matched the shape every row-by-row removal shares: guard, select a thread's rows, delete some. What decides a removal is different: _collapse_messenger_bubble_twins pairs two rows of one Messenger message by sender, body and time, while this one takes the page's list of pictures still waiting and the time it covers."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/_constants.py"
-pattern = "SELECT thread_id, state, undo FROM actions"
-justification = "_ACTIONS_IN_FLIGHT: the SQL joins two fixed fragments of this module and its one value is bound as a ? parameter, so there is no injection surface. ruff's S608 cannot see that the fragment is a constant; the noqa documents why."
-classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
@@ -1859,60 +2081,4 @@ check = "EV010-single_use_helpers"
 path = "extension/chrome/linkedin-content.js"
 pattern = "bentoLiResolveSelfId"
 justification = "Exported, unit-tested order of preference for guessing which sender is Scott (an explicit viewer field, then the participant common to every conversation, else nobody). A wrong answer flips every message's direction, so tests/js/linkedin.test.js drives the order directly (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/actions.py"
-pattern = "apply_gmail_user_labels"
-justification = "apply_gmail_user_labels: ruff-required suppression(s) — the only interpolated part is the _ACTION_IN_FLIGHT constant and every value is bound as a ? parameter, so there is no injection surface. The underlying rule is satisfied by design; the noqa documents why."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/messages.py"
-pattern = "_unread_locked"
-justification = "_unread_locked: ruff-required suppression(s) — the only interpolated part is the _ACTION_IN_FLIGHT constant and every value is bound as a ? parameter, so there is no injection surface. The underlying rule is satisfied by design; the noqa documents why."
-classification = "by_design"
-
-# -- the image's entrypoint, not a loose helper script --
-[[exceptions]]
-check = "CH009-random_scripts"
-path = "container/entrypoint.py"
-justification = "This is the container's ENTRYPOINT: the Containerfile copies it into the image beside the httpd.conf it starts Apache with, and tests/test_container.py covers it. It lives with the config it belongs to, and is shipped code rather than a developer script."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/actions.py"
-pattern = "set_drafts_truth"
-justification = "set_drafts_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/inbox.py"
-pattern = "repush_unapplied"
-justification = "repush_unapplied: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/inbox.py"
-pattern = "set_category_truth"
-justification = "set_category_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/inbox.py"
-pattern = "set_label_truth"
-justification = "set_label_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV001-lint_suppression"
-path = "src/bento/store/labels.py"
-pattern = "set_gmail_folders"
-justification = "set_gmail_folders: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"

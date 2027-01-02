@@ -9,8 +9,10 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from bento.eml import DEFAULT_SOURCE, IngestMessage
+from bento.sources import SOURCES
 from bento.store import (
     CATEGORY_LABEL_PATHS,
+    LINE_SOURCES,
     SourceLabel,
     derive_message_id,
 )
@@ -26,13 +28,18 @@ from ._helpers import (
     _inbox_membership,
     _json,
     _json_object_body,
+    _messages_removal_floor,
     _prune_controls,
     _raw_source_labels,
+    _read_began_at,
     _resolve_chat_removal_floor,
     _str_param,
     _strings,
     _unsent_slack_message,
 )
+
+#: The views whose list says what is in a source's inbox. A post that names none is from before they were named.
+_INBOX_VIEWS = ("", "inbox", "history")
 
 #: The floor of a read that covers all mail: older than any message.
 _ALL_TIME = "1970-01-01T00:00:00+00:00"
@@ -123,20 +130,34 @@ class SyncMixin(_Base):
 
     def _truth_floor_for(self, account: str, source: str) -> str:
         """How far back a read of ``account`` speaks for: its window, or everything when that is all mail.
-        The extension reads Gmail back to the GLOBAL window whatever the account's own lookback is, so for
-        Gmail it is the newer of the two: mail older than the read looked must not be taken for gone."""
-        windows = [self._window_since_for(account), self._window_since() if source == "gmail" else None]
+        The extension reads a source with no lookback of its own (Gmail, ``default_lookback_days`` None) back
+        to the GLOBAL window, so for it the floor is the newer of the two: mail older than the read looked must
+        not be taken for gone. Read off the descriptor, not a source name (a2892)."""
+        desc = SOURCES.get(source)
+        reads_global_window = desc is not None and desc.default_lookback_days is None
+        windows = [self._window_since_for(account), self._window_since() if reads_global_window else None]
         return max((window for window in windows if window), default=_ALL_TIME)
 
-    def _restore_inbox_from_view(self, account: str, source: str, view: str, threads: set[str]) -> None:
+    def _restore_inbox_from_view(
+        self, account: str, source: str, view: str, threads: set[str], message_ids: set[str]
+    ) -> None:
         """Bring back any thread Bento stranded out of the inbox that Gmail's own Inbox VIEW still renders
         (a2862). A confirmed #inbox / #category scrape is Gmail's word that these threads are in the inbox,
-        so it corrects the in:inbox SEARCH's blind spot. Add-only and lag/in-flight guarded in the store, so
-        a stale render can never undo a fresh archive and the view never sweeps anything out."""
-        if source != "gmail" or not threads or not (view == "inbox" or view.startswith("category/")):
+        so it corrects the in:inbox SEARCH's blind spot. The store matches a stored row by the thread id the
+        view reports OR by a message id it reports -- the message id survives Gmail re-keying a thread id on
+        relabel, so a single-message thread keyed by that message id is still reachable (a2876). Add-only and
+        lag/in-flight guarded in the store, so a stale render can never undo a fresh archive and the view
+        never sweeps anything out."""
+        desc = SOURCES.get(source)
+        if (
+            desc is None
+            or not desc.placement.server_view_restore
+            or not (threads or message_ids)
+            or not (view == "inbox" or view.startswith("category/"))
+        ):
             return
         restored = self._store.restore_inbox_from_view(
-            account, "gmail", threads, self._truth_floor_for(account, "gmail")
+            account, source, threads, self._truth_floor_for(account, source), message_ids=message_ids
         )
         if restored:
             # No account identifier here: it can be an email address (PII), and the sweep's other log
@@ -219,6 +240,7 @@ class SyncMixin(_Base):
         # inbox view (or carrying the INBOX label) is in the inbox; one seen only in a label
         # or search view is not. An absent view leaves membership unchanged.
         view = _batch_view(payload)
+        observed_at = _read_began_at(payload)
         messages = [
             replace(msg, in_inbox=_inbox_membership(msg.source, view, _raw_source_labels(raw)))
             for raw, msg in zip(raw_messages, messages, strict=False)
@@ -257,26 +279,41 @@ class SyncMixin(_Base):
         # A reason for the inbox-membership audit. Note upsert no longer SETS membership from the
         # view (it only keeps existing rows and zeroes new ones); this reason just annotates a row.
         reason = "inbox-scrape" if (view == "inbox" or view.startswith("category/")) else "label-ingest"
-        stored, threads, new_rows = self._store.upsert_messages(account, messages, reason=reason)
+        # A platform phrase-search batch (view "search") carries the exact phrase it ran; record every row
+        # as a hit for it so the phrase lists even when Bento holds only the preview of a deep-body match
+        # (a2966). The phrase is Scott's own search text, kept off the server log like the rest of the query.
+        search_query = _str_field(payload, "search_query") if view == "search" else ""
+        began = datetime.now(UTC).isoformat()
+        stored, threads, new_rows = self._store.upsert_messages(
+            account, messages, reason=reason, search_query=search_query, observed_at=observed_at, view=view
+        )
+        self._wake_for_moves_back(began)
         self._store.drop_downloaded_stand_ins(threads, payload.get("undownloaded"))
         # Drop the folded view label: an older extension appends the current view's label to every
         # row, which a stale render makes wrong. Keep only the per-row chips Gmail actually drew.
-        self._ingest_source_labels(account, raw_messages, messages, exclude_label=_folded_view_label(view))
+        self._ingest_source_labels(
+            account, raw_messages, messages, exclude_label=_folded_view_label(view), observed_at=observed_at
+        )
         if payload.get("gmail_label_truth") is True and default_source == "gmail":
-            self._ingest_gmail_user_labels(account, raw_messages, messages)
+            self._ingest_gmail_user_labels(account, raw_messages, messages, observed_at=observed_at)
         # A drafts batch (the in:draft sweep) is the account's own mail but NOT sent mail, so it must
         # not be swept into Sent here; the Drafts label is owned by the drafts-truth pass instead.
         if stored and default_source == "gmail" and payload.get("drafts") is not True:
             self._store.label_own_mail_sent(account)
-        # Ingest NEVER sets inbox membership from a view and NEVER reconciles: the URL hash leads the
-        # rendered list, so any view-based inference is unsafe. Membership (in and out) is owned only
-        # by set_inbox_truth(), fed by the confirmed #search/in:inbox page-through (/api/inbox-truth).
-        #
-        # ONE exception, add-only: Gmail's search index can lag its own Inbox label VIEW, so the in:inbox
-        # SEARCH that feeds set_inbox_truth sometimes omits a thread Gmail's Inbox still shows -- stranding a
-        # thread Bento archived but Gmail never did (a2862). A confirmed #inbox / #category render is Gmail's
-        # own word that these threads are in the inbox, so restore any such thread Bento stranded out of it.
-        self._restore_inbox_from_view(account, default_source, view, threads)
+        # Ingest NEVER sets inbox membership from a view and NEVER reconciles: the URL hash leads the rendered list.
+        # Membership is owned by set_inbox_truth(), fed by the confirmed in:inbox read (/api/inbox-truth). ONE
+        # exception, add-only: Gmail's search index can lag its own Inbox, stranding a thread Bento archived but
+        # Gmail never did (a2862). Only a row whose conversation Gmail itself labels as inbox may restore one: rows
+        # left over from Sent were read under #inbox, and brought archived mail back (a2904). Matched by message id
+        # too, so a re-keyed thread is still reached (a2876; see _restore_inbox_from_view).
+        vouched = [
+            msg
+            for raw, msg in zip(raw_messages, messages, strict=True)
+            if msg.source == "gmail" and raw.get("gmail_inbox") is True
+        ]
+        view_threads = {f"gmail:{m.source_thread_id}" for m in vouched if m.source_thread_id}
+        view_mids = {derive_message_id(account, m) for m in vouched}
+        self._restore_inbox_from_view(account, default_source, view, view_threads, view_mids)
         if stored:
             self._sync.note_ingest()
         # A read of this account's source finished (even storing nothing): record it for source health,
@@ -287,7 +324,22 @@ class SyncMixin(_Base):
         # extension triggers its quick freshness sweep only when new > 0, so a foreground tab
         # re-sending rows whose snippet/relative-date mutated no longer fires a sweep every few
         # seconds (the quick-sweep "burst").
-        return _json(200, {"stored": stored, "threads": len(threads), "new": new_rows}, origin)
+        # ``files_wanted``, when there are any, names the files whose contents the extension now fetches.
+        asks = {**self._store.files_wanted(messages), **self._lines_to_send_again(messages, observed_at)}
+        answer = {"stored": stored, "threads": len(threads), "new": new_rows, **asks}
+        return _json(200, answer, origin)
+
+    def _lines_to_send_again(self, messages: list[IngestMessage], observed_at: str | None) -> dict[str, list[str]]:
+        """``again``, when there are any: the chat list lines of this batch that Bento set aside. A tab sends a line
+        again only when it changes, or after a good while, so one that confirms his read mark would be late (a2985)."""
+        lines = {
+            str(m.source_message_id): f"{m.source}:{m.source_thread_id}"
+            for m in messages
+            if m.source in LINE_SOURCES and str(m.source_message_id).startswith("L")
+        }
+        aside = self._store.lines_not_taken(lines.values(), observed_at) if lines else set()
+        again = [line for line, thread_id in lines.items() if thread_id in aside]
+        return {"again": again} if again else {}
 
     def _reconcile(self, origin: str | None, body: bytes) -> Response:  # noqa: ARG002 — (origin, body) is the fixed handler signature
         """Reconcile one account's inbox from a COMPLETE paged scrape: the background sweep
@@ -317,31 +369,60 @@ class SyncMixin(_Base):
             return _json(200, {"applied": False, "skipped": "empty id set"}, origin)
         return None
 
-    def _messenger_inbox_sweep(self, account: str, authoritative: list[str], origin: str | None) -> Response:
-        """Drop any in-inbox Messenger thread absent from a COMPLETE Chats-list walk (a2795 A01). The store
-        guards the sweep on a per-account high-water mark (refuse a walk below the largest accepted minus a
-        margin, so a shrunk/stalled/second-tab partial walk can't drive it) AND on unread / recent-row /
-        recent-action, and logs the swept ids only (a conversation id is opaque, never message content)."""
-        result = self._store.messenger_sweep_if_authoritative(account, {f"messenger:{c}" for c in authoritative})
+    def _authoritative_inbox_sweep(  # noqa: PLR0913, PLR0917 -- one walk: (account, source) key it, the rest shape it
+        self,
+        account: str,
+        source: str,
+        authoritative: list[str],
+        floor: str | None,
+        complete: bool,
+        origin: str | None,
+        observed_at: str | None = None,
+    ) -> Response:
+        """Placement truth from a complete-list walk, for any source that declares ``placement.authoritative_sweep``
+        (a2795 A01, a2884 Messenger; a2892 generalized -- LinkedIn). Brings back any archived chat the walk shows is
+        back in the source's list, then drops any in-inbox thread the walk did not see -- gone at the source.
+        A ``complete`` walk reached the list's bottom, so it is authoritative over the WHOLE list and every unseen
+        thread is eligible regardless of age. A partial walk instead carries a ``floor`` (its deepest drawn instant)
+        that bounds the removal to what it covered, so a deep walk reaches chats deleted long ago without a
+        bottom-of-list read. The store guards the removal on a per-(account, source) high-water mark (refuse a walk
+        below the largest accepted minus a margin, so a shrunk/second-tab walk can't drive it) AND on unread /
+        recent-row / recent-action, and logs the swept ids only (a conversation id is opaque, never message
+        content)."""
+        result = self._store.sweep_if_authoritative(
+            account,
+            source,
+            {f"{source}:{c}" for c in authoritative},
+            floor=floor,
+            complete=complete,
+            observed_at=observed_at,
+        )
+        back = result.get("back", 0)
         if not result.get("applied"):
             log.info(
-                "messenger inbox sweep %s refused: a %d-conversation walk is below the high-water mark %s",
+                "%s inbox sweep %s: brought back %s, removal refused for a %d-conversation walk (high-water %s)",
+                source,
                 account,
+                back,
                 len(authoritative),
                 result.get("high_water"),
             )
-            return _json(200, {"applied": False, "skipped": result.get("skipped", "")}, origin)
+            return _json(200, {"applied": False, "back": back, "skipped": result.get("skipped", "")}, origin)
         raw_swept = result.get("swept")
         swept = raw_swept if isinstance(raw_swept, list) else []
         log.info(
-            "messenger inbox sweep %s: dropped %d thread(s) absent from a %d-conversation walk (high-water %s): %s",
+            "%s inbox sweep %s: brought back %s, dropped %d thread(s) absent from a %d-conversation walk"
+            " (floor=%s, high-water %s): %s",
+            source,
             account,
+            back,
             len(swept),
             len(authoritative),
+            "complete" if complete else ("bottom" if floor is None else "set"),
             result.get("high_water"),
             ", ".join(swept),
         )
-        return _json(200, {"applied": True, "removed": result.get("removed", 0)}, origin)
+        return _json(200, {"applied": True, "removed": result.get("removed", 0), "back": back}, origin)
 
     def _messenger_requests_reconcile(
         self, account: str, raw_classes: dict[object, object], complete: bool, origin: str | None
@@ -366,14 +447,20 @@ class SyncMixin(_Base):
         )
         return _json(200, {"applied": True, "set": result.get("set", 0), "cleared": len(cleared)}, origin)
 
-    def _linkedin_places(self, account: str, raw_places: object) -> None:
+    def _linkedin_places(self, account: str, raw_places: object, observed_at: str | None) -> None:
         """Follow the conversations a LinkedIn tab says were archived, or moved back to the inbox, on LinkedIn."""
         if not isinstance(raw_places, dict):
             return
         places = {f"linkedin:{cid}": place for cid, place in raw_places.items() if place in ("inbox", "away")}
-        back, out = self._store.set_linkedin_places(account, places)
+        back, out = self._store.set_linkedin_places(account, places, observed_at=observed_at)
         if back or out:
             log.info("linkedin places %s: %d back in the inbox, %d put away", account, back, out)
+
+    def _wake_for_moves_back(self, began: str) -> None:
+        """Have the extension act at once on a move back to the inbox that a read begun at ``began`` queued: until
+        then the source may hold the new message in its archive, and the next look at the queue is minutes away."""
+        if self._store.moves_back_since(began):
+            self._sync.poke_in(0.0)
 
     def _inbox_truth(self, origin: str | None, body: bytes) -> Response:  # noqa: C901, PLR0911 -- one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, messenger inbox sweep, messenger requests reconcile), each an early return
         """Authoritative inbox membership from a COMPLETE #search/in:inbox page-through. The sweep
@@ -390,7 +477,8 @@ class SyncMixin(_Base):
         # source keys the truth to the right id namespace (gmail:/slack:); Slack's backfill posts
         # source="slack", the Gmail sweep omits it and defaults to gmail. Only known sources are honoured.
         raw_source = parsed.get("source")
-        source = raw_source if raw_source in ("gmail", "slack", "messages", "messenger", "linkedin") else "gmail"
+        source = raw_source if isinstance(raw_source, str) and raw_source in SOURCES else "gmail"
+        placement = SOURCES[source].placement
         raw_ids = parsed.get("ids")
         ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
         complete = parsed.get("complete") is True
@@ -408,18 +496,31 @@ class SyncMixin(_Base):
             removals = False
         if not account:
             return _json(400, {"error": "account is required"}, origin)
+        observed_at = _read_began_at(parsed)
+        # A chat app draws its search results, archive and requests in the same column as its inbox. Only the inbox
+        # says what is in the inbox (a2985); the requests pages say who is in them, below.
+        view = _batch_view(parsed)
+        if view not in _INBOX_VIEWS and not (view == "requests" and "request_classes" in parsed):
+            log.info("inbox-truth rejected (%s): read from the %s view", source, view[:20])
+            return _json(200, {"applied": False, "skipped": "not an inbox view"}, origin)
         # Messenger A01: a COMPLETE Chats-list walk posts its whole conversation-id set so the server can
         # drop inbox threads Messenger no longer lists (archived / message-requests). ids carries nothing on
         # this post, so handle it before the id-based Gmail/Slack path below.
         raw_auth = parsed.get("authoritative_threads")
         authoritative = [t for t in raw_auth if isinstance(t, str)] if isinstance(raw_auth, list) else None
-        if authoritative and source == "messenger":
-            return self._messenger_inbox_sweep(account, authoritative, origin)
+        if authoritative and placement.authoritative_sweep:
+            # The walk's deepest drawn instant (epoch seconds -> ISO), bounding the removal to what it covered;
+            # None when the walk sent none (a bottom-of-list read, or an older client), which removes every
+            # unseen thread under the store's conservative two-walk gate instead (a2884).
+            walk_floor = _messages_removal_floor(parsed.get("floor"))
+            return self._authoritative_inbox_sweep(
+                account, source, authoritative, walk_floor, complete, origin, observed_at
+            )
         # Messenger M22: a /requests/ walk posts the class of each conversation it saw ({cid: 'request'|'spam'}).
         # The server sets those classes and, on a COMPLETE both-tab walk, clears the flag on any thread no longer
         # in Messenger's Requests, so a stale request/spam flag can't strand a conversation in that view.
         raw_rc = parsed.get("request_classes")
-        if isinstance(raw_rc, dict) and source == "messenger":
+        if isinstance(raw_rc, dict) and placement.message_requests:
             return self._messenger_requests_reconcile(account, raw_rc, complete, origin)
         if removals:
             guard = self._inbox_truth_full_pass_guard(complete, ids, account, origin)
@@ -429,8 +530,8 @@ class SyncMixin(_Base):
         # nothing new (spec §4.1: last_read is stamped for any finished read). Record it for source
         # health before the no-ids early return below; it never stores message rows, so stored is False.
         self._store.stamp_source_read(account, stored=False)
-        if source == "linkedin":
-            self._linkedin_places(account, parsed.get("places"))
+        if placement.per_thread_places:
+            self._linkedin_places(account, parsed.get("places"), observed_at)
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
         seen = {f"{source}:{i}" for i in ids}
@@ -439,14 +540,20 @@ class SyncMixin(_Base):
         # list and sends a removal floor, so only conversations newer than it are swept and older,
         # possibly virtualised ones are left alone.
         removals, floor = _resolve_chat_removal_floor(parsed, source, removals, self._truth_floor_for(account, source))
-        added, removed = self._store.set_inbox_truth(account, source, seen, floor=floor, remove=removals)
-        if removals and source == "gmail":
-            # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.
-            repushed, restored = self._store.repush_unapplied(account, seen, floor)
-            if repushed or restored:
-                log.info("inbox drift %s: %d re-queued, %d given back to the inbox", account, repushed, restored)
-            if repushed:
-                self._sync.poke()
+        # Gmail's own Inbox-FOLDER (fd) listing is the authoritative label index, so a thread it lists is in
+        # the inbox however old it is: let a folder-view ADD ignore the age floor (removal stays floored). A
+        # rendered #inbox/#category view keeps the floor -- a stale render must not drag old mail in (a2876).
+        began = datetime.now(UTC).isoformat()
+        added, removed = self._store.set_inbox_truth(
+            account,
+            source,
+            seen,
+            floor=floor,
+            remove=removals,
+            unfloored_adds=folder_view,
+            observed_at=observed_at,
+        )
+        self._wake_for_moves_back(began)
         log.info(
             "inbox-truth %s (%s): +%d into inbox, -%d out, from a %d-id %s sweep",
             account,
@@ -478,7 +585,7 @@ class SyncMixin(_Base):
                     rows.append((cid, r.get("unread") is True))
         if not rows:
             return _json(200, {"applied": True, "lit": 0, "cleared": 0}, origin)
-        lit, cleared = self._store.set_slack_unread(rows)
+        lit, cleared = self._store.set_slack_unread(rows, observed_at=_read_began_at(parsed))
         log.info("slack-unread: %d lit, %d cleared from a %d-conversation sidebar read", lit, cleared, len(rows))
         return _json(200, {"applied": True, "lit": lit, "cleared": cleared}, origin)
 
@@ -557,7 +664,12 @@ class SyncMixin(_Base):
             return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
         seen = {f"gmail:{i}" for i in ids}
         added, removed = self._store.set_label_truth(
-            account, "gmail", label_path, seen, floor=self._truth_floor_for(account, "gmail")
+            account,
+            "gmail",
+            label_path,
+            seen,
+            floor=self._truth_floor_for(account, "gmail"),
+            observed_at=_read_began_at(parsed),
         )
         log.info(
             "label-truth %s/%s: +%d, -%d, from a %d-id sweep",
@@ -617,7 +729,9 @@ class SyncMixin(_Base):
             return _json(400, {"error": "account and folders are required"}, origin)
         folders = {hex_id: names for hex_id, names in raw_folders.items() if isinstance(names, list)}
         floor = self._window_since_for(account)
-        changed, check = self._store.set_gmail_folders(account, folders, floor=floor)
+        changed, check = self._store.set_gmail_folders(
+            account, folders, floor=floor, observed_at=_read_began_at(parsed)
+        )
         here = [hex_id for hex_id, names in folders.items() if "Sent" in names] + _strings(parsed.get("here"))
         self._store.note_gmail_shown(here)
         log.info("gmail folders: %d change(s) from %d message(s), %d to check", changed, len(folders), len(check))
@@ -679,6 +793,7 @@ class SyncMixin(_Base):
         raw_messages: list[object],
         messages: list[IngestMessage],
         exclude_label: str = "",
+        observed_at: str | None = None,
     ) -> None:
         """Apply each message's optional ``source_labels`` list after it is upserted, so the
         message carries exactly the Bento labels its source labels resolve to. ``exclude_label`` is
@@ -695,11 +810,15 @@ class SyncMixin(_Base):
                 item for item in raw_labels if isinstance(item, str) and (not exclude_label or item != exclude_label)
             ]
             self._store.sync_message_source_labels(
-                derive_message_id(account, message), message.source, source_label_ids
+                derive_message_id(account, message), message.source, source_label_ids, observed_at=observed_at
             )
 
     def _ingest_gmail_user_labels(
-        self, account: str, raw_messages: list[object], messages: list[IngestMessage]
+        self,
+        account: str,
+        raw_messages: list[object],
+        messages: list[IngestMessage],
+        observed_at: str | None = None,
     ) -> None:
         """Apply the Gmail user-label ids ('^x_N') a full inbox read carried on each row
         (``gmail_user_label_ids``), so a label Scott adds or removes in Gmail shows in Bento. A row
@@ -709,7 +828,7 @@ class SyncMixin(_Base):
             for raw, message in zip(raw_messages, messages, strict=False)
             if isinstance(raw, dict) and isinstance(raw.get("gmail_user_label_ids"), list)
         }
-        changed = self._store.apply_gmail_user_labels(account, labels_by_message)
+        changed = self._store.apply_gmail_user_labels(account, labels_by_message, observed_at=observed_at)
         if changed:
             log.info("gmail labels: %d label change(s) from Gmail on %s", changed, account)
 

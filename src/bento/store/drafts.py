@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from bento.sources import SOURCES
+from bento.sources._contract import new_people_ids, new_phone_number
 
 from ._constants import _SEND_TOKEN_BYTES, SEND_REPORT_TIMEOUT
 from ._rows import failure_counts
@@ -73,6 +74,7 @@ class DraftsMixin(_Base):
         "subject",
         "body",
         "slack_channel",
+        "slack_conv_id",
         "reply_to_message_id",
     )
 
@@ -117,12 +119,15 @@ class DraftsMixin(_Base):
                 if existing is not None:
                     return existing
         with self._tx() as now:
+            taken = self._conn.execute("INSERT INTO draft_ids DEFAULT VALUES").lastrowid
+            self._conn.execute("DELETE FROM draft_ids")
             cur = self._conn.execute(
-                "INSERT INTO drafts (account, source, kind, thread_id, gmail_thread_id,"
+                "INSERT INTO drafts (id, account, source, kind, thread_id, gmail_thread_id,"
                 " slack_channel, slack_conv_id, to_addr, cc_addr, subject, body, reply_to_message_id,"
                 " state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
                 (
+                    taken,
                     account,
                     source,
                     kind,
@@ -263,11 +268,32 @@ class DraftsMixin(_Base):
             # well-formed but stale or forged picked id names nothing here, so refuse rather than send into the
             # void or the wrong conversation (S3b, gatehouse). A chat forward is a compose into the picked
             # target, so it is guarded the same way -- and here, not only at create, because a draft is
-            # PATCHable: a forward_to edited to a forged target after create must still be refused at send
-            # (a2850 S20, gatehouse #137). A reply is already anchored to the thread it answers, and the
-            # empty-id / channel-only cases stay with the descriptor's own guard above.
+            # PATCHable (a2850 S20, gatehouse #137). A reply is already anchored to the thread it answers, and
+            # the empty-id / channel-only cases stay with the descriptor's own guard above.
             tid = str(row["thread_id"])
-            if descriptor is not None and descriptor.requires_picker and row["kind"] in ("compose", "forward") and tid:
+            # People picked from the service's own people search have no conversation here yet: the extension
+            # writes only to the people with those ids, shown under the names Scott picked (a2869, a2937). Nor has
+            # a phone number he typed: the extension sends only once the service shows that number back (a2911).
+            people = new_people_ids(tid, descriptor.id) if descriptor is not None else None
+            picked = (
+                descriptor is not None
+                and row["kind"] == "compose"
+                and (
+                    (
+                        descriptor.picker_people_search
+                        and people is not None
+                        and (descriptor.picker_people_group or len(people) == 1)
+                    )
+                    or (descriptor.picker_new_from_number and new_phone_number(tid, descriptor.id) is not None)
+                )
+            )
+            if (
+                not picked
+                and descriptor is not None
+                and descriptor.requires_picker
+                and row["kind"] in ("compose", "forward")
+                and tid
+            ):
                 known = self._conn.execute(
                     "SELECT 1 FROM messages WHERE thread_id = ? AND source = ? LIMIT 1",
                     (tid, str(row["source"])),
@@ -284,7 +310,8 @@ class DraftsMixin(_Base):
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
         draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now.
         ``gmail_copy_held``: the copy as Bento last saved it, so the extension can tell it from anything else.
-        ``turn``: which hand-out this is, for the report to name."""
+        ``turn``: which hand-out this is, for the report to name. A Google Messages one also says how that
+        conversation was last listed, to find it by once it is archived or deleted there (a2916)."""
         with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT * FROM drafts WHERE state = 'queued' AND account = ? ORDER BY id ASC",
@@ -310,9 +337,10 @@ class DraftsMixin(_Base):
                 words = zip(("to", "cc", "subject", "body"), json.loads(copy["content"]), strict=True)
                 held = {"id": str(copy["gmail_id"]), "saved_ms": int(copy["saved_ms"]), **dict(words)}
             same = copy is not None and str(copy["content"]) == copied_words(row)
-            sends.append(
-                {**self._draft_dict(row), "turn": int(row["turn"]) + 1, "gmail_copy": same, "gmail_copy_held": held}
-            )
+            send = {**self._draft_dict(row), "turn": int(row["turn"]) + 1, "gmail_copy": same, "gmail_copy_held": held}
+            if self._messages_thread_id(send["thread_id"]) is not None:
+                send.update(self._messages_list_line(send["thread_id"]))
+            sends.append(send)
         return sends
 
     def complete_send(

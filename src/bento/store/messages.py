@@ -3,25 +3,31 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from bento.eml import IngestMessage, html_to_text, list_attachments, parse_date_utc, parse_eml
 from bento.emoji import demojize_to_unicode, normalize_reactions, predates_own_reaction, preserve_own_reactions
+from bento.sources import SOURCES
 
 from ._constants import (
-    _ACTIONS_IN_FLIGHT,
+    _ACTIONS_STANDING,
     _BODILESS_ACCOUNTS_SQL,
     _BODY_COLLISION_LIMIT,
     _BODY_MISS_LIMIT,
     _ENUM_PENDING_SQL_ACCOUNT,
     _ENUM_PENDING_SQL_ALL,
+    _LINE_COLLECTED,
+    _NEEDS_BODY,
     _SLACK_TO_HANDLE_RE,
+    _THREAD_BODILESS_SQL,
     _UNSUMMARISED_SQL,
     GMAIL_FOLDER_CHECK_MAX,
     GMAIL_GHOST_CHECK_MAX,
@@ -41,23 +47,55 @@ from ._rows import (
     _thread_hex_of,
     _thread_other_parties,
     _ts_utc,
+    adds_attachment,
     derive_message_id,
     forgets_shared_post,
     is_self_addressed,
 )
 from ._schema import _FTS_COLUMNS
 from ._search_index import index_message, is_indexed, unindex_message
+from ._search_reads import is_search_count
+from .intents import LINE_SOURCES, MARKING, Intent, read_began
 
 log = logging.getLogger("bento.store")
 
 
+class _OwnClick(NamedTuple):
+    """One of Scott's own reactions that a read may be too old to show."""
+
+    action_id: int
+    emoji: str
+    off: bool  # taken off, not put on
+
+
 #: A Google Messages list time precise to the minute or hour ("10:17 PM", "5 min", "Now"), not just a day.
 _CLOCK_OR_AGE_RE = re.compile(r":|\b(now|mins?|minutes?|hrs?|hours?)\b", re.IGNORECASE)
+#: A list time that is an age ("5m", "2 hr", "1w"): its unit's first letter, and how many seconds one is.
+_AGE_UNIT_RE = re.compile(r"\d+\s*([mhwy])", re.IGNORECASE)
+_AGE_UNIT_SECONDS = {"m": 60, "h": 3600, "w": 7 * 86400, "y": 366 * 86400}
+#: How many distinct phrases keep their platform search hits (search_hits). The table is transient
+#: UI state -- a re-run re-fills it -- so a handful of recent searches is plenty; older ones are evicted.
+_MAX_SEARCH_HIT_QUERIES = 50
 #: Messenger's own wording for something Scott sent that has no text, which carries no "You: " for the collector to
 #: read. Matched whole, so a contact's "You sent the wrong file" stays the contact's.
 _MESSENGER_OWN_NOTICE_RE = re.compile(
     r"You sent (?:an?|\d+) (?:photo|video|GIF|sticker|(?:voice|audio) message|attachment|file|link|location)s?\.?"
 )
+
+#: Google Messages' list line for a reaction, "\u200b❤️\u200b to “see you”", behind "Alex: " in a group.
+_REACTION_LINE_RE = re.compile("\u200b.*to\\s*“")
+
+
+def _list_time_error(label: str) -> int:
+    """How many seconds a Google Messages or Messenger list time can be off, either way: the collector rounds "2h" to
+    the top of an hour and "Mon" to midnight (a2925). A clock time or "now" is good to the minute, anything that isn't
+    an age to the day. A line with no label has the time of the message itself."""
+    if not label.strip():
+        return 0
+    if ":" in label or "now" in label.lower():
+        return 60
+    age = _AGE_UNIT_RE.match(label.strip())
+    return _AGE_UNIT_SECONDS[age.group(1).lower()] if age else 86400
 
 
 def _ts_seconds(value: str) -> float | None:
@@ -75,12 +113,58 @@ def _ts_seconds(value: str) -> float | None:
             return None
 
 
+#: A Google Messages list time that reads up to a minute late: "Now", or an age in minutes.
+_MINUTE_LABEL_RE = re.compile(r"(?P<now>(?:just )?now)|\d+\s*min(?:ute)?s?", re.IGNORECASE)
+
+
+def _steady_line_time(message: IngestMessage, line: tuple[str, str, str], existing: sqlite3.Row) -> str:
+    """The time to store for a Google Messages list line (its sender, words and time) read again. Its age is rounded,
+    so the same line can read a minute later than it did, never earlier than it was said: the earlier time stands
+    (a3023). "Now" on a line he has read may be the same words said again, and keeps its own time, which is what makes
+    it news."""
+    stored = str(existing["ts_utc"])
+    label = _MINUTE_LABEL_RE.fullmatch(message.date.strip())
+    may_be_news = label is None or (label["now"] is not None and not existing["unread"])
+    if may_be_news or line[:2] != (existing["from_address"], existing["snippet"]) or not (line[2] and stored):
+        return line[2]
+    drift = datetime.fromisoformat(line[2]) - datetime.fromisoformat(stored)
+    return stored if timedelta(0) < drift <= timedelta(minutes=1) else line[2]
+
+
+def _follows_line(newer: tuple[str, str, str, str], line: sqlite3.Row) -> bool:
+    """Whether an incoming Google Messages list line (its sender, words, time and time label) is another text than the
+    stored ``line``, said after it. The same words are the same text read again, unless their times are further apart
+    than an hour and than both labels can be off. Other words that much earlier are an older text, which the list goes
+    back to when the latest one is deleted."""
+    _, words, newer_at, label = newer
+    new, stored = _ts_seconds(newer_at), _ts_seconds(str(line["ts_utc"]))
+    later = new - stored if new is not None and stored is not None else 0.0
+    unsure = max(3600, _list_time_error(label) + _list_time_error(str(line["date_raw"])))
+    if "".join(words.split()) == "".join(str(line["snippet"]).split()):
+        return later > unsure
+    return later >= -unsure
+
+
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
     _Base = StoreProtocol
 else:
     _Base = object
+
+
+def _body_to_fetch(row: sqlite3.Row) -> dict[str, str]:
+    """One message as the extension needs it to fetch its source. ``message_id`` is the DB key ("gmail:<hex>"),
+    used to report the body back. The om permmsgid needs the BARE legacy hex, so that goes separately: the
+    extension must key the per-message fetch on this id, NOT the thread hex (keying on the thread returns the
+    thread's first message for every row -- the duplicated-body bug)."""
+    thread_id, mid = str(row["thread_id"]), str(row["message_id"])
+    return {
+        "account": str(row["account"]),
+        "message_id": mid,
+        "message_hex": mid.split(":", 1)[1] if ":" in mid else mid,
+        "thread_hex": thread_id.split("gmail:", 1)[1] if "gmail:" in thread_id else thread_id,
+    }
 
 
 class MessagesMixin(_Base):
@@ -211,8 +295,10 @@ class MessagesMixin(_Base):
         ):
             to_line = _keep(projected.to, existing, "to_line")
             own = projected.from_address == "self" or _MESSENGER_OWN_NOTICE_RE.fullmatch(message.snippet)
+            # With no name read, the chat's own stands in, but never the "me" a received line is addressed to (a3005).
+            known = (to_line, str(existing["from_name"]) if existing is not None else "")
             return (
-                "me" if own else projected.from_name or to_line,
+                "me" if own else projected.from_name or next((n for n in known if n not in ("", "me")), ""),
                 "self" if own else projected.from_address,
                 to_line,
                 _keep(projected.date, existing, "date_raw"),
@@ -322,15 +408,53 @@ class MessagesMixin(_Base):
             log.warning("messages ingest refused for one thread: %d bubble(s) belong to another", int(row["n"]))
         return {str(row["tid"]) for row in rows}
 
-    def upsert_messages(  # noqa: C901, PLR0912, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
-        self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape"
+    def upsert_messages(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
+        self,
+        account: str,
+        messages: list[IngestMessage],
+        reason: str = "inbox-scrape",
+        search_query: str = "",
+        *,
+        observed_at: str | None = None,
+        view: str = "",
     ) -> tuple[int, set[str], int]:
         """Store (or replace) each message. Returns ``(count stored, set of thread ids touched,
         count of brand-new messages)``. Idempotent: re-ingesting the same message overwrites it.
         ``reason`` records why in_inbox is at its value for any row whose membership this call
-        changes, so a later reconcile bug can be undone surgically."""
+        changes, so a later reconcile bug can be undone surgically.
+
+        ``observed_at`` is when the read of the site began, and ``view`` what it was a read of: what Scott did in
+        Bento stands until a later read confirms it (see ``intents``), and a list of search results never says
+        whether a stored message is read.
+
+        ``search_query`` names the exact phrase a platform's OWN search returned this batch for (B9);
+        when set, every message stored here is recorded as a hit for that phrase (see search_hits),
+        so ``search_threads`` lists it even when Bento holds only its preview and local FTS can't
+        re-match a phrase buried deep in the body. A chunked search posts several batches under the
+        one phrase, so hits ACCUMULATE (no wipe per batch) and a re-run refreshes them."""
+        # A Messenger search count is never a title: the line stands in, or nothing, which keeps the stored one (a2980).
+        messages = [
+            replace(m, subject="" if is_search_count(m.snippet) else m.snippet)
+            if m.source == "messenger" and is_search_count(m.subject)
+            else m
+            for m in messages
+        ]
+        # Nor is it a recipient: with none, the stored one stays (a2967).
+        messages = [replace(m, to="") if m.source == "messenger" and is_search_count(m.to) else m for m in messages]
+        # Nor a sender, whom an open chat's message names in both fields (a3005).
+        messages = [
+            replace(
+                m,
+                from_name="" if is_search_count(m.from_name) else m.from_name,
+                from_address="" if is_search_count(m.from_address) else m.from_address,
+            )
+            if m.source == "messenger"
+            else m
+            for m in messages
+        ]
         threads: set[str] = set()
         spoke: set[str] = set()  # threads where a message of Scott's own is stored for the first time in this batch
+        filed: set[str] = set()  # threads where a stored message turned out to carry files -> re-sent likewise
         departed: set[str] = set()  # threads a re-threaded message LEFT this batch -> re-sent on the next delta
         new_count = 0
         # Scott's own profile name (from his sent Gmail), read before the lock since self_identity() takes it.
@@ -344,7 +468,12 @@ class MessagesMixin(_Base):
         batch_nonself: set[str] = set()
         if self_name:
             for m in messages:
-                if m.source != "messenger" or m.from_address == "self" or (m.source_message_id or "").startswith("L"):
+                # Nor is a search hit ("S"), which names no sender (a2979).
+                if (
+                    m.source != "messenger"
+                    or m.from_address == "self"
+                    or (m.source_message_id or "").startswith(("L", "S"))
+                ):
                     continue
                 batch_nonself.add(
                     f"messenger:{m.source_thread_id}" if m.source_thread_id else derive_message_id(account, m)
@@ -429,6 +558,7 @@ class MessagesMixin(_Base):
                     for row in self._conn.execute(
                         "SELECT DISTINCT t.tid AS tid FROM _ingest_tids t JOIN messages m ON m.thread_id = t.tid"
                         " WHERE m.from_address != 'self' AND m.message_id NOT LIKE 'messenger:L%'"
+                        " AND m.message_id NOT LIKE 'messenger:S%'"
                     ):
                         stored_nonself_threads.add(str(row["tid"]))
                 for row in self._conn.execute(
@@ -443,10 +573,24 @@ class MessagesMixin(_Base):
                 log.warning("messenger pictures not kept: the picture store is full")
             misfiled = self._misfiled_messages_threads_locked(account, messages)
             own_texts = self._own_text_threads_locked(messages, text_self_name) if text_self_name else set()
-            marked = self._read_marks_to_keep_locked()
-            summary_reads = self._messenger_summary_reads_to_keep_locked()
-            clicked = self._own_reactions_on_their_way_locked()
+            began = read_began(observed_at)
+            if view != "search":
+                self._confirm_marks_locked(began, messages)
+            marks = self._intents_locked(began, MARKING)
+            marked = {tid for tid, mark in marks.items() if mark.holds}
+            put_away_since = self._put_away_since_locked(began, "messages")
+            # Messenger's Chats list can keep a group chat's line bold after the chat was read there, so a read holds
+            # the line he read for as long as Messenger hasn't shown it read (a2873). Bold after that, he marked the
+            # chat unread there (a3009).
+            summary_reads = {
+                tid
+                for tid, mark in marks.items()
+                if tid.startswith("messenger:") and mark.action == "read" and not mark.seen
+            }
+            clicked = self._own_reactions_standing_locked(began)
+            seen_reacts: set[int] = set()
             stored = 0
+            search_hit_ids: list[str] = []  # message ids to record as platform search hits (when search_query set)
             for message in messages:
                 message_id = derive_message_id(account, message)
                 thread_id = f"{message.source}:{message.source_thread_id}" if message.source_thread_id else message_id
@@ -454,6 +598,13 @@ class MessagesMixin(_Base):
                     continue  # this thread's batch collides with another thread's bubbles -> drop it whole
                 stored += 1
                 threads.add(thread_id)
+                is_line = message.source in LINE_SOURCES and str(message.source_message_id).startswith("L")
+                if is_line and observed_at and view != "search":
+                    if began < self._line_read.get(thread_id, ""):
+                        continue  # an older look at the list than the one Bento has gone by since
+                    self._line_read[thread_id] = began
+                if search_query:
+                    search_hit_ids.append(message_id)
                 projected = _project(message)
                 # A re-scrape can arrive thinner than what we already hold (e.g. the
                 # extension's "show original" fetch failed this time, so eml and the
@@ -463,8 +614,8 @@ class MessagesMixin(_Base):
                 existing = self._conn.execute(
                     "SELECT thread_id, from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox, unread,"
-                    " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
-                    " expected_count, received_at, photos, request, e2ee, reply_to, media"
+                    " inbox_reason, inbox_changed_at, archived_at, reactions, chip, permalink, avatar_url,"
+                    " expected_count, received_at, photos, request, e2ee, reply_to, media, files"
                     " FROM messages WHERE message_id = ?",
                     (message_id,),
                 ).fetchone()
@@ -496,12 +647,16 @@ class MessagesMixin(_Base):
                 # stored value. A thinner re-scrape that never inspected the reaction area preserves the stored
                 # set, like the other fields (batch 11).
                 reactions = normalize_reactions(projected.reactions)
-                if existing is not None and any(
-                    predates_own_reaction(reactions, str(existing["reactions"]), emoji, remove)
-                    for emoji, remove in clicked.get(message_id, ())
-                ):
-                    reactions = str(existing["reactions"])  # read before his own click: a later read settles it
-                elif not reactions and existing is not None and not message.reactions_read:
+                own_clicks = clicked.get(message_id, ()) if existing is not None else ()
+                without_his = existing is not None and any(
+                    predates_own_reaction(reactions, str(existing["reactions"]), click.emoji, click.off)
+                    for click in own_clicks
+                )
+                says_reactions = bool(reactions) or message.reactions_read
+                if says_reactions and not without_his:
+                    seen_reacts |= {click.action_id for click in own_clicks}
+                # A read without his own click leaves them as they are too: a later one settles it.
+                if existing is not None and (without_his or not says_reactions):
                     reactions = str(existing["reactions"])
                 elif (
                     reactions
@@ -575,12 +730,32 @@ class MessagesMixin(_Base):
                 # archived until a genuinely new self message re-surfaces it (a2813).
                 self_msg = is_self_addressed(message.source, from_address, account, to_line)
                 row_kind = (message.source_message_id or "")[:1] if message.source in ("messages", "messenger") else ""
+                # A list line's rough time can read as either side of the chat's archive, so the line is dated by what
+                # it says: one that still says what was archived is no news to anything below, and a new one is.
+                archive = ""
+                if row_kind == "L" and message.source == "messages" and existing is not None:
+                    ts_utc = _steady_line_time(message, (from_address, snippet, ts_utc), existing)
+                if row_kind == "L" and (
+                    existing is None or (str(existing["archived_at"]) and not int(existing["in_inbox"]))
+                ):
+                    ts_utc, archive = self._date_list_line_locked(
+                        message, thread_id, (from_address, snippet, ts_utc), afresh=existing is None
+                    )
                 # In Google Messages and Messenger only the list row ("L…") says a note-to-self is new: it is rewritten
                 # when a new line is said. A bubble ("M…") is that line's stored copy or collected history,
-                # so it never surfaces the thread, or old notes would flood the inbox (a2819). The list's rough
-                # time can't tell a note repeated word for word from the same one, so that surfaces once.
-                surfaces = self_msg and (
-                    row_kind != "M" if existing is None else row_kind == "L" and snippet != str(existing["snippet"])
+                # so it never surfaces the thread, or old notes would flood the inbox (a2819). Nor does a search hit
+                # ("S…"), an old message by nature (a2979). The list's rough time can't tell a note repeated word for
+                # word from the same one, so that surfaces once.
+                surfaces = (
+                    self_msg
+                    and not archive
+                    and thread_id not in put_away_since
+                    and (
+                        row_kind not in ("M", "S")
+                        if existing is None
+                        else (row_kind == "L" and snippet != str(existing["snippet"]))
+                        or (message.source == "slack" and self._late_self_note_locked(message_id, existing, ts_utc))
+                    )
                 )
                 # Inbox membership is otherwise NEVER inferred from a scrape's view. Gmail updates the
                 # URL hash before the rendered list catches up, so a system-folder / All-Mail / label
@@ -601,11 +776,9 @@ class MessagesMixin(_Base):
                 )
                 if became_self_addressed:
                     in_inbox = 1
-                # A Sponsored LinkedIn row is an ad, never an inbox conversation: force it out and keep it
-                # out, even if a prior state (or the truth sweep) had it in the inbox (item 7, a2820).
-                sponsored = message.source == "linkedin" and chip == "Sponsored"
-                if sponsored:
-                    in_inbox = 0
+                # A Sponsored LinkedIn row (InMail) follows LinkedIn's own placement like any other
+                # conversation and keeps its 'Sponsored' chip; it is NOT forced out of the inbox (a2883,
+                # which undoes a2820's ad force-out -- LinkedIn itself shows a Sponsored InMail in Focused).
                 # Stamp the reason/time only when membership actually changes (or on a new row);
                 # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
                 prev_inbox = int(existing["in_inbox"]) if existing is not None else None
@@ -614,8 +787,6 @@ class MessagesMixin(_Base):
                         inbox_reason = "self-note"  # a2813: a new self message
                     elif became_self_addressed:
                         inbox_reason = "self-addressed"  # batch 13: an existing row that just became self-addressed
-                    elif sponsored:
-                        inbox_reason = "sponsored"  # a2820: a LinkedIn ad is never an inbox conversation
                     else:
                         inbox_reason = reason
                     inbox_changed_at = received_at
@@ -625,13 +796,19 @@ class MessagesMixin(_Base):
                 # A self message re-surfaces unread like a received one: a brand-new self row ingests
                 # unread (the source shows Scott's own send as read), and a re-scrape keeps the stored
                 # read state so reading it in Bento sticks rather than being reset to the source's.
-                if existing is None and from_address == "self":
+                if existing is None and from_address == "self" and row_kind != "S":
                     spoke.add(thread_id)
-                if self_msg:
+                settled = self._unread_without_the_read_locked(message, existing, view, marks.get(thread_id), thread_id)
+                # A self note only now recognised (its stored row was read, out of the inbox) surfaces unread like a
+                # received one (a2813/a2909), even when this read carries no unread flag of its own -- so the stored
+                # read flag must not hold it read (a3038). The self-note branch below owns that case.
+                if settled is not None and not (self_msg and surfaces):
+                    unread = settled
+                elif self_msg:
                     unread = 1 if surfaces else int(existing["unread"]) if existing is not None else 0
                 elif existing is not None and (
-                    # What was read may be older than a mark he just made in Bento, so a message Bento already holds
-                    # keeps its mark. A list ("L") row stands for the latest line, so only while it is still that line.
+                    # A mark he made in Bento holds on the messages Bento has (see ``intents``). A list ("L") row
+                    # stands for the latest line, so only while it is still that line.
                     (
                         thread_id in marked
                         and (
@@ -639,12 +816,10 @@ class MessagesMixin(_Base):
                             or self._summary_row_stands_for_read_line(message, ts_utc, snippet, existing)
                         )
                     )
-                    # a2873: Messenger's Chats list keeps a group chat's SUMMARY ("L") row bold even after a mark-read
-                    # mirror has landed, so once that read falls out of `marked` the next scrape would re-light it --
-                    # the thread's one remaining unread row. A landed Bento read still holds the L row read for the
-                    # line it was made on, until a genuinely newer line arrives or Scott marks the chat unread again.
+                    # Until a genuinely newer line arrives or Scott marks the chat unread, here or there.
                     or (
-                        thread_id in summary_reads
+                        message.unread
+                        and thread_id in summary_reads
                         and self._summary_row_stands_for_read_line(message, ts_utc, snippet, existing)
                     )
                 ):
@@ -657,14 +832,15 @@ class MessagesMixin(_Base):
                 row_received_at = received_at
                 if existing is not None and message.source in ("messages", "messenger", "linkedin"):
                     row_received_at = str(existing["received_at"]) or received_at
+                elif archive:
+                    row_received_at = archive  # the line's time when the site shows none (a2925)
                 # Photos (Messages step 3): write each image's bytes to the media table and keep
                 # {id,mime} refs on the row. Preserve-on-empty like every other field -- a re-scrape
                 # that carried no photos (a list row, or the capture failed this time) keeps the refs
                 # an earlier open-conversation scrape stored. The bytes are never logged.
                 photos_json = self._store_photos_locked(() if pictures_full else message.photos)
                 if message.avatar and message.source == "messenger" and message.source_thread_id:
-                    is_chat = str(message.source_message_id).startswith("L")
-                    self._store_face_locked(thread_id, "" if is_chat else message.from_name, message.avatar)
+                    self._store_face_locked(thread_id, "" if is_line else message.from_name, message.avatar)
                 if not photos_json and existing is not None:
                     photos_json = str(existing["photos"] or "")
                 # The request flag is sticky: a later scrape that doesn't know it (the open thread, the
@@ -682,6 +858,15 @@ class MessagesMixin(_Base):
                 # A bubble read before its card drew names the kind alone; that never replaces a stored link.
                 if existing is not None and not any(item["url"] or item["title"] for item in message.media):
                     media = str(existing["media"] or "") or media
+                # Files are kept the same way: the page's own scrape and a search may not name them.
+                files = json.dumps(message.files, ensure_ascii=False) if message.files else ""
+                if existing is not None and files != str(existing["files"]):
+                    if files:
+                        filed.add(thread_id)
+                    files = files or str(existing["files"])
+                # An incoming line whose words weren't read stands for the one stored.
+                if message.source == "messages" and row_kind == "L" and (from_address == "self" or message.snippet):
+                    self._keep_replaced_text_locked(thread_id, (from_address, snippet, ts_utc, date_raw), received_at)
                 self._conn.execute(
                     """
                     INSERT INTO messages (
@@ -689,8 +874,8 @@ class MessagesMixin(_Base):
                         to_line, subject, date_raw, snippet, body_text, body_html,
                         eml, received_at, ts_utc, in_inbox, inbox_reason, inbox_changed_at, unread,
                         reactions, chip, permalink, avatar_url, expected_count, photos, request, e2ee, reply_to,
-                        media, sms
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        media, sms, files
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(message_id) DO UPDATE SET
                         thread_id=excluded.thread_id, source=excluded.source,
                         account=excluded.account,
@@ -713,7 +898,8 @@ class MessagesMixin(_Base):
                         e2ee=excluded.e2ee,
                         reply_to=excluded.reply_to,
                         media=excluded.media,
-                        sms=excluded.sms
+                        sms=excluded.sms,
+                        files=excluded.files
                     """,
                     (
                         message_id,
@@ -746,6 +932,7 @@ class MessagesMixin(_Base):
                         reply_to,
                         media,
                         int(message.sms),
+                        files,
                     ),
                 )
                 # Most of a scrape is messages Bento already holds unchanged: their index row stands.
@@ -772,10 +959,15 @@ class MessagesMixin(_Base):
                             (thread_id, f"{message.source}:L%", message_id),
                         ).fetchall()
                     ]
+                    if existing is None:
+                        self._carry_over_list_line_locked(message_id, thread_id, stale_ids)
+                        if archive or SOURCES[message.source].placement.per_thread_places:
+                            self._keep_archived_locked(message_id, thread_id)
                     for stale_id in stale_ids:
                         self._delete_message_rows_locked(stale_id)
                 self._collapse_derived_duplicates(message, account, from_address, subject)
                 self._drop_superseded_bubble_locked(message, message_id, thread_id)
+                self._drop_linkedin_thin_copy_locked(message_id)
                 # Only when this thread actually carries a fallback bubble (this batch or already stored) can a
                 # pending/sent twin exist to collapse; skip the candidate lookup for every other bubble.
                 if thread_id in twinnable_threads:
@@ -789,15 +981,18 @@ class MessagesMixin(_Base):
             # batch, so the order bubbles arrive in never matters (a self reply and the incoming it answers
             # land together). A thread's unread rolls up as MAX over its messages, so an older incoming bubble
             # keeps it lit even after Scott replies (rule 1) or reads it in Messenger (rule 2); this clears it.
-            for touched in threads:
+            self._confirm_ids_locked(began, seen_reacts)
+            marked_unread = {tid for tid in marked if marks[tid].action == "unread"}  # Messenger doesn't show it yet
+            for touched in threads - marked_unread if view != "search" else ():
                 if touched.startswith("messenger:"):
                     self._clear_messenger_thread_read_locked(touched, touched in spoke)
+            filed |= {tid for tid in threads if self._drop_collected_texts_locked(tid)}
             # Re-send each thread a message was re-homed OUT of (excluding any it merely moved WITHIN -- those
             # are in `threads` and already re-sent with a fresh row), so a client drops the departed row from
             # that thread's cached detail rather than keeping the contaminated copy; a thread emptied by the move
             # is tombstoned instead (a2795).
-            for left in departed - threads:
-                self._mark_thread_departed_locked(left, account)
+            for changed in (departed - threads) | filed:
+                self._mark_thread_departed_locked(changed, account)
             # A thread that just received a message is alive again: drop any tombstone so the feed stops
             # reporting it gone (a re-homed message resurrecting its target, or a re-ingest after a repair).
             self._conn.executemany("DELETE FROM thread_tombstones WHERE thread_id = ?", [(t,) for t in threads])
@@ -805,36 +1000,229 @@ class MessagesMixin(_Base):
             if any(tid.startswith(("slack:C", "slack:G")) for tid in threads):
                 self._fold_split_slack_groups_locked()
             self._wake_snoozes_locked(threads)
+            # A note to himself is in the inbox from here on, before any inbox read (see ``surfaces``).
+            self._cancel_overtaken_archives_locked(self._chats_back_before_archive_locked(), received_at)
+            self._untrash_returned_chats_locked()
+            if search_query and search_hit_ids:
+                self._record_search_hits_locked(search_query, search_hit_ids)
+            self._fold_search_hits_locked(threads)
         return stored, threads, new_count
 
-    def _read_marks_to_keep_locked(self) -> set[str]:
-        """The threads whose read mark in Bento outranks what a site shows: those just marked (see
-        ``_mid_change_locked``), and the texts and Messenger chats whose last mark stayed in Bento, since the site
-        never hears of that one. A Messenger read made on open (a2859) or with the mirror off settles as 'local' and
-        is never driven back to the site, so the site keeps showing the chat unread; without this the very next list
-        scrape would re-light it. The caller holds the lock."""
-        latest = self._conn.execute(
-            "SELECT thread_id, state, MAX(id) FROM actions WHERE action IN ('read', 'unread')"
-            " AND state != 'undone' AND (thread_id LIKE 'messages:%' OR thread_id LIKE 'messenger:%')"
-            " GROUP BY thread_id"
-        )
-        only_here = {str(row["thread_id"]) for row in latest if str(row["state"]) == "local"}
-        gmail = {tid for tid in self._mid_change_locked("read", "unread") if tid.startswith("gmail:")}
-        return only_here | gmail | self._mid_change_locked("read", "unread", landed=False)
+    def _fold_search_hits_locked(self, threads: set[str]) -> None:
+        """Drop each Messenger search hit ("S…") of these threads that Bento also holds as the message itself ("M…"), in
+        favour of that message. A hit carries the words around the match as the results drew them, cut at either end,
+        and no id of the message's own, so the words and whether Scott said them are what tells (a2979). The caller
+        holds the lock and will commit."""
+        for hit in self._conn.execute(
+            "SELECT message_id, thread_id, from_address, body_text FROM messages"
+            " WHERE message_id >= 'messenger:S' AND message_id < 'messenger:T'"
+            " AND thread_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(t for t in threads if t.startswith("messenger:"))),),
+        ).fetchall():
+            drawn = " ".join(str(hit["body_text"]).split())
+            words = drawn.strip("….")
+            cut = drawn.startswith(("…", "..."))  # or a short hit would pass for any message with its words in it
+            for real in self._conn.execute(
+                "SELECT message_id, body_text FROM messages WHERE thread_id = ? AND message_id LIKE 'messenger:M%'"
+                " AND (from_address = 'self') = (? = 'self') ORDER BY ts_utc",
+                (hit["thread_id"], hit["from_address"]),
+            ).fetchall():
+                held = " ".join(str(real["body_text"]).split())
+                if words in held if cut else held.startswith(words):
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO search_hits (query, message_id, found_at)"
+                        " SELECT query, ?, found_at FROM search_hits WHERE message_id = ?",
+                        (real["message_id"], hit["message_id"]),
+                    )
+                    self._conn.execute("DELETE FROM search_hits WHERE message_id = ?", (hit["message_id"],))
+                    self._delete_message_rows_locked(str(hit["message_id"]))
+                    break
 
-    def _messenger_summary_reads_to_keep_locked(self) -> set[str]:
-        """Messenger threads whose latest read/unread mark in Bento is a READ, landed or not (a2873). Unlike a
-        bubble, a Messenger chat's list SUMMARY row ("L", one per conversation) stays bold on Messenger's own Chats
-        list even after a mark-read mirror has applied; once that read has landed the thread drops out of
-        ``_read_marks_to_keep_locked`` and the next list scrape re-lights the L row -- the thread's one remaining
-        unread row. Keeping the thread here holds that L row read (the caller bounds it to an unchanged preview, and
-        never applies it to a bubble) until a genuinely newer line arrives or Scott marks the chat unread again. The
-        caller holds the lock."""
-        latest = self._conn.execute(
-            "SELECT thread_id, action, MAX(id) FROM actions WHERE action IN ('read', 'unread')"
-            " AND state != 'undone' AND thread_id LIKE 'messenger:%' GROUP BY thread_id"
+    def _record_search_hits_locked(self, query: str, message_ids: list[str]) -> None:
+        """Record each message a platform's own search returned for ``query`` as a hit for that phrase,
+        so ``search_threads`` lists it regardless of what Bento locally holds of its body. Accumulates
+        (a chunked search posts several batches under the one phrase) and refreshes ``found_at`` on a
+        re-run, then evicts all but the most recent ``_MAX_SEARCH_HIT_QUERIES`` phrases. The phrase is
+        Scott's own search text, never logged. Caller holds the lock."""
+        phrase = query.strip()
+        if not phrase:
+            return
+        now = datetime.now(UTC).isoformat()
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO search_hits (query, message_id, found_at) VALUES (?, ?, ?)",
+            [(phrase, mid, now) for mid in message_ids],
         )
-        return {str(row["thread_id"]) for row in latest if str(row["action"]) == "read"}
+        self._conn.execute(
+            "DELETE FROM search_hits WHERE query NOT IN ("
+            " SELECT query FROM search_hits GROUP BY query ORDER BY MAX(found_at) DESC LIMIT ?)",
+            (_MAX_SEARCH_HIT_QUERIES,),
+        )
+
+    def _keep_replaced_text_locked(self, thread_id: str, newer: tuple[str, str, str, str], now: str) -> None:
+        """Keep the incoming text a Google Messages list line stands for, now that the line ``newer`` (its sender,
+        words, time and the list's label for that time) is about to take its place. The list shows only a chat's latest
+        line, so a text not collected from the open chat yet has no other copy, and Scott's reply (a2946) or the next
+        incoming text (a2950) lost it. It is stored like a bubble: out of the inbox and read, as the list line holds
+        the chat's place there and its unread mark. A reaction is no text. The caller holds the lock."""
+        from_address, _, newer_at, _ = newer
+        cid = thread_id.removeprefix("messages:")
+        for line in self._conn.execute(
+            "SELECT message_id, snippet, date_raw, ts_utc FROM messages WHERE message_id >= ? AND message_id < ?"
+            " AND +thread_id = ? AND from_address <> 'self' AND snippet <> ''",
+            (f"messages:L{cid}_", f"messages:L{cid}`", thread_id),
+        ).fetchall():
+            if _REACTION_LINE_RE.search(str(line["snippet"])) or self._line_collected_locked(line):
+                continue
+            if from_address != "self" and not _follows_line(newer, line):
+                continue
+            # Its time was rounded, perhaps to that of the newer line or later.
+            before_newer = datetime.fromisoformat(newer_at or now) - timedelta(milliseconds=1)
+            said_at = min(str(line["ts_utc"]) or now, before_newer.isoformat())
+            mark = hashlib.sha256(f"{said_at}\x1f{line['snippet']}".encode()).hexdigest()[:12]
+            kept_id = f"messages:M{cid}_~line_{mark}"
+            self._conn.execute(
+                "INSERT OR IGNORE INTO messages (message_id, received_at, ts_utc, in_inbox, unread, inbox_reason,"
+                " inbox_changed_at, thread_id, source, account, from_name, from_address, to_line, subject, date_raw,"
+                " snippet, body_text, body_html, eml, chip, permalink, avatar_url, archived_at, sms)"
+                " SELECT ?1, ?2, ?3, 0, 0, 'list-line', ?2, thread_id, source, account, from_name, from_address,"
+                " to_line, subject, date_raw, snippet, body_text, body_html, eml, chip, permalink, avatar_url,"
+                " archived_at, sms FROM messages WHERE message_id = ?4",
+                (kept_id, now, said_at, str(line["message_id"])),
+            )
+            if self._fts:
+                index_message(self._conn, kept_id)
+
+    def _drop_collected_texts_locked(self, thread_id: str) -> bool:
+        """Take out each text kept by ``_keep_replaced_text_locked`` that the thread now also holds as the real message.
+        Returns whether any went. The caller holds the lock."""
+        if not thread_id.startswith("messages:"):
+            return False
+        prefix = f"messages:M{thread_id.removeprefix('messages:')}_~line"
+        collected = [
+            str(kept["message_id"])
+            for kept in self._conn.execute(
+                "SELECT message_id, date_raw FROM messages WHERE message_id >= ? AND message_id < ?",
+                (f"{prefix}_", f"{prefix}`"),
+            ).fetchall()
+            if self._line_collected_locked(kept)
+        ]
+        for message_id in collected:
+            self._delete_message_rows_locked(message_id)
+        return bool(collected)
+
+    def _line_collected_locked(self, line: sqlite3.Row) -> bool:
+        """Whether the text of a list line, or one kept from it, is stored as a real message too. The caller holds the
+        lock."""
+        window = max(3600, _list_time_error(str(line["date_raw"]))) / 86400
+        return (
+            self._conn.execute(_LINE_COLLECTED, {"line": line["message_id"], "window": window}).fetchone() is not None
+        )
+
+    def _carry_over_list_line_locked(self, message_id: str, thread_id: str, replaced: list[str]) -> None:
+        """Give a list line stored under a new id what was put on the chat's old line, about to be deleted: its labels,
+        Trash included, or a deleted chat Bento has no messages of turned up in Archived (a2928). An action that can
+        still be undone or refused is then about the new line too. The caller holds the lock."""
+        self._conn.execute(
+            "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+            " SELECT ?, label_id FROM message_labels WHERE message_id IN (SELECT value FROM json_each(?))",
+            (message_id, json.dumps(replaced)),
+        )
+        self._conn.executemany(
+            "UPDATE actions SET undo = replace(undo, ?1, ?2), prior = replace(prior, ?1, ?2)"
+            " WHERE thread_id = ?3 AND state IN ('queued', 'sent', 'local')",
+            [(json.dumps(old), json.dumps(message_id), thread_id) for old in replaced],
+        )
+
+    def _keep_archived_locked(self, message_id: str, thread_id: str) -> None:
+        """Keep an archived conversation archived when its list line is stored under a new id, which happens each time
+        its words or its time are read differently: without the archive's stamp the line counted as new, and the whole
+        chat came back seconds after the archive (a2914). Only a line no newer than the archive takes the stamp, so a
+        new message still brings the chat back. A Messages or Messenger line's time is too coarse for that alone, so
+        the caller has ``_date_list_line_locked`` date the line first (a2925). The caller holds the lock."""
+        self._conn.execute(
+            "UPDATE messages SET (archived_at, inbox_reason, inbox_changed_at) ="
+            " (SELECT archived_at, inbox_reason, inbox_changed_at FROM messages"
+            "  WHERE thread_id = ?1 AND message_id <> ?2 ORDER BY archived_at DESC LIMIT 1)"
+            " WHERE message_id = ?2 AND in_inbox = 0 AND COALESCE(NULLIF(ts_utc, ''), received_at) <="
+            " (SELECT MAX(archived_at) FROM messages WHERE thread_id = ?1 AND message_id <> ?2)",
+            (thread_id, message_id),
+        )
+
+    def _date_list_line_locked(
+        self, message: IngestMessage, thread_id: str, line: tuple[str, str, str], *, afresh: bool
+    ) -> tuple[str, str]:
+        """The time to store for a Google Messages or Messenger list line, and when its chat was archived if the line
+        says nothing newer than that, else ''. These lists date a line only roughly, so a message from before the
+        archive can read as later than it (a2925), and a new one first read late as earlier (a2928). The line is old
+        when the same side had said the same words by then, at a time this line's may stand for, and is dated no later
+        than the archive. Other words, or the same ones said again later, are a new message, save in a line stored
+        under a new id whose time is before the archive even at its most wrong: the page was only read differently. A
+        new message from someone else whose rough time may stand for one after the archive is dated just past it; his
+        own line keeps its time, as he has no news in it. A chat in the inbox has no archive to keep. ``message`` is
+        the line as read, ``line`` its sender, words and time as they would be stored, ``afresh`` whether its id is
+        new. The caller holds the lock."""
+        from_address, snippet, ts_utc = line
+        row = self._conn.execute(
+            "SELECT MAX(archived_at) AS at FROM messages WHERE thread_id = ? HAVING MAX(in_inbox) = 0", (thread_id,)
+        ).fetchone()
+        archive = str(row["at"]) if row is not None else ""
+        archived, said = _ts_seconds(archive), _ts_seconds(ts_utc)
+        if archived is None:
+            return ts_utc, ""
+        earliest = ""
+        error = _list_time_error(message.date)
+        if said is not None:
+            if afresh and said + error <= archived:
+                return min(ts_utc, archive), archive
+            # Twice: the stored line's time was as rough as this one's.
+            earliest = datetime.fromtimestamp(said - 2 * error, UTC).isoformat()
+        known = self._conn.execute(
+            "SELECT 1 FROM messages WHERE thread_id = ? AND archived_at <> '' AND snippet = ?"
+            " AND (from_address = 'self') = ? AND COALESCE(NULLIF(ts_utc, ''), received_at) BETWEEN ? AND archived_at",
+            (thread_id, snippet, from_address == "self", earliest),
+        ).fetchone()
+        if known is not None:
+            return min(ts_utc, archive), archive
+        # By the time of this read alone: ``ts_utc`` can be a finer one kept from an earlier line.
+        read = _ts_seconds(_ts_utc(message, self._display_tz))
+        if read is not None and read <= archived < read + error and from_address != "self":
+            just_past = datetime.fromisoformat(archive) + timedelta(microseconds=1)
+            return max(ts_utc, just_past.isoformat()), ""
+        return ts_utc, ""
+
+    def _late_self_note_locked(self, message_id: str, existing: sqlite3.Row, ts_utc: str) -> bool:
+        """Whether a stored Slack message, only now known to be Scott's note to himself, is still news. Slack's page
+        can hand a line over before it knows who wrote it or to whom, so it is stored like any sent line: read, and
+        out of the inbox. The read that names him must surface it as a new one (a2909), but only the conversation's
+        newest line, and not one he has read, archived or deleted since. The caller holds the lock."""
+        if int(existing["in_inbox"]) or is_self_addressed(
+            "slack", str(existing["from_address"]), "", str(existing["to_line"])
+        ):
+            return False
+        thread_id = str(existing["thread_id"])
+        settled = self._conn.execute(
+            "SELECT 1 FROM messages WHERE thread_id = ?1 AND message_id <> ?2 AND ts_utc > ?3"
+            " UNION ALL SELECT 1 FROM messages WHERE thread_id = ?1 AND archived_at >= ?3"
+            " UNION ALL SELECT 1 FROM actions WHERE thread_id = ?1 AND created_at >= ?3 AND state <> 'undone'"
+            " AND action IN ('read', 'archive', 'trash') LIMIT 1",
+            (thread_id, message_id, ts_utc),
+        ).fetchone()
+        return bool(ts_utc) and settled is None
+
+    def _confirm_marks_locked(self, began: str, messages: Sequence[IngestMessage]) -> None:
+        """Settle Scott's read marks that this batch, read from ``began`` on, shows at the site. A chat says it on its
+        list line alone, Gmail on any message it lists, and Slack only in its sidebar (``set_slack_unread``). The
+        caller holds the lock."""
+        shown: dict[str, bool] = {}
+        for message in messages:
+            says = message.source == "gmail" or (
+                message.source in LINE_SOURCES and str(message.source_message_id).startswith("L")
+            )
+            if says and message.unread is not None and message.source_thread_id:
+                thread_id = f"{message.source}:{message.source_thread_id}"
+                shown[thread_id] = shown.get(thread_id, False) or message.unread
+        for action, lit in (("unread", True), ("read", False)):
+            self._confirm_locked(began, (action,), {tid for tid, unread in shown.items() if unread is lit})
 
     def _summary_row_stands_for_read_line(
         self, message: IngestMessage, ts_utc: str, snippet: str, existing: sqlite3.Row
@@ -850,16 +1238,38 @@ class MessagesMixin(_Base):
         new, stored = _ts_seconds(ts_utc), _ts_seconds(str(existing["ts_utc"]))
         return new is None or stored is None or new <= stored
 
-    def _own_reactions_on_their_way_locked(self) -> dict[str, list[tuple[str, bool]]]:
-        """Scott's own reactions a read may be too old to show: message id -> [(emoji, taken off)]. The caller
+    def _own_reactions_standing_locked(self, began: str) -> dict[str, list[_OwnClick]]:
+        """Scott's own reactions that a read begun at ``began`` may be too old to show, by message id. The caller
         holds the lock."""
-        clicks: dict[str, list[tuple[str, bool]]] = {}
-        for row in self._conn.execute(_ACTIONS_IN_FLIGHT, (json.dumps(["react"]),)):
+        self._let_go_of_old_intents_locked(("react",))
+        clicks: dict[str, list[_OwnClick]] = {}
+        for row in self._conn.execute(_ACTIONS_STANDING, (json.dumps(["react"]), began)):
+            action_id = int(row["id"])
             undo = json.loads(row["undo"] or "{}")
             react = undo.get("react") or {}
             for message_id in undo.get("reactions_restore") or {}:
-                clicks.setdefault(message_id, []).append((str(react.get("emoji")), bool(react.get("remove"))))
+                clicked = clicks.setdefault(message_id, [])
+                clicked.append(_OwnClick(action_id, str(react.get("emoji")), bool(react.get("remove"))))
+                clicked += [_OwnClick(action_id, str(emoji), True) for emoji in react.get("replaces") or []]
         return clicks
+
+    def _unread_without_the_read_locked(
+        self, message: IngestMessage, existing: sqlite3.Row | None, view: str, mark: Intent | None, thread_id: str
+    ) -> int | None:
+        """The unread flag to store when what this read says of it doesn't count, else None. Search results say nothing
+        of a stored message, nor does a read that left it out. And where he marked the chat unread and that holds, its
+        list line says nothing either, a newer line included: only a read mark is overtaken by news. The caller holds
+        the lock."""
+        if existing is not None and (view == "search" or message.unread is None):
+            return int(existing["unread"])
+        is_line = message.source in LINE_SOURCES and str(message.source_message_id).startswith("L")
+        if not is_line or mark is None or not mark.holds or mark.action != "unread":
+            return None
+        if existing is not None:
+            return int(existing["unread"])
+        # A line under a new id takes the chat's own mark.
+        chat = self._conn.execute("SELECT MAX(unread) AS unread FROM messages WHERE thread_id = ?", (thread_id,))
+        return int(chat.fetchone()["unread"] or 0)
 
     def _unread_locked(
         self,
@@ -876,9 +1286,9 @@ class MessagesMixin(_Base):
         if message.source in ("messages", "linkedin") and str(message.source_message_id).startswith("L"):
             # Their list row carries the site's own unread flag for the whole chat, which holds even when
             # the last line is Scott's: he can mark any chat unread.
-            if not message.unread:
+            if message.unread is False:
                 self._conn.execute("UPDATE messages SET unread = 0 WHERE thread_id = ? AND unread = 1", (thread_id,))
-            return int(message.unread)
+            return int(bool(message.unread))
         if from_address == "self" and not (message.source == "messenger" and message.unread):
             # A message Scott AUTHORED (his own send to someone else -- e.g. a Messenger reply, whose
             # list row reads "You: …") is never unread: you have no unread messages from yourself. This
@@ -900,15 +1310,14 @@ class MessagesMixin(_Base):
         line, stored for the first time in this batch (``spoke``, rule 1). An older line of his says nothing: he
         may have marked the chat unread since, or been answered. Either clears every message in the thread.
 
-        No-op when the thread carries no lit unread, when Bento's own 'unread' mark for it is on
-        its way (Messenger doesn't show it yet), or when it is a
+        No-op when the thread carries no lit unread, or when it is a
         note-to-self -- a self line addressed to "me" -- which a2813 keeps unread so each new self note
         re-surfaces. Caller holds the lock."""
         lit = self._conn.execute(
             "SELECT 1 FROM messages WHERE thread_id = ? AND source = 'messenger' AND unread = 1 LIMIT 1",
             (thread_id,),
         ).fetchone()
-        if lit is None or self._thread_mid_change_locked(thread_id, "unread", landed=False):
+        if lit is None:
             return
         # A note-to-self (self line addressed to "me") stays unread per a2813 -- never reconciled read here.
         # An ordinary self reply to a contact carries that contact on its to-line, not "me", so it is spared.
@@ -959,18 +1368,7 @@ class MessagesMixin(_Base):
         "No body" means no text AND no html: an HTML-only message that yielded no extractable text
         still has its real source stored, so it is done and must not churn in the worklist forever. So
         is one that holds only files (``files_only``)."""
-        where = [
-            "source = 'gmail'",
-            "files_only = 0",
-            "TRIM(COALESCE(body_text, '')) = ''",
-            "TRIM(COALESCE(body_html, '')) = ''",
-            # A row that has collided with a sibling's Message-ID this many times is a confirmed
-            # duplicate (one message under two keys); drop it from the worklist so it stops retrying.
-            "COALESCE(body_collisions, 0) < ?",
-            # A row whose fetch has come back with no usable body this many times is one the om view
-            # can never render; drop it so it stops being re-requested every cycle (the empty-body loop).
-            "COALESCE(body_misses, 0) < ?",
-        ]
+        where = [_NEEDS_BODY]
         params: list[object] = [_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT]
         if account:
             where.append("account = ?")
@@ -982,7 +1380,7 @@ class MessagesMixin(_Base):
         capped = max(1, min(int(limit), 200))
         with self._tx() as now:
             rows = self._conn.execute(
-                "SELECT message_id, thread_id FROM messages WHERE "  # noqa: S608 — WHERE built from constant fragments; all values are ? params
+                "SELECT message_id, thread_id, account FROM messages WHERE "  # noqa: S608 — WHERE built from constant fragments; all values are ? params
                 + " AND ".join(where)
                 + " ORDER BY backfill_tried_at ASC,"
                 " COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?",
@@ -993,18 +1391,17 @@ class MessagesMixin(_Base):
                     "UPDATE messages SET backfill_tried_at = ? WHERE message_id = ?",
                     [(now, str(r["message_id"])) for r in rows],
                 )
-        out: list[dict[str, str]] = []
-        for row in rows:
-            thread_id = str(row["thread_id"])
-            thread_hex = thread_id.split("gmail:", 1)[1] if "gmail:" in thread_id else thread_id
-            # ``message_id`` is the DB key ("gmail:<hex>"), used to report the body back. The om
-            # permmsgid needs the BARE legacy hex, so hand that separately: the extension must key
-            # the per-message fetch on this id, NOT the thread hex (keying on the thread returns the
-            # thread's first message for every row -- the duplicated-body bug).
-            mid = str(row["message_id"])
-            message_hex = mid.split(":", 1)[1] if ":" in mid else mid
-            out.append({"message_id": mid, "message_hex": message_hex, "thread_hex": thread_hex})
-        return out
+        return [_body_to_fetch(row) for row in rows]
+
+    def thread_needing_body(self, thread_id: str, limit: int = 20) -> list[dict[str, str]]:
+        """One conversation's messages with no stored body, newest first, as ``messages_needing_body`` hands them
+        out: what to fetch at once when Scott opens it (a2978). Only a read, and nothing is stamped as handed out, so a
+        fetch that fails doesn't send the message to the back of the backfill's line."""
+        with self._lock:
+            rows = self._conn.execute(
+                _THREAD_BODILESS_SQL, (thread_id, _BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT, limit)
+            ).fetchall()
+        return [_body_to_fetch(row) for row in rows]
 
     def _heal_sibling_collision(
         self, message_id: str, thread_id: str, parsed_message_id: str, collisions: int
@@ -1609,6 +2006,28 @@ class MessagesMixin(_Base):
         ).fetchone()
         if stray is not None:
             self._delete_message_rows_locked(old_id)
+
+    def _drop_linkedin_thin_copy_locked(self, message_id: str) -> None:
+        """Keep one copy of a LinkedIn message heard once with its words alone and once with what was attached. Its id
+        is made from its words, so the two are stored apart (a2913). The copy that names the attachment stays, with
+        the other's pictures when it has none, whichever of them was just stored. The caller holds the lock."""
+        if not message_id.startswith("linkedin:M"):
+            return
+        copies = self._conn.execute(
+            "SELECT o.message_id, o.body_text, o.photos FROM messages o JOIN messages n ON n.message_id = ?"
+            " WHERE o.thread_id = n.thread_id AND o.ts_utc = n.ts_utc AND n.ts_utc <> ''"
+            " AND o.from_address = n.from_address AND o.message_id LIKE 'linkedin:M%'",
+            (message_id,),
+        ).fetchall()
+        for thin in copies:
+            full = next((c for c in copies if adds_attachment(str(c["body_text"]), str(thin["body_text"]))), None)
+            if full is None:
+                continue
+            self._conn.execute(
+                "UPDATE messages SET photos = ? WHERE message_id = ? AND photos = ''",
+                (str(thin["photos"]), str(full["message_id"])),
+            )
+            self._delete_message_rows_locked(str(thin["message_id"]))
 
     def drop_downloaded_stand_ins(self, threads: set[str], waiting: object) -> int:
         """Take out the stand-ins ("Picture message, not downloaded") of a Google Messages conversation that its page

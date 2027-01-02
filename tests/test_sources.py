@@ -95,7 +95,9 @@ def test_messages_recovery_is_reattach_only() -> None:
 
 def test_capability_is_fail_closed() -> None:
     assert capability("gmail", "read") == "native"
-    assert capability("slack", "archive") == "bento"
+    # Slack archive is native: a DM/group DM closes in Slack (a channel's archive stays Bento-local).
+    assert capability("slack", "archive") == "native"
+    assert capability("slack", "unarchive") == "native"
     assert capability("gmail", "react") == "native"
     # Unknown source or action is n/a, never native.
     assert capability("nope", "read") == "n/a"
@@ -214,12 +216,19 @@ def test_new_message_and_picker_declarations() -> None:
     for sid in ("slack", "messages", "messenger", "linkedin"):
         assert SOURCES[sid].requires_picker is True, sid
     assert SOURCES["gmail"].requires_picker is False
-    # S10/D3: only Messenger's own search can start a brand-new chat from a typed name; the other pickers
-    # (Slack, Google Messages, LinkedIn) resolve to an existing conversation only -- LinkedIn included, so
-    # a typed name still never opens a new LinkedIn thread (a2866; new-from-search is a later item).
-    assert SOURCES["messenger"].picker_new_from_search is True
-    for sid in ("gmail", "slack", "messages", "linkedin"):
+    # S10/D3: Messenger's, LinkedIn's and Slack's own search can start a brand-new chat; Google Messages' picker
+    # resolves a name to an existing conversation only.
+    for sid in ("messenger", "linkedin", "slack"):
+        assert SOURCES[sid].picker_new_from_search is True, sid
+    for sid in ("gmail", "messages"):
         assert SOURCES[sid].picker_new_from_search is False, sid
+    # a2911: on Google Messages a typed phone number starts a conversation; a typed name still doesn't.
+    assert [sid for sid in KNOWN_SOURCES if SOURCES[sid].picker_new_from_number] == ["messages"]
+    # a2869, a2941: there a typed name is not enough, the person has to be picked from who the service found. Slack
+    # takes one at a time.
+    assert {sid for sid in KNOWN_SOURCES if SOURCES[sid].picker_people_search} == {"linkedin", "slack"}
+    assert SOURCES["linkedin"].picker_people_group is True
+    assert SOURCES["slack"].picker_people_group is False
 
 
 def test_api_sources_returns_the_five(tmp_path: Path) -> None:
@@ -243,36 +252,79 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     # S10/D3: the From-ladder and picker read picker_new_from_search per source (Messenger alone can search).
     assert gmail["picker_new_from_search"] is False
     assert next(r for r in rows if r["id"] == "messenger")["picker_new_from_search"] is True
-    # a2866: LinkedIn reports new_message native (composes via the existing-conversation picker) but
-    # picker_new_from_search False, so the web never offers a typed name that would start a new thread.
+    # a2869: LinkedIn can start a new conversation, but only with a person picked from its people search, so
+    # the web never offers to send to a typed name.
     linkedin_row = next(r for r in rows if r["id"] == "linkedin")
     assert linkedin_row["capabilities"]["new_message"] == "native"
-    assert linkedin_row["picker_new_from_search"] is False
+    assert linkedin_row["picker_new_from_search"] is True
+    assert linkedin_row["picker_people_search"] is True
     # Gmail takes any single emoji, so the web offers a free emoji input, not the quick six; the chat
     # sources carry their quick set in the web and declare no any-emoji input.
     assert gmail["reaction_set"] == "any"
     assert next(r for r in rows if r["id"] == "slack")["reaction_set"] is None
-    # a2875: the reader reads reaction_reactors per source to decide whether to name who reacted on hover.
-    # Only Slack and Gmail carry reactor identities in structured data; the chat sources don't (yet).
-    assert gmail["reaction_reactors"] is True
-    assert next(r for r in rows if r["id"] == "slack")["reaction_reactors"] is True
-    for sid in ("messages", "messenger", "linkedin"):
-        assert next(r for r in rows if r["id"] == sid)["reaction_reactors"] is False
+    # a2875/a2878: the reader reads reaction_reactors per source to decide whether to name who reacted on hover.
+    # Gmail and Slack carry reactor identities in structured data; a2878 adds the chat sources, which read the
+    # reactor names from each page's own reaction UI (read-only).
+    for sid in ("gmail", "slack", "messages", "messenger", "linkedin"):
+        assert next(r for r in rows if r["id"] == sid)["reaction_reactors"] is True
     # The endpoint carries declaration only -- no account URL or content.
     assert "url_example" in gmail and gmail["url_example"].startswith("https://mail.google.com/")
     messages = next(r for r in rows if r["id"] == "messages")
     assert messages["recovery"]["reattach_only"] is True
     # S9a/D2: the per-driver mirror toggle reads mirror_setting + mirror_actions from the descriptor.
     # Messenger has both (a toggle renders); Gmail has a setting but no actions (its own @-label block);
-    # Slack declares no mirror at all.
+    # Slack mirrors archive/unarchive but declares no setting, so it goes out live with no toggle (like LinkedIn).
     messenger = next(r for r in rows if r["id"] == "messenger")
     assert messenger["mirror_setting"] == "messenger_mirror"
     assert "archive" in messenger["mirror_actions"]
     assert gmail["mirror_setting"] == "gmail_label_mirror"
     assert gmail["mirror_actions"] == []
-    assert next(r for r in rows if r["id"] == "slack")["mirror_setting"] is None
+    slack = next(r for r in rows if r["id"] == "slack")
+    assert slack["mirror_setting"] is None
+    assert slack["mirror_actions"] == ["archive", "unarchive"]
     # B9 (a2871): every source that can reach a web history search declares it, so the web UI submits a
-    # platform phrase search for the account off the flag, never a source name. All five search today.
+    # platform phrase search for the account off the flag, never a source name. Google Messages' web app has
+    # NO message search (Dolza 2 probe 2027-01-01, a2943): it declares search False and stays stored-search
+    # only, so it alone is False and the other four are True.
     for row in rows:
-        assert row["search"] is True, row["id"]
-    assert all(SOURCES[sid].has_search is True for sid in KNOWN_SOURCES)
+        want = row["id"] != "messages"
+        assert row["search"] is want, row["id"]
+    assert SOURCES["messages"].has_search is False
+    assert all(SOURCES[sid].has_search is True for sid in KNOWN_SOURCES if sid != "messages")
+
+
+def test_placement_opt_in_per_source() -> None:
+    # a2892: every built-in has a complete-list read it reconciles placement from; the authoritative walk-count
+    # sweep (bring-back + gone-at-source + high-water) is declared only by the sources that drive it.
+    assert all(SOURCES[s].placement.complete_list_read for s in KNOWN_SOURCES)
+    assert {s for s in KNOWN_SOURCES if SOURCES[s].placement.authoritative_sweep} == {"messenger", "linkedin"}
+    assert SOURCES["linkedin"].placement.per_thread_places is True
+    assert SOURCES["messenger"].placement.message_requests is True
+    # Gmail alone keeps its archive at the source and vouches from its own inbox view.
+    assert SOURCES["gmail"].placement.server_view_membership is True
+    assert SOURCES["gmail"].placement.server_view_restore is True
+    assert SOURCES["gmail"].placement.dom_list is False
+    # The whole-drawn-list (DOM) sources add un-floored; Gmail/Slack page a windowed search.
+    assert {s for s in KNOWN_SOURCES if SOURCES[s].placement.dom_list} == {"messages", "messenger", "linkedin"}
+
+
+def test_placement_default_is_a_no_op() -> None:
+    # A descriptor that declares no placement (the test-only sixth source) opts into nothing, so the
+    # placement path treats it as having no complete read.
+    sixth = SourceDescriptor(
+        id="_fake2",
+        label="Fake2",
+        url_pattern=r"^https://fake2\.example\.com/$",
+        url_example="https://fake2.example.com/",
+        multi_account=False,
+        fixed_account="_fake2",
+        personal=True,
+        default_lookback_days=14,
+        capabilities=dict.fromkeys(CATALOGUE, "n/a"),
+        reasons=dict.fromkeys(CATALOGUE, "test source"),
+        recovery=Recovery(0, False, True, False, 0, 0),
+        health_cadence_s=600,
+    )
+    assert sixth.placement.complete_list_read is False
+    assert sixth.placement.authoritative_sweep is False
+    assert sixth.placement.gone_reason == "gone-at-source"

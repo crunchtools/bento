@@ -8,10 +8,10 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.parser import HeaderParser
 from email.utils import getaddresses
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 from urllib.parse import unquote
 
 from bento.newsletter import (
@@ -21,6 +21,7 @@ from bento.newsletter import (
     validate_memory_server,
 )
 from bento.sources import SOURCES
+from bento.sources._contract import Placement
 from bento.store import (
     Account,
     LabelRow,
@@ -155,8 +156,11 @@ def _resolve_chat_removal_floor(
     no usable floor was sent, degrade to an add-only pass rather than risk emptying a virtualised list.
     Slack sends how far back it searched, which bounds a pass the same way: the lookback may have been
     raised since that search began, and what it never looked for must not be taken for gone. A no-op for
-    every other source."""
-    if source != "slack" and not (removals and source in ("messages", "messenger", "linkedin")):
+    every other source. Read off ``SourceDescriptor.placement`` (a2892), not a source name: a source
+    resolves a client floor when it is one (``client_floor``) and that floor will be USED -- for the
+    removal (``removals``) or for a window-floored ADD (a non-DOM source's add arm, ``not dom_list``)."""
+    place = SOURCES[source].placement if source in SOURCES else Placement()
+    if not (place.client_floor and (removals or not place.dom_list)):
         return removals, window_floor
     messages_floor = _messages_removal_floor(parsed.get("floor"))
     if messages_floor is None:
@@ -230,6 +234,17 @@ def _str_param(query: dict[str, list[str]], name: str, default: str) -> str:
     return values[0] if values else default
 
 
+def _size_words(size: int) -> str:
+    """A file's size in words, "1.2 KB"; "" when it isn't known."""
+    if size <= 0:
+        return ""
+    if size < 1024:
+        return f"{size} B"
+    kilobytes = size / 1024
+    amount, unit = (kilobytes, "KB") if round(kilobytes, 1) < 1024 else (kilobytes / 1024, "MB")
+    return f"{amount:.1f}".removesuffix(".0") + f" {unit}"
+
+
 def _reported_turn(item: dict[str, object]) -> int | None:
     """Which hand-out of an action or send a report is for; None from an extension too old to say."""
     turn = item.get("turn")
@@ -263,6 +278,23 @@ def _json_object_body(body: bytes, origin: str | None) -> dict[str, object] | Re
     if not isinstance(payload, dict):
         return _json(400, {"error": "body must be a JSON object"}, origin)
     return payload
+
+
+def _report_results(body: bytes, origin: str | None) -> list[dict[str, Any]] | Response:
+    """Parse a ``{"results": [...]}`` outcome-report body, returning the items worth acting
+    on: dicts carrying a valid integer (not bool) ``id``. A non-list ``results`` is a 400.
+    Shared opening of the send/action outcome endpoints."""
+    parsed = _json_object_body(body, origin)
+    if isinstance(parsed, Response):
+        return parsed
+    raw_results = parsed.get("results")
+    if not isinstance(raw_results, list):
+        return _json(400, {"error": "results must be a list"}, origin)
+    return [
+        item
+        for item in raw_results
+        if isinstance(item, dict) and not isinstance(item.get("id"), bool) and isinstance(item.get("id"), int)
+    ]
 
 
 def _validate_settings_partial(partial: dict[str, object]) -> str | None:  # noqa: C901, PLR0912, PLR0911 -- _validate_settings_partial checks each settings key independently
@@ -372,10 +404,35 @@ def _recipients_json(eml: str, to_line: str) -> dict[str, list[dict[str, str]]]:
     }
 
 
-def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> dict[str, str]:
-    """To and Cc for a reply to a Gmail message, as Gmail itself fills them in: the sender (or the Reply-To they
+def _own_unread(message: StoredMessage, account: str) -> bool:
+    """Whether this is his own message, listed by Gmail but not read yet, so Bento can't tell who it went to. Every
+    answer he sends is like that for its first seconds."""
+    sent = _recipients_json(message.eml, message.to)
+    return message.from_address.casefold() == account.casefold() and not any(sent.values())
+
+
+def _reply_all_to(messages: list[StoredMessage], account: str) -> StoredMessage:
+    """The message a Gmail Reply all answers: the latest, unless that is his own to one person, like a private answer
+    to whoever wrote to the group. Then it is the group's message before it, or Reply all would reach one person."""
+    for message in reversed(messages):
+        sent = [person["address"] for people in _recipients_json(message.eml, message.to).values() for person in people]
+        everyone = {address.casefold() for address in [message.from_address, *sent]} - {account.casefold()}
+        if len(everyone) > 1 or not sent:  # with nobody read, the editor says the list may be short
+            return message
+        if message.from_address.casefold() != account.casefold():
+            break
+    return messages[-1]
+
+
+def _reply_recipients(messages: list[StoredMessage], account: str, everyone: bool) -> dict[str, str]:
+    """To and Cc for a reply in a Gmail conversation, as Gmail itself fills them in: the sender (or the Reply-To they
     asked for), and for Reply all everyone else on the message in Cc. A reply to one's own mail goes on to the
-    people it went to. A reply goes to exactly these people, so nobody may be missing."""
+    people it went to. A reply goes to exactly these people, so nobody may be missing. His own message that isn't read
+    yet names nobody to answer, so it is passed over, and the editor says to check the people (a2963). Reply all also
+    says so when Bento hasn't read who else got the message it answers, and names that message, since Gmail has no
+    Reply all under one that went to one person."""
+    known = [message for message in messages if not _own_unread(message, account)] or messages
+    message = _reply_all_to(known, account) if everyone else known[-1]
 
     def addresses(*pairs: list[dict[str, str]]) -> list[str]:
         return list(dict.fromkeys(p["address"] for people in pairs for p in people if "@" in p["address"]))
@@ -385,11 +442,14 @@ def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> d
     reply_to = [address for _, address in getaddresses([str(value) for value in asked]) if "@" in address]
     mine = message.from_address.casefold() == account.casefold()
     to = addresses(sent["to"]) if mine else reply_to
-    to = to or [message.from_address]
+    to = to or ([] if _own_unread(message, account) else [message.from_address])
     skip = {address.casefold() for address in [*to, account]}
     rest = addresses(sent["cc"]) if mine else addresses(sent["to"], sent["cc"])
     cc = [address for address in rest if address.casefold() not in skip] if everyone else []
-    return {"to": ", ".join(to), "cc": ", ".join(cc)}
+    passed_over = any(_own_unread(m, account) for m in messages[messages.index(message) :])
+    unread = {"recipients_unread": "yes"} if passed_over or (everyone and not any(sent.values())) else {}
+    answers = {"reply_to_message_id": message.message_id.removeprefix("gmail:")} if everyone else {}
+    return {"to": ", ".join(to), "cc": ", ".join(cc), **answers, **unread}
 
 
 def _account_json(account: Account, settings: dict[str, object]) -> dict[str, object]:
@@ -606,6 +666,18 @@ def _batch_view(payload: dict[str, object]) -> str:
     return re.sub(r"/p\d+$", "", base)
 
 
+def _read_began_at(payload: dict[str, object]) -> str | None:
+    """When the read behind this post began, by this server's clock, or None when the post doesn't say (a tab from
+    before the extension reloaded). The browser may be on another computer whose clock runs ahead, so the read
+    (``observed_at``) also counts as no later than it was before the post was sent (``sent_at``)."""
+    try:
+        observed, sent = (datetime.fromisoformat(str(payload.get(key))) for key in ("observed_at", "sent_at"))
+        by_age = datetime.now(UTC) - max(sent - observed, timedelta(0))
+        return min(observed, by_age).astimezone(UTC).isoformat(timespec="microseconds")
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def _raw_source_labels(raw: object) -> list[str]:
     """The source_labels list on one raw ingest message (the Gmail labels on that row)."""
     if not isinstance(raw, dict):
@@ -649,8 +721,10 @@ def _inbox_membership(source: str, view: str, source_labels: list[str]) -> bool 
     are always in the inbox for now. A Gmail message is in the inbox if it carries the INBOX
     label or was seen in the inbox view; if it was seen in a specific non-inbox view (a label,
     search, sent, all...) it is not. An unknown view (the extension did not say) returns None,
-    leaving the stored membership unchanged."""
-    if source != "gmail":
+    leaving the stored membership unchanged. Only a source that declares ``placement.server_view_membership``
+    (Gmail) infers membership from the view; every other source is always in the inbox here (a2892)."""
+    place = SOURCES[source].placement if source in SOURCES else Placement()
+    if not place.server_view_membership:
         return True
     if "INBOX" in source_labels:
         return True

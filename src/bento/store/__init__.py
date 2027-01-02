@@ -65,6 +65,7 @@ from ._constants import (
     NON_PRIMARY_CATEGORY_TOKENS,
     RESERVED_FOLDER_PATHS,
     RESERVED_LABEL_PATHS,
+    SEARCH_PAGE,
     SEND_REPORT_TIMEOUT,
     SLACK_DEFAULT_LOOKBACK_DAYS,
     UNSET,
@@ -114,7 +115,8 @@ from .drafts import DraftsMixin
 from .gmail_drafts import GmailDraftsMixin
 from .health import HealthMixin, SourceHealthReport
 from .history import HistoryMixin
-from .inbox import InboxMixin
+from .inbox import CountScope, InboxMixin
+from .intents import LINE_SOURCES, IntentsMixin
 from .labels import LabelsMixin
 from .media import MediaMixin
 from .messages import MessagesMixin
@@ -131,6 +133,7 @@ class Store(
     NewslettersMixin,
     LabelsMixin,
     ActionsMixin,
+    IntentsMixin,
     DraftsMixin,
     GmailDraftsMixin,
     HealthMixin,
@@ -157,9 +160,11 @@ __all__ = [
     "DEFAULT_SETTINGS",
     "FOLDER_LABEL_PATHS",
     "GMAIL_LABEL_LEARN_MAX",
+    "LINE_SOURCES",
     "NON_PRIMARY_CATEGORY_TOKENS",
     "RESERVED_FOLDER_PATHS",
     "RESERVED_LABEL_PATHS",
+    "SEARCH_PAGE",
     "SEND_REPORT_TIMEOUT",
     "SLACK_DEFAULT_LOOKBACK_DAYS",
     "UNSET",
@@ -201,6 +206,7 @@ __all__ = [
     "Account",
     "AccountsMixin",
     "ActionsMixin",
+    "CountScope",
     "DraftsMixin",
     "HealthMixin",
     "HistoryMixin",

@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Messenger write mirror (a2795): archive / mark-unread queued for the extension, behind a flag.
 
-Modelled on the Messages mirror. Both default OFF, so a Messenger archive/mark-unread stays Bento-local
-like Slack until Scott/Prime turn the mirror on; even then it rides in dry-run (the extension finds and
-label-checks the conversation's row control but does not click) until dry_run is turned off.
+Modelled on the Messages mirror. Both default ENABLED (a2870) so a Messenger archive/mark-unread is queued
+rather than left Bento-local, but ride in dry-run (the extension finds and label-checks the conversation's
+row control but does not click) until dry_run is turned off; disabling the mirror keeps them Bento-local.
 """
 
 from __future__ import annotations
 
 import json
+import re
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -17,7 +20,7 @@ import pytest
 
 from bento.eml import IngestMessage
 from bento.models import MESSENGER_ACCOUNT
-from bento.store import Store
+from bento.store import ACTION_MAX_ATTEMPTS, CountScope, Store
 from bento.webserver import BentoApp
 
 _CID = "7700441122"
@@ -60,12 +63,18 @@ def _enable(store: Store, *, dry_run: bool = True) -> None:
     store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": dry_run}})
 
 
-def test_messenger_mirror_defaults_off_and_dry_run(store: Store) -> None:
-    # The flag the archive test above relies on: OFF, dry-run ON out of the box, like messages_mirror.
-    assert store.get_settings()["messenger_mirror"] == {"enabled": False, "dry_run": True}
+def _disable(store: Store) -> None:
+    store.update_settings({"messenger_mirror": {"enabled": False, "dry_run": True}})
+
+
+def test_messenger_mirror_defaults_on_and_dry_run(store: Store) -> None:
+    # ENABLED, dry-run ON out of the box (a2870): a mirrored archive is queued-and-probed, not left Bento-local,
+    # and no real click lands until dry_run is turned off.
+    assert store.get_settings()["messenger_mirror"] == {"enabled": True, "dry_run": True}
 
 
 def test_archive_stays_bento_local_when_the_mirror_is_off(store: Store) -> None:
+    _disable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
     summary = store.perform_action("archive", f"messenger:{_CID}")
     assert summary is not None
@@ -299,8 +308,13 @@ def test_bento_set_read_is_sticky_until_messenger_has_it(store: Store) -> None:
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])
     assert _unread(store) == 0
     store.complete_action(queued["id"], ok=True)
-    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])  # unread again in Messenger since
-    assert _unread(store) == 1
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])  # nor does one that may be as old
+    assert _unread(store) == 0
+    line = replace(_bubble("m1"), source_message_id=f"L{_CID}_x")
+    for unread, words in ((False, "hi"), (True, "hi again")):  # Messenger shows it read, then a new line
+        batch = [replace(line, unread=unread, snippet=words), _bubble("m1", unread=unread)]
+        store.upsert_messages(MESSENGER_ACCOUNT, batch, observed_at=datetime.now(UTC).isoformat())
+        assert _unread(store) == int(unread)
 
 
 def test_a_read_messenger_refuses_comes_back_unread(store: Store) -> None:
@@ -367,6 +381,7 @@ def test_delete_chat_queues_messenger_only_and_leaves_the_inbox_locally(store: S
 
 
 def test_delete_stays_local_when_the_mirror_is_off(store: Store) -> None:
+    _disable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
     assert store.perform_action("delete", f"messenger:{_CID}")["state"] == "local"
     assert MESSENGER_ACCOUNT not in store.accounts_with_pending_actions()
@@ -442,6 +457,48 @@ def test_react_rolls_the_local_pill_back_when_the_mirror_fails(store: Store) -> 
     assert detail is not None and all(r["emoji"] != "❤" for r in detail.messages[0].reactions)
 
 
+def _pill(store: Store) -> list[str]:
+    detail = store.get_thread(f"messenger:{_CID}")
+    assert detail is not None
+    return [str(r["emoji"]) for r in detail.messages[0].reactions]
+
+
+@pytest.mark.parametrize("newer_lands", [True, False])
+def test_an_older_reaction_never_goes_out_again_after_a_newer_one(store: Store, newer_lands: bool) -> None:
+    # Live actions 955-957 (a2899): a refused reaction was tried again after a newer one had landed, and undid it.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    thread, smid = f"messenger:{_CID}", f"M{_CID}_m1"
+    first = store.queue_messenger_react(thread, smid, "❤")
+    assert first is not None
+    store.pending_actions(MESSENGER_ACCOUNT)
+    second = store.queue_messenger_react(thread, smid, "👍")
+    assert second is not None
+    refused = store.complete_action(first["id"], ok=False, error="reaction not offered")
+    assert refused is not None and refused["state"] == "done"
+    assert [a["id"] for a in store.pending_actions(MESSENGER_ACCOUNT)] == [second["id"]]
+    assert _pill(store) == ["👍"]
+    if newer_lands:
+        store.complete_action(second["id"], ok=True)
+        assert _pill(store) == ["👍"]
+    else:
+        for _ in range(3):
+            store.pending_actions(MESSENGER_ACCOUNT)
+            store.complete_action(second["id"], ok=False, error="reaction not offered")
+        assert _pill(store) == []  # neither landed, so back to before both
+
+
+def test_a_refused_reaction_is_tried_again_when_the_newer_one_is_on_another_message(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1"), _bubble("m2")])
+    first = store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m1", "❤")
+    assert first is not None
+    store.pending_actions(MESSENGER_ACCOUNT)
+    assert store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m2", "❤") is not None
+    refused = store.complete_action(first["id"], ok=False, error="reaction not offered")
+    assert refused is not None and refused["state"] == "queued"
+
+
 def test_messenger_trash_is_refused(store: Store) -> None:
     # Messenger has no Trash (its destructive action is Delete chat); a 'trash' has no meaning and is refused,
     # so it can never stamp a Trash label onto the conversation and strand it (a2795).
@@ -486,6 +543,7 @@ def test_a_failed_messenger_mirror_action_surfaces_in_the_failures_feed(store: S
 
 
 def test_react_stays_local_when_the_mirror_is_off(store: Store) -> None:
+    _disable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
     summary = store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m1", "❤")
     assert summary is not None
@@ -537,6 +595,116 @@ def _gmail_bubble(mid: str, thread: str) -> IngestMessage:
     )
 
 
+def _end_undo_window(store: Store) -> None:
+    """Have every action waiting out its time go out now."""
+    store._conn.execute("UPDATE actions SET retry_after = '' WHERE state = 'queued'")
+    store._conn.commit()
+
+
+def _shown(store: Store, thread: str) -> list[str]:
+    detail = store.get_thread(f"gmail:{thread}")
+    assert detail is not None
+    return [str(r["emoji"]) for r in detail.messages[0].reactions]
+
+
+def test_gmail_react_is_handed_out_as_gmails(store: Store) -> None:
+    # a2902: unmarked, the worker asked the Gmail tab for a Messenger reaction and nothing answered.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1")])
+    assert store.queue_messenger_react("gmail:19c1", "19c2", "🎉") is not None
+    _end_undo_window(store)
+    [entry] = store.pending_actions("someone@example.com")
+    assert (entry["source"], entry["thread_id"], entry["source_message_id"]) == ("gmail", "gmail:19c1", "19c2")
+    assert re.fullmatch(r"msg-a:r\d+", entry["gmail_id"])
+    # Tried again, it names the same message in Gmail.
+    store.hold_action_not_ready(entry["id"], "react timed out", turn=entry["turn"])
+    _end_undo_window(store)
+    [again] = store.pending_actions("someone@example.com")
+    assert again["gmail_id"] == entry["gmail_id"]
+
+
+def test_gmail_react_changed_in_the_undo_window_goes_out_once_as_the_last_pick(store: Store) -> None:
+    # a2902: Gmail can't change a sent reaction, so it waits, and the changed one takes its place.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1")])
+    first = store.queue_messenger_react("gmail:19c1", "19c2", "👍")
+    assert first is not None and first["due"] > datetime.now(UTC).isoformat()
+    assert store.pending_actions("someone@example.com") == []
+    second = store.queue_messenger_react("gmail:19c1", "19c2", "🎉")
+    assert second is not None
+    assert _shown(store, "19c1") == ["🎉"]
+    _end_undo_window(store)
+    [entry] = store.pending_actions("someone@example.com")
+    assert (entry["id"], entry["emoji"]) == (second["id"], "🎉")
+    # Refused for good, Bento goes back to before the first pick, which Gmail never had either.
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        store.complete_action(second["id"], ok=False, error="HTTP 400")
+        store.pending_actions("someone@example.com")
+    assert [f["id"] for f in store.failed_actions_since("")] == [second["id"]]
+    assert _shown(store, "19c1") == []
+
+
+def test_gmail_react_that_missed_gives_way_to_a_newer_one(store: Store) -> None:
+    # While the tab has the first it may be in Gmail already, so it can't be changed (a2924). Once it is known not to
+    # have landed it can, and isn't tried again beside the second.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1")])
+    store.queue_messenger_react("gmail:19c1", "19c2", "👍")
+    _end_undo_window(store)
+    [first] = store.pending_actions("someone@example.com")
+    assert store.queue_messenger_react("gmail:19c1", "19c2", "🎉") == {"refused": "Gmail can't remove a sent reaction"}
+    store.hold_action_not_ready(first["id"], "no Gmail session seen yet", turn=first["turn"])
+    assert store.gmail_react_refusals("gmail:19c1") == {}
+    second = store.queue_messenger_react("gmail:19c1", "19c2", "🎉")
+    assert second is not None
+    _end_undo_window(store)
+    [entry] = store.pending_actions("someone@example.com")
+    assert entry["id"] == second["id"]
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        store.complete_action(second["id"], ok=False, error="HTTP 400")
+        store.pending_actions("someone@example.com")
+    assert _shown(store, "19c1") == []
+
+
+def test_gmail_react_that_has_gone_out_can_not_be_changed(store: Store) -> None:
+    # a2924: Gmail kept both emoji while Bento showed only the new one.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1"), _gmail_bubble("19c3", "19c1")])
+    store.queue_messenger_react("gmail:19c1", "19c2", "👍")
+    assert store.gmail_react_refusals("gmail:19c1") == {}  # still his to change
+    _end_undo_window(store)
+    [entry] = store.pending_actions("someone@example.com")
+    store.complete_action(entry["id"], ok=True, turn=entry["turn"])
+    assert store.gmail_react_refusals("gmail:19c1") == {"gmail:19c2": "Gmail can't remove a sent reaction"}
+    assert store.queue_messenger_react("gmail:19c1", "19c2", "🎉") == {"refused": "Gmail can't remove a sent reaction"}
+    assert _shown(store, "19c1") == ["👍"]
+    # The other message in the conversation is not affected, nor is one Gmail refused for good.
+    assert store.queue_messenger_react("gmail:19c1", "19c3", "🎉") is not None
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        _end_undo_window(store)
+        [entry] = store.pending_actions("someone@example.com")
+        store.complete_action(entry["id"], ok=False, error="HTTP 400", turn=entry["turn"])
+    assert store.gmail_react_refusals("gmail:19c1") == {"gmail:19c2": "Gmail can't remove a sent reaction"}
+
+
+def test_gmail_react_nobody_reported_on_can_not_be_changed(store: Store) -> None:
+    # a2926: a worker stopped while the Gmail tab had the reaction says nothing, and it may have landed.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1")])
+    store.queue_messenger_react("gmail:19c1", "19c2", "👍")
+    _end_undo_window(store)
+    [first] = store.pending_actions("someone@example.com")
+    store._conn.execute("UPDATE actions SET updated_at = '2020-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.accounts_with_pending_actions() == ["someone@example.com"]  # to be tried again
+    assert store.queue_messenger_react("gmail:19c1", "19c2", "🎉") == {
+        "refused": "Gmail may already have your reaction, and can't change it"
+    }
+    [again] = store.pending_actions("someone@example.com")
+    assert (again["id"], again["emoji"]) == (first["id"], "👍")
+    # Refused for good after that, the first try may still have landed.
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        store.complete_action(first["id"], ok=False, error="HTTP 400")
+        store.pending_actions("someone@example.com")
+    assert [f["id"] for f in store.failed_actions_since("")] == [first["id"]]
+    assert "refused" in (store.queue_messenger_react("gmail:19c1", "19c2", "🎉") or {})
+
+
 def test_gmail_react_takes_any_single_emoji_and_queues_it(store: Store) -> None:
     # S21: Gmail is not a fixed offered set -- any one emoji grapheme is accepted and queued for the
     # extension's sync send, even one no other source offers.
@@ -546,6 +714,7 @@ def test_gmail_react_takes_any_single_emoji_and_queues_it(store: Store) -> None:
     assert summary is not None
     assert summary["action"] == "react"
     assert summary["state"] == "queued"
+    _end_undo_window(store)
     pending = store.pending_actions("someone@example.com")
     assert len(pending) == 1 and pending[0]["action"] == "react"
     # A string that is not exactly one emoji is refused outright.
@@ -716,7 +885,7 @@ def test_message_requests_stay_out_of_the_inbox_and_counts_but_list_under_reques
     inbox = store.list_threads(inbox_only=True)
     assert [r.thread_id for r in inbox] == ["messenger:100"]  # only the ordinary one
     # Unread counts ignore the request/spam threads even though both are unread.
-    assert store.count_threads(inbox_only=True) == 1
+    assert store.count_threads(CountScope(inbox_only=True)) == 1
     # M22 placement: "You may know" requests list under Requests; spam requests list under Spam (Prime).
     reqs = store.list_threads(source="messenger", view="requests")
     assert [r.thread_id for r in reqs] == ["messenger:200"]

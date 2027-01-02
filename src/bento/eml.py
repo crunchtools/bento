@@ -41,6 +41,9 @@ DEFAULT_SOURCE = _DEFAULT_SOURCE
 #: endpoint serves it, so it is deliberately excluded here, at ingest and at serve.
 SAFE_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
+#: The sources whose messages name their files, each handed over by the extension (a Gmail message holds its own).
+FILE_SOURCES = ("slack", "linkedin", "messenger", "messages")
+
 #: The attachments a Messenger bubble can name that are not plain pictures.
 MEDIA_KINDS = ("video", "audio", "file", "link", "call")
 MEDIA_MAX_PER_MESSAGE = 10
@@ -75,7 +78,8 @@ class IngestMessage:
     ts: float | None = None
     #: Whether the source shows this message as unread (Gmail renders unread rows bold). Drives
     #: the bold/weight treatment of a thread in the list. Best-effort from the scrape.
-    unread: bool = False
+    #: None when the scrape didn't say: then a stored message keeps its mark (a2985).
+    unread: bool | None = False
     #: Whether ``from_name`` was resolved authoritatively from the source API (the Slack web-API
     #: backfill resolves it from users.info), as opposed to read off the rendered page. An authoritative
     #: name always wins on ingest; a scraped one only fills an empty name, so the API backfill and the
@@ -120,6 +124,10 @@ class IngestMessage:
     #: What a Messenger bubble carries besides text: ``({"kind", "url", "title"}, ...)`` with kind one of
     #: ``MEDIA_KINDS``; only a shared link has a url. ``()`` when none.
     media: tuple[dict[str, str], ...] = ()
+    #: The files a source in FILE_SOURCES says are on a message: ``({"id", "name", "mime", "size", "link"}, ...)``,
+    #: ``link`` being where Slack shows the file ("" elsewhere). Their contents come later, by id (see store.media).
+    #: ``()`` when none.
+    files: tuple[dict[str, str | int], ...] = ()
     #: The ``source_message_id`` this same bubble carried while Messenger was still sending it; the store
     #: drops a row kept under it. Not stored; a transient ingest hint. "" when there was none.
     supersedes: str = ""
@@ -182,7 +190,7 @@ class IngestMessage:
             source_message_id=opt("source_message_id"),
             source_thread_id=opt("source_thread_id"),
             ts=number("ts"),
-            unread=bool(raw.get("unread")),
+            unread=bool(raw["unread"]) if raw.get("unread") is not None else None,
             from_name_sourced=bool(raw.get("from_name_sourced")),
             reactions=reactions_field(),
             chip=text("chip"),
@@ -194,6 +202,7 @@ class IngestMessage:
             e2ee=bool(raw.get("e2ee")),
             reply_to=text("reply_to"),
             media=media_from_json(raw.get("media")),
+            files=files_from_json(raw.get("files")) if source in FILE_SOURCES else (),
             supersedes=text("supersedes"),
             sms=bool(raw.get("sms")),
             reactions_read=bool(raw.get("reactions_read")),
@@ -239,6 +248,30 @@ def media_from_json(value: object) -> tuple[dict[str, str], ...]:
         safe = isinstance(url, str) and len(url) <= MEDIA_MAX_URL and url.lower().startswith(("http://", "https://"))
         words = title[:300] if isinstance(title, str) else ""
         out.append({"kind": item["kind"], "url": str(url) if safe else "", "title": words})
+    return tuple(out)
+
+
+_FILE_ID_RE = re.compile(r"F[A-Z0-9]{2,30}|M[A-Za-z0-9_=-]{2,300}")
+
+
+def files_from_json(value: object) -> tuple[dict[str, str | int], ...]:
+    """A chat message's ``files`` from an ingest batch or the stored column, coerced to clean
+    ``{id, name, mime, size, link}`` entries. Drops one without a file id (Slack's own, or elsewhere the message's id
+    and the file's place on it), blanks a link that isn't Slack's own, and never raises."""
+    out: list[dict[str, str | int]] = []
+    for item in value[:MEDIA_MAX_PER_MESSAGE] if isinstance(value, list) else []:
+        if not isinstance(item, dict) or not _FILE_ID_RE.fullmatch(str(item.get("id"))):
+            continue
+        name, mime, size, link = (item.get(key) for key in ("name", "mime", "size", "link"))
+        out.append(
+            {
+                "id": str(item["id"]),
+                "name": (name.strip()[:300] if isinstance(name, str) else "") or "file",
+                "mime": mime[:100] if isinstance(mime, str) else "",
+                "size": size if type(size) is int and size > 0 else 0,
+                "link": link if isinstance(link, str) and re.match(r"https://[a-z0-9.-]+\.slack\.com/", link) else "",
+            }
+        )
     return tuple(out)
 
 
@@ -311,6 +344,10 @@ def parse_display_date_utc(raw: str, tz: tzinfo = UTC) -> datetime | None:
     return None
 
 
+#: The text of a stored message that came without any, such as a lone picture.
+NO_BODY = "(no body captured)"
+
+
 def compose_eml(message: IngestMessage) -> str:
     """Compose a well-formed RFC 5322 ``.eml`` string from an ingested message.
 
@@ -333,7 +370,7 @@ def compose_eml(message: IngestMessage) -> str:
     if message.source_thread_id:
         eml["X-Bento-Source-Thread-Id"] = message.source_thread_id
 
-    eml.set_content(message.display_body() or "(no body captured)")
+    eml.set_content(message.display_body() or NO_BODY)
     if message.body_html.strip():
         eml.add_alternative(message.body_html, subtype="html")
     return eml.as_string()

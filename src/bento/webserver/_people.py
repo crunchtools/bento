@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""People search for a new message: the compose editor asks a service who carries a name, the extension
+asks the service's own search in the open tab, and Scott picks the person from what it found.
+
+Only for a source that declares ``picker_people_search`` (LinkedIn, Slack): many people share a name there, so a
+typed name never sends by itself. What was found lives IN MEMORY only, bounded, and goes with the process.
+
+No name, headline or typed query is ever logged: these are people, and Scott's own words (P1/P2).
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from typing import TYPE_CHECKING, cast
+
+from bento.sources import SOURCES
+
+from ._helpers import (
+    Response,
+    _json,
+    _json_object_body,
+    _str_param,
+)
+
+if TYPE_CHECKING:
+    from ._protocol import AppProtocol
+
+    _Base = AppProtocol
+else:
+    _Base = object
+
+_MAX_NAME_LEN = 100
+_MAX_FIELD_LEN = 300
+_MAX_PEOPLE = 25
+#: Searches remembered at once, oldest dropped first: the editor only reads the one it just asked for.
+_MAX_SEARCHES = 50
+#: How long a search may go unanswered before asking again starts it over: past the extension's own limit.
+_STALE_S = 150.0
+_PERSON_ID = re.compile(r"[\w-]{1,100}", re.ASCII)
+
+
+class PeopleMixin(_Base):
+    """Ask a service who has a name: submit, hand out to the extension, take its answer, show it."""
+
+    def _people_submit(self, origin: str | None, body: bytes) -> Response:
+        """POST /api/people: ``{account, name}`` -> have the extension look this name up at the service."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        account, name = parsed.get("account"), parsed.get("name")
+        if not (isinstance(account, str) and isinstance(name, str) and name.strip()):
+            return _json(400, {"error": "account and name are required"}, origin)
+        if len(name) > _MAX_NAME_LEN:
+            return _json(400, {"error": "name is too long"}, origin)
+        known = self._store.get_account(account)
+        source = SOURCES.get(known.kind) if known is not None else None
+        if source is None or not source.picker_people_search:
+            return _json(400, {"error": "this account can't look people up"}, origin)
+        key = (account, name.strip())
+        now = time.monotonic()
+        held = self._people_searches.get(key)
+        if held is None or held["state"] == "done" or now - cast("float", held["at"]) > _STALE_S:
+            self._people_searches.pop(key, None)  # re-added last, so the oldest is always first
+            self._people_searches[key] = {"state": "queued", "source": source.id, "people": [], "error": "", "at": now}
+            while len(self._people_searches) > _MAX_SEARCHES:
+                self._people_searches.pop(next(iter(self._people_searches)))
+        self._sync.poke()
+        return _json(200, {"queued": True}, origin)
+
+    def _people_pending(self) -> Response:
+        """GET /api/people/pending: the searches waiting for the extension, each handed out once."""
+        waiting = []
+        for (account, name), search in list(self._people_searches.items()):
+            if search["state"] == "queued":
+                search["state"] = "running"
+                waiting.append({"account": account, "name": name})
+        return _json(200, {"searches": waiting})
+
+    def _people_report(self, origin: str | None, body: bytes) -> Response:
+        """POST /api/people/report: ``{account, name, people: [{id, name, headline, connected}], error}``."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        search = self._people_searches.get((str(parsed.get("account")), str(parsed.get("name"))))
+        if search is not None:
+            raw = parsed.get("people")
+            found = [self._person(p, str(search["source"])) for p in (raw if isinstance(raw, list) else [])]
+            search["people"] = [p for p in found if p is not None][:_MAX_PEOPLE]
+            search["error"] = str(parsed.get("error") or "")[:_MAX_FIELD_LEN]
+            search["state"] = "done"
+        return _json(200, {"ok": True}, origin)
+
+    @staticmethod
+    def _person(raw: object, source: str) -> dict[str, object] | None:
+        """One person as the editor shows them, with the thread id a new message to them carries; None for
+        anything without a usable id and name."""
+        if not isinstance(raw, dict):
+            return None
+        pid, name = raw.get("id"), raw.get("name")
+        if not (isinstance(pid, str) and _PERSON_ID.fullmatch(pid) and isinstance(name, str) and name.strip()):
+            return None
+        return {
+            "name": name.strip()[:_MAX_FIELD_LEN],
+            "headline": str(raw.get("headline") or "").strip()[:_MAX_FIELD_LEN],
+            "connected": raw.get("connected") is True,
+            "thread_id": f"{source}:new:{pid}",
+        }
+
+    def _people_view(self, query: dict[str, list[str]]) -> Response:
+        """GET /api/people?account=&name=: how that search stands: ``{done, people, error}``."""
+        key = (_str_param(query, "account", ""), _str_param(query, "name", "").strip())
+        search = self._people_searches.get(key)
+        if search is None:
+            return _json(404, {"error": "no such search"})
+        return _json(200, {"done": search["state"] == "done", "people": search["people"], "error": search["error"]})

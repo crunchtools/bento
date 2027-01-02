@@ -1560,7 +1560,9 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
 // star POST and the unified Starred badge then shows a non-zero count.
 test("flow 20: starring refreshes the sidebar's Starred count from the server (a2875)", async ({ page }) => {
   await openList(page);
-  const top = page.locator("li.bento-thread").filter({ has: page.locator('[aria-label="Star"]') }).first();
+  // The Starred badge counts UNREAD starred conversations only (a2882), so star an unread row or the
+  // badge stays 0. Unread rows carry .is-unread; the seed makes every third gmail thread unread.
+  const top = page.locator("li.bento-thread.is-unread").filter({ has: page.locator('[aria-label="Star"]') }).first();
   const refreshed = page.waitForResponse(
     (r) => new URL(r.url()).pathname === "/api/folders" && r.request().method() === "GET",
     { timeout: 30_000 },

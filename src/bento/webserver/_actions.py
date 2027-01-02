@@ -7,7 +7,7 @@ import json
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 # summarize_message is resolved off the package namespace (the monkeypatch seam).
 from bento import webserver
@@ -18,6 +18,7 @@ from bento.summarize import inbox_brief
 
 from ._constants import (
     _BODY_BATCH,
+    _BODY_WANTED_SECONDS,
     _HISTORY_PRUNE_SECONDS,
     _HISTORY_RETRY_SECONDS,
     _SUMMARY_BATCH,
@@ -29,6 +30,7 @@ from ._helpers import (
     Response,
     _json,
     _json_object_body,
+    _report_results,
     _reported_turn,
     _str_param,
 )
@@ -230,19 +232,12 @@ class ActionsMixin(_Base):
         return _json(200, {"failures": failures, "cursor": cursor})
 
     def _sends_report(self, origin: str | None, body: bytes) -> Response:
-        parsed = _json_object_body(body, origin)
-        if isinstance(parsed, Response):
-            return parsed
-        raw_results = parsed.get("results")
-        if not isinstance(raw_results, list):
-            return _json(400, {"error": "results must be a list"}, origin)
+        items = _report_results(body, origin)
+        if isinstance(items, Response):
+            return items
         done = 0
-        for item in raw_results:
-            if not isinstance(item, dict):
-                continue
-            raw_id = item.get("id")
-            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
-                continue
+        for item in items:
+            raw_id = item["id"]
             error = item.get("error")
             turn = _reported_turn(item)
             # Not now (the Gmail tab was in view, or Scott had a compose open): the extension never
@@ -332,11 +327,12 @@ class ActionsMixin(_Base):
     def _wake_for(self, dues: list[str]) -> None:
         """Nudge the extension's parked long-poll for queued actions that may go out at these times ('' for at once),
         so a background tab drains them promptly instead of at the next poll. Those due within the same second share
-        a wake, at the last of them."""
+        a wake, at the last of them. One for at once is an alarm too: a poke that falls between two polls wakes
+        nobody, and the next look at the queue is minutes away (a2908)."""
         now = datetime.now(UTC)
         waits = [(datetime.fromisoformat(due) - now).total_seconds() if due else 0.0 for due in dues]
         if any(wait <= 0 for wait in waits):
-            self._sync.poke()
+            self._sync.poke_in(0.0)
         for wait in {int(wait): wait for wait in sorted(waits) if wait > 0}.values():
             self._sync.poke_in(wait)
 
@@ -377,20 +373,38 @@ class ActionsMixin(_Base):
         if "refused" in summary:
             return _json(409, {"error": summary["refused"]}, origin)
         if summary["state"] == "queued":
-            self._sync.poke()
+            self._wake_for([summary["due"]])
         return _json(200, {"reacted": summary}, origin)
 
     def _actions_pending(self, query: dict[str, list[str]]) -> Response:
-        """The extension pulls the queued actions for one account (marked 'sent' as handed out)."""
+        """The extension pulls the queued actions for one account (marked 'sent' as handed out). ``reacts=only``
+        gives the reactions alone, ``reacts=none`` all the rest."""
         account = _str_param(query, "account", "")
         if not account:
             return _json(400, {"error": "account is required"})
-        return _json(200, {"actions": self._store.pending_actions(account)})
+        reacts = {"only": True, "none": False}.get(_str_param(query, "reacts", ""))
+        return _json(200, {"actions": self._store.pending_actions(account, reacts=reacts)})
+
+    def _wake_due_source_snoozes(self) -> int:
+        """Unarchive at the source each non-Gmail thread whose snooze has come due and that a snooze
+        archived there, dropping its snooze -- so it returns to the inbox on the platform as well as in
+        Bento (Scott: every snooze uses the platform's own archive). Driven both by the extension's
+        pending-accounts poll and by a thread-list read, whichever comes first. Returns how many woke."""
+        woke = self._store.due_source_snoozes()
+        for tid in woke:
+            self._store.perform_action("unarchive", tid, actor="snooze")
+        if woke:
+            self._sync.poke()  # a queued source unarchive: wake the parked extension long-poll to mirror it
+        return len(woke)
 
     def _actions_pending_accounts(self) -> Response:
         """The accounts that have queued actions, without marking any sent -- so the extension
-        opens a background tab only for accounts that actually need mirroring."""
-        return _json(200, {"accounts": self._store.accounts_with_pending_actions()})
+        opens a background tab only for accounts that actually need mirroring. A snooze that has come
+        due is first unarchived at the source here (the extension's frequent poll). ``slack_reacts`` names the
+        Slack workspaces with a reaction waiting, which goes out apart from the rest."""
+        self._wake_due_source_snoozes()
+        accounts = self._store.accounts_with_pending_actions()
+        return _json(200, {"accounts": accounts, "slack_reacts": self._store.slack_accounts_with_reacts()})
 
     def _actions_report(self, origin: str | None, body: bytes) -> Response:
         """The extension reports the outcome of each mirrored action. A Messages mirror dry-run probe
@@ -399,22 +413,18 @@ class ActionsMixin(_Base):
         not ready, so nothing was attempted) is held pending with a backoff instead, and only fails
         after it has waited out its budget -- so a tab that is briefly not ready never bounces the mail
         back."""
-        parsed = _json_object_body(body, origin)
-        if isinstance(parsed, Response):
-            return parsed
-        raw_results = parsed.get("results")
-        if not isinstance(raw_results, list):
-            return _json(400, {"error": "results must be a list"}, origin)
+        items = _report_results(body, origin)
+        if isinstance(items, Response):
+            return items
         done = 0
-        for item in raw_results:
-            if not isinstance(item, dict) or isinstance(item.get("id"), bool) or not isinstance(item.get("id"), int):
-                continue
+        for item in items:
             raw_id = item["id"]
             error = item.get("error")
             turn = _reported_turn(item)
-            # Riders, no-ops unless the item carried them: the Gmail @-label dry-run strip log (item 6),
-            # and the Gmail label ids a relabel resolved so the next one need not search. Both store
-            # methods tolerate an empty payload, so no truthiness guard is needed here.
+            # Riders, no-ops unless the item carried them: that a Gmail reaction may have landed unheard, the
+            # Gmail @-label dry-run strip log (item 6), and the Gmail label ids a relabel resolved so the next one
+            # need not search. The store methods tolerate an empty payload, so no truthiness guard is needed here.
+            self._store.note_react_maybe_sent(raw_id, item.get("maybe_sent"))
             dry = item.get("dry_run_labels")
             if isinstance(dry, list):
                 self._store.record_label_mirror_dryrun(raw_id, [p for p in dry if isinstance(p, str)])
@@ -431,18 +441,29 @@ class ActionsMixin(_Base):
                 probed = probe if isinstance(probe, dict) else {}
                 summary = self._store.note_messages_mirror_dryrun(raw_id, probed, turn)
             elif bool(item.get("retry")):
-                # A retry report means the tab wasn't ready, so nothing was attempted: whatever the tab said it
+                # A retry report means the tab wasn't ready, so nothing was attempted (or, with ``maybe_sent``, that a
+                # Gmail reaction went out and nothing said whether it landed): whatever the tab said it
                 # is waiting on is a reason worth showing. Keep any non-empty one -- most sources (LinkedIn, and
                 # some Messenger/Messages paths) never used the "waiting: " form a few others do, so filtering on
                 # that prefix dropped every one of theirs and the hold showed an empty reason (a2888).
                 said = error if isinstance(error, str) else ""
                 summary = self._store.hold_action_not_ready(raw_id, said[:500], gmail_labels, turn=turn)
             else:
-                err = error if isinstance(error, str) else ""
-                summary = self._store.complete_action(raw_id, bool(item.get("ok")), err, gmail_labels, turn=turn)
+                # Settled without the site changing (a read mark on a chat archived there): done, with the reason kept.
+                ok = bool(item.get("ok"))
+                err = error if isinstance(error, str) and (not ok or item.get("not_applied") is True) else ""
+                summary = self._store.complete_action(raw_id, ok, err, gmail_labels, turn=turn)
             if summary is not None:
                 done += 1
+                self._wake_for_retry(summary)
         return _json(200, {"recorded": done}, origin)
+
+    def _wake_for_retry(self, summary: dict[str, Any]) -> None:
+        """Have a Slack action or a Gmail reaction that didn't land tried again when it is due: nothing else looks at
+        the queue for minutes, and Scott expects it, or the word that it failed, within seconds."""
+        gmail_react = summary["action"] == "react" and summary["thread_id"].startswith("gmail:")
+        if summary["state"] == "queued" and (gmail_react or summary["thread_id"].startswith("slack:")):
+            self._wake_for([summary.get("due", "")])
 
     def _bodies_pending(self, query: dict[str, list[str]]) -> Response:
         """One batch of Gmail messages needing a body, newest first, for the given account."""
@@ -458,6 +479,51 @@ class ActionsMixin(_Base):
         """Accounts with any Gmail message still missing a body, so the extension opens a tab only
         when there is work to do. Empty once the backfill has caught up."""
         return _json(200, {"accounts": self._store.accounts_needing_body()})
+
+    def _bodies_want(self, origin: str | None, body: bytes) -> Response:
+        """Scott opened a conversation Bento holds only a preview of: POST /api/bodies/want {"thread_id"} has the
+        extension fetch its missing text now, not at the backfill's turn minutes later (a2978). Answers how many
+        messages are on their way, 0 with no extension to fetch them, so the page never waits for nothing."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        thread_id = parsed.get("thread_id")
+        if not isinstance(thread_id, str) or not thread_id:
+            return _json(400, {"error": "thread_id is required"}, origin)
+        items = self._store.thread_needing_body(thread_id)
+        if not items or not self._ext_connected():
+            return _json(200, {"waiting": 0}, origin)
+        now = time.monotonic()
+        on_their_way = self._bodies_on_their_way()
+        fresh = [item for item in items if item["message_id"] not in on_their_way]
+        self._bodies_wanted = on_their_way | {
+            item["message_id"]: {"thread_id": thread_id, "item": item, "at": now, "handed": False} for item in fresh
+        }
+        if fresh:
+            self._sync.poke_in(0.0)  # not poke(): one that falls between two polls wakes nobody (a2908)
+        return _json(200, {"waiting": len(items)}, origin)
+
+    def _bodies_on_their_way(self) -> dict[str, dict[str, object]]:
+        """The opened messages still being fetched, without those asked for too long ago to be coming."""
+        oldest = time.monotonic() - _BODY_WANTED_SECONDS
+        return {mid: want for mid, want in self._bodies_wanted.copy().items() if cast("float", want["at"]) > oldest}
+
+    def _bodies_waiting(self, query: dict[str, list[str]]) -> Response:
+        """GET /api/bodies/want?thread_id= -> how many of the conversation's messages are still being fetched."""
+        thread_id = _str_param(query, "thread_id", "")
+        waiting = [want for want in self._bodies_on_their_way().values() if want["thread_id"] == thread_id]
+        return _json(200, {"waiting": len(waiting)})
+
+    def _bodies_wanted_pending(self) -> Response:
+        """GET /api/bodies/wanted: the opened messages for the extension to fetch, by account, newest first and each
+        handed out once."""
+        by_account: dict[str, list[dict[str, str]]] = {}
+        for want in self._bodies_on_their_way().values():
+            if not want["handed"]:
+                want["handed"] = True
+                item = cast("dict[str, str]", want["item"])
+                by_account.setdefault(item["account"], []).append(item)
+        return _json(200, {"wanted": [{"account": a, "bodies": items} for a, items in by_account.items()]})
 
     def _bodies_stats(self) -> Response:
         """Coverage for the backfill: total Gmail rows and how many carry a real body."""
@@ -488,6 +554,7 @@ class ActionsMixin(_Base):
             parsed_eml = parse_eml(eml)
             got_mid = parsed_eml.message_id if parsed_eml is not None else ""
             accepted = self._store.set_message_body(message_id, eml)
+            self._bodies_wanted.pop(message_id, None)
             log.info(
                 "bodies/report item: row=%s sent=%s got-Message-ID=%s accepted=%s",
                 message_id,
@@ -509,6 +576,7 @@ class ActionsMixin(_Base):
             for mid in raw_misses:
                 if isinstance(mid, str) and mid:
                     self._store.note_body_miss(mid)
+                    self._bodies_wanted.pop(mid, None)
                     missed += 1
         log.info(
             "bodies/report: received=%d stored=%d rejected=%d missed=%d", len(raw_bodies), stored, rejected, missed
@@ -604,8 +672,9 @@ class ActionsMixin(_Base):
 
     def _actions_failures(self, query: dict[str, list[str]]) -> Response:
         """Actions rolled back after a refusal since ``since`` (an ISO cursor), so the UI can toast them and
-        put the rows back. Without ``since``, returns just the current cursor to seed the poll."""
+        put the rows back. Without ``since``, returns just the current cursor to seed the poll. ``held`` is what the
+        sites haven't taken yet, always in full, for the conversations to show."""
         cursor = datetime.now(UTC).isoformat()
         since = _str_param(query, "since", "")
         failures = self._store.failed_actions_since(since) if since else []
-        return _json(200, {"failures": failures, "cursor": cursor})
+        return _json(200, {"failures": failures, "cursor": cursor, "held": self._store.held_actions()})

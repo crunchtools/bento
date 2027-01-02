@@ -16,6 +16,7 @@ his own address for Gmail). See store._rows.is_self_addressed.
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -190,6 +191,20 @@ def test_reading_a_self_note_sticks_across_a_rescrape(store: Store) -> None:
     assert _row(store, "messages")["unread"] is False
 
 
+def test_a_slack_self_note_named_late_arrives_unread(store: Store) -> None:
+    # a2909 / a3038 (Slack B1): Slack's page can hand a line over before it knows who wrote it or to whom, so it
+    # is stored like a sent line -- read, and out of the inbox. The later read that names it as Scott's own note
+    # must surface it UNREAD, like a received message, even when that read carries no unread flag of its own.
+    # Regression: 90a28f3's _unread_without_the_read_locked kept the stored read flag for such a read, so a new
+    # self-DM arrived already read (2 of 2 in the 0.10 Slack run).
+    store.upsert_messages("", [_chat("s1", source="slack", thread="D0ABC123", from_address="", to="", unread=False)])
+    assert _inbox_ids(store, "slack") == set()  # not yet known to be his: read, out of the inbox
+    named = replace(_chat("s1", source="slack", thread="D0ABC123", from_address="self", to="me"), unread=None)
+    store.upsert_messages("", [named])  # the read that names him as author and recipient, with no unread flag
+    assert _inbox_ids(store, "slack") == {"slack:D0ABC123"}  # surfaced into the inbox (a2909)
+    assert _row(store, "slack")["unread"] is True  # and unread, like a received message (a3038)
+
+
 def _note(mid: str, words: str, ts: float = _PAST_TS) -> IngestMessage:
     note = _chat(mid, source="messages", thread="cid_self", from_address="self", to="me", ts=ts)
     return replace(note, snippet=words, body_text=words)
@@ -247,3 +262,34 @@ def test_a_text_conversation_under_his_own_name_is_his_unless_someone_else_speak
     store.upsert_messages(MESSAGES_ACCOUNT, [named("son", "Lx"), named("son", "M2", **theirs)])
     store.upsert_messages(MESSAGES_ACCOUNT, [named("son", "Lx", snippet="later", body_text="later")])
     assert _inbox_ids(store, "messages") == {"messages:own"}
+
+
+def test_google_messages_self_chat_repaired_of_a_bare_you_line_takes_new_self_texts_unread(tmp_path: Path) -> None:
+    # Google Messages B1 / a3023 repair: before a3022, a list line that read only "You:" (the preview Google Messages
+    # shows while the page loads, before Scott's own words are there) was kept as a text from the CONTACT. That non-self
+    # bubble makes the thread look like a two-party chat, so it isn't his note-to-self and a new self text arrives read.
+    # The one-time repair (user_version 6) drops those bare "You:" bubbles, so the conversation is his own again and a
+    # new self text arrives unread. Run on a file store so reopening runs the one-time repair.
+    path = str(tmp_path / "bento.db")
+    bare = replace(
+        _chat("Mcid_self_~line_abc", source="messages", thread="cid_self", from_address="", to="me"),
+        snippet="You:",
+        body_text="You:",
+    )
+    store = Store(path)
+    store.upsert_messages(MESSAGES_ACCOUNT, [_note("Lcid_self_x", "note to self"), bare])
+    assert "You:" in [m.body_text for m in store.get_thread("messages:cid_self").messages]  # the bad bubble is stored
+
+    store._conn.execute("PRAGMA user_version = 5")  # the version before this repair
+    store.close()
+    store = Store(path)  # reopening runs the one-time repair, once
+    detail = store.get_thread("messages:cid_self")
+    assert detail is not None
+    assert "You:" not in [m.body_text for m in detail.messages]  # the bare "You:" bubble is dropped
+    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 6
+
+    # His own conversation again: a new self text arrives unread, like a received message (B1).
+    store.upsert_messages(MESSAGES_ACCOUNT, [_note("Lcid_self_x", "another note", _FUTURE_TS)])
+    [row] = [r for r in store.list_threads(source="messages", inbox_only=True) if r.thread_id == "messages:cid_self"]
+    assert row.unread is True
+    store.close()
